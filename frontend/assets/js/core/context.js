@@ -147,6 +147,7 @@ setInterval(tickClock, 1000);
 
 // ---- Weather ----
 const WEATHER_CAMPUS_STORAGE_KEY = 'dashboard.weatherCampus';
+const WEATHER_RETRY_DELAY_MS = 60 * 1000;
 
 function selectedWeatherCampus() {
   return document.querySelector('.weather-campus-option.is-active')?.dataset.campus || 'siping';
@@ -207,6 +208,15 @@ function markContextRetry(el, target, message) {
   el.tabIndex = 0;
 }
 
+// The server retries the upstream after a minute, so keep the header self-healing
+// instead of leaving a dead "获取失败" until the hourly refresh.
+function markWeatherUnavailable(descEl, detailEl) {
+  markContextRetry(descEl, 'weather', '天气获取失败 · 点击重试');
+  if (detailEl) detailEl.textContent = '';
+  clearTimeout(weatherPollTimer);
+  weatherPollTimer = setTimeout(fetchWeather, WEATHER_RETRY_DELAY_MS);
+}
+
 async function fetchWeather() {
   clearTimeout(weatherPollTimer);
   const requestId = ++weatherRequestId;
@@ -237,14 +247,12 @@ async function fetchWeather() {
       }
       if (detailEl) detailEl.textContent = `\u6e7f\u5ea6 ${data.humidity}%`;
     } else if (!data.pending) {
-      markContextRetry(descEl, 'weather', '天气获取失败 · 点击重试');
-      if (detailEl) detailEl.textContent = '';
+      markWeatherUnavailable(descEl, detailEl);
     }
   } catch (e) {
     if (requestId !== weatherRequestId) return;
     console.error('Weather fetch failed:', e);
-    markContextRetry(descEl, 'weather', '天气获取失败 · 点击重试');
-    if (detailEl) detailEl.textContent = '';
+    markWeatherUnavailable(descEl, detailEl);
   } finally {
     if (requestId === weatherRequestId) {
       weatherHost?.classList.remove('is-weather-loading');

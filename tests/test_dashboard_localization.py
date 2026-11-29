@@ -28,6 +28,11 @@ def test_clock_returns_chinese_weekday_for_thursday(tmp_path, monkeypatch):
 def test_weather_cloudy_response_is_chinese_and_uses_icon(tmp_path, monkeypatch):
     dashboard_app._weather_cache.clear()
     class WeatherResponse:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
         def json(self):
             return {
                 "current": {
@@ -59,6 +64,11 @@ def test_weather_endpoint_uses_tongji_siping_campus_coordinates(tmp_path, monkey
     requested_urls = []
 
     class WeatherResponse:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
         def json(self):
             return {"current": {"weather_code": 0}}
 
@@ -84,6 +94,11 @@ def test_weather_endpoint_accepts_jiading_campus(tmp_path, monkeypatch):
     requested_urls = []
 
     class WeatherResponse:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
         def json(self):
             return {"current": {"weather_code": 0}}
 
