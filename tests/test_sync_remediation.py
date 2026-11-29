@@ -340,6 +340,11 @@ def test_weather_shared_cache_and_coalescing(tmp_path, monkeypatch):
     fetch_calls = {"count": 0}
 
     class FakeResponse:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
         def json(self):
             return {
                 "current": {

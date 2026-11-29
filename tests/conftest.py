@@ -123,6 +123,11 @@ def live_app(isolated_data, monkeypatch, test_now, request):
     dashboard_app._rate_limit_buckets.clear()
     monkeypatch.setattr(academic_service, "_get_holidays", lambda: [])
     class WeatherResponse:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
         def json(self):
             return {
                 "current": {

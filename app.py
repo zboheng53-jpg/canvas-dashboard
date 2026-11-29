@@ -641,6 +641,11 @@ WEATHER_CAMPUSES = {
     "jiading": {"name": "嘉定校区", "latitude": 31.28984, "longitude": 121.17712},
 }
 WEATHER_CACHE_TTL_SECONDS = 15 * 60
+# The upstream link is a long-haul route that stalls in bursts, so one short
+# attempt fails often; retry instead of reporting a dead weather header.
+WEATHER_FETCH_TIMEOUT_SECONDS = (5, 10)
+WEATHER_FETCH_ATTEMPTS = 2
+WEATHER_RETRY_SECONDS = 60
 _weather_cache: dict[str, dict] = {}
 _weather_locks = {campus: threading.Lock() for campus in WEATHER_CAMPUSES}
 
@@ -1071,22 +1076,38 @@ def api_clock():
     })
 
 
+def _fetch_weather_payload(campus):
+    """One upstream attempt; raises on transport errors or an unusable body."""
+    response = requests.get(_weather_url_for(campus), timeout=WEATHER_FETCH_TIMEOUT_SECONDS)
+    response.raise_for_status()
+    current = response.json().get("current") or {}
+    code = current.get("weather_code")
+    if not isinstance(code, int):
+        raise ValueError("weather payload has no current.weather_code")
+    desc, emoji = WMO_CODES.get(code, (f"未知({code})", "?"))
+    return {"ok": True, "temperature": current.get("temperature_2m"),
+            "humidity": current.get("relative_humidity_2m"), "campus": campus,
+            "campus_name": WEATHER_CAMPUSES[campus]["name"], "weather_code": code,
+            "weather_desc": desc, "weather_emoji": emoji}
+
+
 def _refresh_weather(campus):
-    try:
-        response = requests.get(_weather_url_for(campus), timeout=5)
-        current = response.json().get("current", {})
-        code = current.get("weather_code", -1)
-        desc, emoji = WMO_CODES.get(code, (f"未知({code})", "?"))
-        payload = {"ok": True, "temperature": current.get("temperature_2m"),
-                   "humidity": current.get("relative_humidity_2m"), "campus": campus,
-                   "campus_name": WEATHER_CAMPUSES[campus]["name"], "weather_code": code,
-                   "weather_desc": desc, "weather_emoji": emoji}
+    for attempt in range(WEATHER_FETCH_ATTEMPTS):
+        try:
+            payload = _fetch_weather_payload(campus)
+        except Exception as exc:
+            last_error = exc
+            continue
         _weather_cache[campus] = {"data": payload, "cached_at": time.time()}
         return payload
-    except Exception:
-        cached = _weather_cache.get(campus, {})
-        _weather_cache[campus] = {**cached, "retry_at": time.time() + 60}
-        return {"ok": False}
+    # Keep the last good payload so the header degrades to stale, not dead.
+    cached = _weather_cache.get(campus, {})
+    _weather_cache[campus] = {**cached, "retry_at": time.time() + WEATHER_RETRY_SECONDS}
+    app.logger.warning(
+        "weather refresh failed: campus=%s attempts=%s error_type=%s",
+        campus, WEATHER_FETCH_ATTEMPTS, type(last_error).__name__,
+    )
+    return {"ok": False}
 
 
 @app.route("/api/weather")
