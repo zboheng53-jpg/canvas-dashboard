@@ -51,7 +51,7 @@ def main():
             auth.register(username, 'synthetic-local-only-password')
             project = project_store.create_project(username, {'name': 'Synthetic project'})
             for n in range(5):
-                project_store.create_task(username, project['id'], {'name': f'Action {n}', 'planned_on': today})
+                project_store.create_task(username, project['id'], {'name': f'Action {n}', 'highlighted': True})
             write_json_file(user_dir(username) / 'custom_todos.json', [
                 {'id': n + 1, 'text': f'Synthetic todo {n}', 'done': False, 'due_date': today,
                  'created_at': today, 'updated_at': today, 'subtasks': []} for n in range(30)

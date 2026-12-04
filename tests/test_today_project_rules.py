@@ -61,71 +61,54 @@ def _schedule(project, task, target="2026-10-28", hour="10:00", **fields):
     })
 
 
-def test_project_todo_admission_deduplicates_all_reasons_and_matches_agent(workspace):
+def test_project_todo_admission_uses_dates_and_stars_and_matches_agent(workspace):
     client, headers = workspace
     project = create_project(client, headers)
-    missed = _task(project, "原计划未完成", planned_on="2026-10-27", due_date="2026-11-03")
-    today = _task(project, "今天计划", planned_on="2026-10-28")
-    due = _task(project, "今天截止", due_date="2026-10-28", planned_on="2026-10-29")
-    overdue = _task(project, "真实逾期", due_date="2026-10-26", planned_on="2026-10-27")
-    _task(project, "未来任务", due_date="2026-11-03", planned_on="2026-10-29", commitment="obligation")
-    _task(project, "无日期责任", commitment="obligation")
-    scheduled = _task(project, "仅有今天时间块")
-    _schedule(project, scheduled)
-    _schedule(project, scheduled, hour="14:00")
-    _schedule(project, overdue, hour="16:00")
-    items = _items(client)
-    expected = {t["id"] for t in (missed, today, due, overdue, scheduled)}
-    assert {item["task_id"] for item in items} == expected
-    assert len(items) == len(expected)
-    old = next(item for item in items if item["task_id"] == missed["id"])
-    assert old["missed_plan"] and old["is_today"]
-    assert old["planned_on"] == "2026-10-27" and old["due_date"] == "2026-11-03"
-    assert len(next(item for item in items if item["task_id"] == scheduled["id"])["occurrences"]) == 2
+    starred = _task(project, "今日聚焦", highlighted=True)
+    due = _task(project, "今天截止", due_date="2026-10-28")
+    recent = _task(project, "三天内截止", due_date="2026-10-31")
+    overdue = _task(project, "真实逾期", due_date="2026-10-26")
+    hidden = _task(project, "窗口以外", due_date="2026-11-01")
+    _schedule(project, hidden)
+    expected = {_ref(project, t) for t in (starred, due, recent, overdue)}
+    assert {item["ref"] for item in _items(client)} == expected
     token = agent_auth.create_token("alice", scopes=["read"])
-    agent_items = client.get("/api/agent/v1/todos?source=project", headers={"Authorization": f"Bearer {token}"}).get_json()["todos"]
-    assert len(agent_items) == len(expected)
-    assert {item["ref"] for item in agent_items} == {_ref(project, task) for task in (missed, today, due, overdue, scheduled)}
-    agent_old = next(item for item in agent_items if item["ref"] == _ref(project, missed))
-    assert agent_old["due_date"] == "2026-11-03" and agent_old["missed_plan"]
+    agent_items = client.get("/api/agent/v1/todos?source=project",
+        headers={"Authorization": f"Bearer {token}"}).get_json()["todos"]
+    assert {item["ref"] for item in agent_items} == expected
 
 
 @pytest.mark.parametrize("future_kind", ["one_off", "recurring", "far_future"])
-def test_future_arrangements_never_silence_missed_plans(workspace, project_clock, future_kind):
+def test_future_arrangements_do_not_change_starred_task_admission(workspace, project_clock, future_kind):
     client, headers = workspace
     project = create_project(client, headers)
-    task = _task(project, "补做期中练习", planned_on="2026-10-27", due_date="2026-11-03")
+    task = _task(project, "补做期中练习", highlighted=True, due_date="2026-11-04")
     if future_kind == "recurring":
         schedule_store.create_item("alice", "recurring", {
             "title": task["name"], "action_ref": _ref(project, task), "weekday": 3,
-            "start_date": "2026-10-29", "start_time": "18:00", "end_time": "18:30", "enabled": True,
+            "start_date": "2026-10-29", "start_time": "18:00", "end_time": "18:30",
         })
     else:
         _schedule(project, task, "2026-11-25" if future_kind == "far_future" else "2026-10-29")
     for _ in range(2):
-        items = _items(client)
-        assert len(items) == 1 and items[0]["missed_plan"]
-        assert items[0]["due_date"] == "2026-11-03"
+        assert [item["task_id"] for item in _items(client)] == [task["id"]]
         project_clock["now"] += timedelta(days=1)
-    project_store.update_task("alice", project["id"], task["id"], {"planned_on": "2026-11-02"})
+    project_store.update_task("alice", project["id"], task["id"], {"highlighted": False})
     assert _items(client) == []
 
 
-def test_completed_time_blocks_do_not_complete_or_hide_missed_step(workspace):
+def test_legacy_completed_blocks_do_not_complete_or_hide_missed_step(workspace):
     client, headers = workspace
     project = create_project(client, headers)
-    missed = _task(project, "未完成的旧计划", planned_on="2026-10-27")
+    missed = _task(project, "已加星的任务", highlighted=True)
     scheduled_only = _task(project, "没有计划日期的练习")
     for task in (missed, scheduled_only):
-        block = _schedule(project, task)
-        response = client.put(f"/api/schedule/one-off/{block['id']}/occurrence", headers=headers,
-                              json={"date": "2026-10-28", "done": True})
-        assert response.status_code == 200
+        _schedule(project, task, occurrence_done=True)
         assert client.get(f"/api/actions/{_ref(project, task)}").get_json()["action"]["done"] is False
     assert [item["task_id"] for item in _items(client)] == [missed["id"]]
-    assert _items(client)[0]["missed_plan"]
+    assert _items(client)[0]["flagged"]
     project_store.update_task("alice", project["id"], missed["id"], {"done": True})
-    assert _items(client) == []
+    assert _items(client)[0]["done"]
 
 
 def test_future_calendar_actions_survive_todo_filter_and_inactive_project_drops_out(workspace):
@@ -136,41 +119,26 @@ def test_future_calendar_actions_survive_todo_filter_and_inactive_project_drops_
     assert _items(client) == []
     calendar = project_store.calendar_items("alice")
     assert {item["uid"] for item in calendar} == {
-        f"project-task-{project['id']}-{task['id']}@canvas-dashboard" for task in (future_plan, future_due)
+        f"project-task-{project['id']}-{task['id']}@canvas-dashboard" for task in (future_due,)
     }
     for task in (future_plan, future_due):
         assert client.get(f"/api/actions/{_ref(project, task)}").status_code == 200
-    project_store.update_task("alice", project["id"], future_plan["id"], {"planned_on": "2026-10-27"})
+    project_store.update_task("alice", project["id"], future_plan["id"], {"highlighted": True})
     assert len(_items(client)) == 1
     project_store.archive_project("alice", project["id"])
     assert _items(client) == [] and project_store.calendar_items("alice") == []
     assert len(project_store.load_projects("alice")[0]["tasks"]) == 2
 
 
-def test_next_step_uses_plan_date_then_group_order_and_keeps_manual_selection(workspace):
+def test_project_substeps_use_the_workspace_contract_and_do_not_complete_task(workspace):
     client, headers = workspace
     project = create_project(client, headers)
-    current = _task(project, "当前步")
-    group_a = project_store.create_group("alice", project["id"], "第一阶段")
-    group_b = project_store.create_group("alice", project["id"], "第二阶段")
-    later = _task(project, "晚一些", planned_on="2026-11-03", group_id=group_a["id"])
-    same_b = _task(project, "同日后阶段", planned_on="2026-10-29", group_id=group_b["id"])
-    same_a = _task(project, "同日前阶段", planned_on="2026-10-29", group_id=group_a["id"])
-    undated = _task(project, "无日期步骤")
-
-    def next_id():
-        entry = client.get("/api/projects/overview").get_json()["active_projects"][0]
-        return entry["next_action"]["id"] if entry["next_action"] else None
-
-    assert next_id() == current["id"]
-    project_store.update_task("alice", project["id"], current["id"], {"done": True})
-    assert next_id() == same_a["id"]
-    project_store.set_next_task("alice", project["id"], later["id"])
-    project_store.update_task("alice", project["id"], current["id"], {"done": False})
-    assert next_id() == later["id"]
-    project_store.delete_task("alice", project["id"], later["id"])
-    assert next_id() == same_a["id"]
-    for expected in (same_a, same_b, current, undated):
-        assert next_id() == expected["id"]
-        project_store.update_task("alice", project["id"], expected["id"], {"done": True})
-    assert next_id() is None
+    parent = _task(project, "父任务", highlighted=True)
+    url = f"/api/actions/{_ref(project, parent)}"
+    steps = [{"id": 1, "text": "准备讲义", "due_date": "2026-10-30", "done": True}]
+    saved = client.put(url, headers=headers, json={"subtasks": steps, "expected_updated_at": parent["updated_at"]})
+    assert saved.status_code == 200
+    assert saved.get_json()["action"]["subtasks"] == steps
+    assert not saved.get_json()["action"]["done"]
+    assert _items(client)[0]["subtasks"] == steps
+    assert client.put(url, headers=headers, json={"subtasks": [], "expected_updated_at": parent["updated_at"]}).status_code == 409

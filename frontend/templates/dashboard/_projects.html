@@ -3,7 +3,6 @@
     <div class="project-manager-heading">
       <div>
         <h1>长期项目</h1>
-        <p>在左侧快速切换项目，在右侧持续推进当前下一步与任务分组。</p>
       </div>
       <div class="project-header-actions">
         <button type="button" class="ui-button ui-button--primary project-button-primary" id="project-new-header-btn" onclick="openProjectModal()">＋ 新建项目</button>
@@ -75,10 +74,10 @@
       <input type="hidden" name="task_id">
       <label class="ui-field ui-label">任务名称<input name="name" required maxlength="40" autocomplete="off" class="ui-control"></label>
       <label class="ui-field ui-label">详细说明<textarea name="details" rows="5" maxlength="12000" class="ui-control" placeholder="步骤、材料与完成标准"></textarea></label>
-      <div class="action-date-fields"><label class="ui-field ui-label">计划日期<input name="planned_on" type="date" class="ui-control"></label><label class="ui-field ui-label">预计分钟数<input name="estimate_minutes" type="number" min="1" max="1440" class="ui-control"></label></div>
+      <label class="ui-field ui-label">预计分钟数<input name="estimate_minutes" type="number" min="1" max="1440" class="ui-control"></label>
       <label class="ui-field ui-label">所属分组<select name="group_id" class="ui-control"></select></label>
       <label class="ui-field ui-label">最晚截止日期（可选）<input name="due_date" type="date" class="ui-control"></label>
-      <label class="ui-checkbox-label project-check-option"><input name="is_next_action" type="checkbox" class="ui-checkbox"> 设为当前下一步</label>
+      <label class="ui-checkbox-label project-check-option"><input name="highlighted" type="checkbox" class="ui-checkbox"> 加星标</label>
       <p class="ui-error project-modal-error" id="project-task-error" role="alert"></p>
       <div class="project-modal-actions">
         <button type="button" class="ui-button ui-button--danger is-danger hidden" id="project-task-delete-btn">删除任务</button>
@@ -108,15 +107,7 @@
   </div>
 </div>
 
-<div class="project-modal-backdrop hidden" id="project-choice-modal">
-  <div class="project-modal-card project-modal-card-small" role="dialog" aria-modal="true" aria-labelledby="project-choice-title">
-    <div class="project-modal-header">
-      <div><h2 id="project-choice-title">选择下一步</h2></div>
-      <button type="button" class="ui-icon-button project-modal-close" onclick="closeProjectChoiceModal()" aria-label="关闭">×</button>
-    </div>
-    <div class="project-choice-list" id="project-choice-list"></div>
-  </div>
-</div>
+
 
 <div class="project-modal-backdrop hidden" id="project-confirm-modal">
   <div class="project-modal-card project-modal-card-small" role="dialog" aria-modal="true" aria-labelledby="project-confirm-title">

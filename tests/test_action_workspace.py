@@ -33,52 +33,71 @@ def create_project(client, headers):
     return client.post("/api/projects", json={"name": "英语提升"}, headers=headers).get_json()["project"]
 
 
-def test_growth_plan_and_undated_obligation_have_distinct_views(workspace):
+def test_old_plan_is_migrated_to_a_note_without_becoming_a_deadline(workspace):
     c, h = workspace
-    p = create_project(c, h)
+    project = create_project(c, h)
     today = workspace_service.datetime.now(workspace_service.CST).date().isoformat()
-    growth = c.post(f"/api/projects/{p['id']}/tasks", json={"name": "练习听力", "planned_on": today, "details": "先听音频，再核对原文。"}, headers=h).get_json()["task"]
-    hard = c.post(f"/api/projects/{p['id']}/tasks", json={"name": "核实报名资格", "commitment": "obligation"}, headers=h).get_json()["task"]
-    assert growth["commitment"] == "growth" and growth["due_date"] is None
-    assert [a["title"] for a in c.get("/api/projects/todos").get_json()["items"]] == [growth["name"]]
-    agenda = c.get(f"/api/agenda?start={today}&end={today}").get_json()
-    assert agenda["days"][0]["planned"][0]["title"] == growth["name"]
-    assert agenda["days"][0]["deadlines"] == []
-    assert "sync_status" in agenda
-    assert {a["title"] for a in agenda["unscheduled"]} == {growth["name"], hard["name"]}
+    task = c.post(f"/api/projects/{project['id']}/tasks", headers=h, json={
+        "name": "练习听力", "planned_on": today, "details": "先听音频。",
+    }).get_json()["task"]
+    assert task["details"] == f"先听音频。\n\n原计划日期：{today}"
+    assert task["due_date"] is None and "planned_on" not in task
+    assert not c.get("/api/projects/todos").get_json()["items"]
+    path = f"/api/actions/project:{project['id']}:{task['id']}"
+    assert c.put(path, headers=h, json={"highlighted": True}).status_code == 200
+    assert [item["title"] for item in c.get("/api/projects/todos").get_json()["items"]] == ["练习听力"]
 
 
-def test_schedule_ref_tracks_rename_completion_and_cancel_keeps_action(workspace):
+def test_legacy_schedule_survives_task_changes_and_can_be_edited_independently(workspace):
     c, h = workspace
-    p = create_project(c, h)
-    task = project_store.create_task("alice", p["id"], {"name": "练习听力", "planned_on": "2026-09-14"})
-    ref = f"project:{p['id']}:{task['id']}"
-    item = c.post("/api/schedule/one-off", json={"action_ref": ref, "date": "2026-09-14", "start_time": "19:00", "end_time": "19:25"}, headers=h).get_json()["item"]
-    c.put(f"/api/actions/{ref}", json={"title": "复习听力错题", "expected_updated_at": task["updated_at"]}, headers=h)
-    agenda = c.get("/api/agenda?start=2026-09-14&end=2026-09-14").get_json()
-    assert agenda["days"][0]["timed"][0]["title"] == "复习听力错题"
-    assert agenda["days"][0]["planned"] == []
+    project = create_project(c, h)
+    task = project_store.create_task("alice", project["id"], {"name": "练习听力", "planned_on": "2026-09-14"})
+    ref = f"project:{project['id']}:{task['id']}"
+    item = schedule_store.create_item("alice", "one_off", {
+        "title": task["name"], "action_ref": ref, "occurrence_done": True,
+        "date": "2026-09-14", "start_time": "19:00", "end_time": "19:25",
+    })
+    path = user_paths.user_dir("alice") / "schedule_items.json"
+    before = path.read_bytes()
+    calendar_url = "/api/agenda?start=2026-09-14&end=2026-09-14"
+    c.put(f"/api/actions/{ref}", json={"title": "复习听力错题"}, headers=h)
+    day = c.get(calendar_url).get_json()["days"][0]
+    assert not day["planned"]
+    assert c.get(f"/api/actions/{ref}").get_json()["action"]["title"] == "复习听力错题"
+    assert day["timed"][0]["title"] == "练习听力"
+    assert "action_ref" not in day["timed"][0] and "occurrence_done" not in day["timed"][0]
+    assert path.read_bytes() == before
+
     c.put(f"/api/actions/{ref}", json={"done": True}, headers=h)
-    assert c.get("/api/agenda?start=2026-09-14&end=2026-09-14").get_json()["days"][0]["timed"][0]["done"] is True
-    c.delete(f"/api/schedule/one-off/{item['id']}", headers=h)
+    url = f"/api/schedule/one-off/{item['id']}"
+    updated = c.put(url, json={"title": "图书馆练习", "expected_updated_at": item["updated_at"]}, headers=h)
+    assert updated.status_code == 200
+    assert updated.get_json()["item"]["title"] == "图书馆练习"
+    raw_item = json.loads(path.read_bytes())["one_off"][0]
+    assert raw_item["action_ref"] == ref and raw_item["occurrence_done"] is True
+    c.delete(url, headers=h)
     assert c.get(f"/api/actions/{ref}").get_json()["action"]["done"] is True
-    c.put(f"/api/actions/{ref}", json={"done": False}, headers=h)
-    assert c.get("/api/agenda?start=2026-09-14&end=2026-09-14").get_json()["days"][0]["planned"][0]["ref"] == ref
 
 
-def test_recurrence_completion_is_per_occurrence(workspace):
+def test_schedule_completion_is_retired_and_weekly_time_blocks_remain(workspace):
     c, h = workspace
-    p = create_project(c, h)
-    task = project_store.create_task("alice", p["id"], {"name": "每周听力练习"})
-    ref = f"project:{p['id']}:{task['id']}"
-    item = c.post("/api/schedule/recurring", json={"action_ref": ref, "weekday": 0, "start_date": "2026-09-14", "end_date": "2026-09-28", "start_time": "19:00", "end_time": "19:25"}, headers=h).get_json()["item"]
-    result = c.put(f"/api/schedule/recurring/{item['id']}/occurrence", json={"date": "2026-09-14", "done": True}, headers=h)
-    assert result.status_code == 200
-    agenda = c.get("/api/agenda?start=2026-09-14&end=2026-09-21").get_json()
-    assert agenda["days"][0]["timed"][0]["occurrence_done"] is True
-    assert agenda["days"][7]["timed"][0]["occurrence_done"] is False
-    assert c.get(f"/api/actions/{ref}").get_json()["action"]["done"] is False
-    assert c.put(f"/api/schedule/recurring/{item['id']}/occurrence", json={"date": "2026-09-15", "done": True}, headers=h).status_code == 404
+    item = c.post("/api/schedule/recurring", json={
+        "title": "每周听力练习", "weekday": 0, "start_date": "2026-09-14", "end_date": "2026-09-28",
+        "start_time": "19:00", "end_time": "19:25",
+    }, headers=h).get_json()["item"]
+    path = user_paths.user_dir("alice") / "schedule_items.json"
+    before = path.read_bytes()
+    suffix = f"/schedule/recurring/{item['id']}/occurrence"
+    payload = {"date": "2026-09-14", "done": True}
+    assert c.put("/api" + suffix, json=payload, headers=h).status_code == 410
+    token = agent_auth.create_token("alice", scopes=["read", "write"])
+    assert c.put("/api/agent/v1" + suffix, json=payload,
+                 headers={"Authorization": f"Bearer {token}"}).status_code == 410
+    assert path.read_bytes() == before
+    days = c.get("/api/agenda?start=2026-09-14&end=2026-09-21").get_json()["days"]
+    for day in (days[0], days[7]):
+        assert day["timed"][0]["title"] == "每周听力练习"
+        assert "occurrence_done" not in day["timed"][0]
 
 
 def test_legacy_title_and_due_are_preserved_until_explicit_edit(workspace):
@@ -89,12 +108,12 @@ def test_legacy_title_and_due_are_preserved_until_explicit_edit(workspace):
     tomorrow = (today + timedelta(days=1)).isoformat()
     path.write_text(json.dumps({"version": 2, "projects": [{"id": 1, "name": "英语", "tasks": [{"id": 7, "name": long_title, "due_date": today.isoformat()}]}]}, ensure_ascii=False), encoding="utf-8")
     action = c.get("/api/actions/project:1:7").get_json()["action"]
-    assert action["commitment"] == "legacy"
+    assert "commitment" not in action
     assert c.get("/api/projects/todos").get_json()["count"] == 1
     c.put("/api/actions/project:1:7", json={"title": "完成听力练习", "details": long_title, "commitment": "growth", "planned_on": tomorrow, "due_date": None}, headers=h)
     action = c.get("/api/actions/project:1:7").get_json()["action"]
     assert action["original_name"] == long_title and action["id"] == 7
-    assert action["due_date"] is None and action["planned_on"] == tomorrow
+    assert action["due_date"] is None and f"原计划日期：{tomorrow}" in action["details"]
     assert c.get("/api/projects/todos").get_json()["count"] == 0
 
 
@@ -122,7 +141,7 @@ def test_agent_uses_same_actions_aggregate_and_account_boundary(workspace):
     bearer = {"Authorization": f"Bearer {token}"}
     p = create_project(c, h)
     today = workspace_service.datetime.now(workspace_service.CST).date().isoformat()
-    res = c.post(f"/api/agent/v1/projects/{p['id']}/tasks", headers=bearer, json={"name": "完成听力练习", "commitment": "growth", "planned_on": today, "request_id": "agent-task"})
+    res = c.post(f"/api/agent/v1/projects/{p['id']}/tasks", headers=bearer, json={"name": "完成听力练习", "highlighted": True, "request_id": "agent-task"})
     assert res.status_code == 201
     ref = res.get_json()["ref"]
     assert c.get(f"/api/agent/v1/actions/{ref}", headers=bearer).get_json()["action"]["title"] == "完成听力练习"
@@ -148,39 +167,44 @@ def test_bad_titles_dates_and_references_do_not_write(workspace):
     assert c.get("/api/agenda?start=2026-09-30&end=2026-09-01").status_code == 400
 
 
-def test_single_occurrence_edit_is_atomic_and_retry_safe(workspace):
+def test_legacy_weekly_exception_survives_without_creating_new_exceptions(workspace):
     c, h = workspace
-    recurring = schedule_store.create_item("alice", "recurring", {"title": "每周讨论", "weekday": 0, "start_date": "2026-09-14", "start_time": "19:00", "end_time": "20:00", "enabled": True})
+    recurring = schedule_store.create_item("alice", "recurring", {
+        "title": "每周讨论", "weekday": 0, "start_date": "2026-09-14", "end_date": "2026-09-21",
+        "start_time": "19:00", "end_time": "20:00", "skipped_dates": ["2026-09-14"],
+        "completed_dates": ["2026-09-21"],
+    })
+    replacement = schedule_store.create_item("alice", "one_off", {
+        "title": "改到周二讨论", "date": "2026-09-15", "start_time": "20:00", "end_time": "21:00",
+        "occurrence_done": True,
+    })
+    path = user_paths.user_dir("alice") / "schedule_items.json"
+    before = path.read_bytes()
     url = f"/api/schedule/recurring/{recurring['id']}/exception"
-    bad = {"date": "2026-09-14", "changes": {"title": "讨论", "start_time": "25:00", "end_time": "26:00"}}
-    assert c.post(url, headers=h, json=bad).status_code == 400
-    assert not schedule_store.load_items("alice")["recurring"][0].get("skipped_dates")
-    recurring = schedule_store.complete_occurrence("alice", "recurring", recurring["id"], "2026-09-14", True)
-    payload = {"date": "2026-09-14", "expected_updated_at": recurring["updated_at"],
-               "changes": {"title": "本次讨论", "start_time": "20:00", "end_time": "21:00", "request_id": "exception-1"}}
-    first = c.post(url, headers=h, json=payload)
-    second = c.post(url, headers=h, json=payload)
-    assert first.status_code == second.status_code == 200
-    assert first.get_json()["item"]["id"] == second.get_json()["item"]["id"]
-    agenda = c.get("/api/agenda?start=2026-09-14&end=2026-09-21").get_json()
-    assert [e["title"] for e in agenda["days"][0]["timed"]] == ["本次讨论"]
-    assert [e["title"] for e in agenda["days"][7]["timed"]] == ["每周讨论"]
-    assert agenda["days"][0]["timed"][0]["occurrence_done"] is True
-    assert agenda["days"][7]["timed"][0]["occurrence_done"] is False
+    assert c.post(url, headers=h, json={"date": "2026-09-21", "cancel": True}).status_code == 410
+    assert path.read_bytes() == before
+
+    days = c.get("/api/agenda?start=2026-09-14&end=2026-09-21").get_json()["days"]
+    assert not days[0]["timed"]
+    assert days[1]["timed"][0]["id"] == replacement["id"]
+    assert days[7]["timed"][0]["id"] == recurring["id"]
+    events = workspace_service._calendar_items("alice", category="schedule")
+    assert {event["title"] for event in events} == {"改到周二讨论", "每周讨论"}
 
 
-def test_schedule_partial_edit_preserves_link_and_retry_after_rename(workspace):
+def test_schedule_partial_edit_preserves_standalone_request_id_and_checks_version(workspace):
     c, h = workspace
-    p = create_project(c, h)
-    task = project_store.create_task("alice", p["id"], {"name": "听力"})
-    ref = f"project:{p['id']}:{task['id']}"
-    payload = {"action_ref": ref, "date": "2026-09-14", "start_time": "19:00", "end_time": "19:25", "request_id": "block-1"}
-    item = c.post("/api/schedule/one-off", headers=h, json=payload).get_json()["item"]
-    c.put(f"/api/actions/{ref}", headers=h, json={"title": "听力复盘"})
-    assert c.post("/api/schedule/one-off", headers=h, json=payload).get_json()["item"]["id"] == item["id"]
-    result = c.put(f"/api/schedule/one-off/{item['id']}", headers=h, json={"start_time": "19:05", "expected_updated_at": item["updated_at"]})
+    payload = {"title": "听力", "date": "2026-09-14", "start_time": "19:00", "end_time": "19:25", "request_id": "block-1"}
+    collection = "/api/schedule/one-off"
+    item = c.post(collection, headers=h, json=payload).get_json()["item"]
+    url = f"{collection}/{item['id']}"
+    changes = {"start_time": "19:05", "expected_updated_at": item["updated_at"]}
+    result = c.put(url, headers=h, json=changes)
     assert result.status_code == 200
-    assert result.get_json()["item"]["action_ref"] == ref
+    assert result.get_json()["item"]["title"] == "听力"
+    assert c.put(url, headers=h, json=changes).status_code == 409
+    assert c.post(collection, headers=h, json=payload).get_json()["item"]["id"] == item["id"]
+    assert c.post(collection, headers=h, json={**payload, "title": "不同事项"}).status_code == 409
 
 
 def test_platform_deadline_uses_shanghai_day_and_preserves_cache(workspace):

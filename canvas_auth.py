@@ -23,7 +23,7 @@ from user_paths import user_dir
 logger = logging.getLogger(__name__)
 
 CST = timezone(timedelta(hours=8))
-_state_store = PlatformStateStore(lambda username: user_dir(username) / "canvas_state.json", str)
+_state_store = PlatformStateStore(lambda username: user_dir(username) / "canvas_state.json", str, cache_filename="canvas_cache.json")
 
 
 def get_feed_url(username):
@@ -240,7 +240,6 @@ def delete_expired_hidden(username, expired_ids):
     return _state_store.delete_expired_hidden(username, expired_ids)
 
 
-delete_expired_completed = _state_store.delete_expired_completed
 
 
 def update_state(username, action, item_id):

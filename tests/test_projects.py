@@ -56,7 +56,7 @@ def test_create_and_edit_project_without_automatic_main(tmp_path, monkeypatch):
     )
 
     payload = client.get("/api/projects").get_json()
-    assert payload["main_project_id"] is None
+    assert "main_project_id" not in payload
     assert project["status"] == "active"
     assert project["objective"] == "能够完成数学建模数据处理"
     assert project["completed_count"] == 0
@@ -71,38 +71,23 @@ def test_create_and_edit_project_without_automatic_main(tmp_path, monkeypatch):
     assert updated["due_date"] is None
 
 
-def test_main_project_is_unique_and_cleared_on_complete_or_archive(tmp_path, monkeypatch):
+def test_projects_keep_manual_order_when_status_changes(tmp_path, monkeypatch):
     client, headers = _client(tmp_path, monkeypatch)
-    first = _create_project(client, headers, "项目一")
-    second = _create_project(client, headers, "项目二")
-
-    _post(client, headers, f"/api/projects/{first['id']}/set-main")
-    result = _post(client, headers, f"/api/projects/{second['id']}/set-main").get_json()
-    assert result["main_project_id"] == second["id"]
-
-    completed = _post(client, headers, f"/api/projects/{second['id']}/complete").get_json()
-    assert completed["project"]["status"] == "completed"
-    assert completed["main_project_id"] is None
-
-    _post(client, headers, f"/api/projects/{first['id']}/set-main")
-    archived = _post(client, headers, f"/api/projects/{first['id']}/archive").get_json()
-    assert archived["project"]["status"] == "archived"
-    assert archived["main_project_id"] is None
+    first = _create_project(client, headers, "第一个")
+    second = _create_project(client, headers, "第二个")
+    assert client.post(f"/api/projects/{second['id']}/set-main", headers=headers).status_code == 410
+    def active_ids():
+        return [p["id"] for p in client.get("/api/projects/overview").get_json()["active_projects"]]
+    assert active_ids() == [first["id"], second["id"]]
+    assert client.post(f"/api/projects/{first['id']}/complete", headers=headers).status_code == 200
+    assert active_ids() == [second["id"]]
+    assert client.post(f"/api/projects/{first['id']}/reopen", headers=headers).status_code == 200
+    assert active_ids() == [second["id"], first["id"]]
 
 
-def test_unset_main_project_clears_pinned_project(tmp_path, monkeypatch):
+def test_old_pin_route_is_retired(tmp_path, monkeypatch):
     client, headers = _client(tmp_path, monkeypatch)
-    first = _create_project(client, headers, "项目一")
-    _post(client, headers, f"/api/projects/{first['id']}/set-main")
-    overview = client.get("/api/projects/overview").get_json()
-    assert overview["main_project"]["id"] == first["id"]
-
-    unset_resp = _post(client, headers, "/api/projects/unset-main").get_json()
-    assert unset_resp["ok"] is True
-    assert unset_resp["main_project_id"] is None
-
-    overview_after = client.get("/api/projects/overview").get_json()
-    assert overview_after["main_project"] is None
+    assert client.post("/api/projects/unset-main", headers=headers).status_code == 410
 
 
 def test_groups_create_rename_reorder_and_nonempty_delete_moves_tasks(tmp_path, monkeypatch):
@@ -147,7 +132,7 @@ def test_groups_create_rename_reorder_and_nonempty_delete_moves_tasks(tmp_path, 
     assert next(item for item in refreshed["tasks"] if item["id"] == task["id"])["group_id"] is None
 
 
-def test_task_crud_next_action_completion_and_stats(tmp_path, monkeypatch):
+def test_task_crud_stars_completion_and_stats(tmp_path, monkeypatch):
     client, headers = _client(tmp_path, monkeypatch)
     project = _create_project(client, headers)
     first = _create_task(
@@ -156,7 +141,7 @@ def test_task_crud_next_action_completion_and_stats(tmp_path, monkeypatch):
         project["id"],
         "阅读 NumPy 文档",
         due_date="2026-07-30",
-        is_next_action=True,
+        highlighted=True,
     )
     second = _create_task(client, headers, project["id"], "完成练习")
 
@@ -165,14 +150,14 @@ def test_task_crud_next_action_completion_and_stats(tmp_path, monkeypatch):
         json={
             "name": "完成数组练习",
             "due_date": "2026-08-01",
-            "is_next_action": True,
+            "highlighted": True,
         },
         headers=headers,
     ).get_json()["task"]
-    assert updated["is_next_action"] is True
+    assert updated["highlighted"] is True
 
     refreshed = client.get("/api/projects").get_json()["projects"][0]
-    assert next(task for task in refreshed["tasks"] if task["id"] == first["id"])["is_next_action"] is False
+    assert next(task for task in refreshed["tasks"] if task["id"] == first["id"])["highlighted"] is True
     assert refreshed["pending_count"] == 2
 
     done = client.put(
@@ -181,7 +166,7 @@ def test_task_crud_next_action_completion_and_stats(tmp_path, monkeypatch):
         headers=headers,
     ).get_json()["task"]
     assert done["done"] is True
-    assert done["is_next_action"] is False
+    assert done["highlighted"] is True
     assert done["completed_at"]
 
     restored = client.put(
@@ -199,76 +184,21 @@ def test_task_crud_next_action_completion_and_stats(tmp_path, monkeypatch):
     refreshed = client.get("/api/projects").get_json()["projects"][0]
     assert refreshed["pending_count"] == 1
     assert [task["id"] for task in refreshed["tasks"]] == [second["id"]]
-    assert refreshed["tasks"][0]["is_next_action"] is True
+    assert refreshed["tasks"][0]["highlighted"] is True
 
 
-def test_next_action_is_never_empty_while_pending_tasks_exist(tmp_path, monkeypatch):
+def test_completion_does_not_promote_another_task(tmp_path, monkeypatch):
     client, headers = _client(tmp_path, monkeypatch)
-    project = _create_project(client, headers, "默认下一步测试")
-
-    # 1. Creating first task without is_next_action automatically sets it as next action
-    t1 = _create_task(client, headers, project["id"], "步骤一")
-    assert t1["is_next_action"] is True
-
-    # 2. Creating second task without is_next_action keeps t1 as next action
-    t2 = _create_task(client, headers, project["id"], "步骤二")
-    t3 = _create_task(client, headers, project["id"], "步骤三")
-    assert t2["is_next_action"] is False
-    assert t3["is_next_action"] is False
-
-    # 3. User can manually switch next action to t3
-    switched = client.put(
-        f"/api/projects/{project['id']}/tasks/{t3['id']}",
-        json={"is_next_action": True},
-        headers=headers,
-    ).get_json()["task"]
-    assert switched["is_next_action"] is True
-    ov = client.get("/api/projects/overview").get_json()["active_projects"][0]
-    assert ov["next_action"]["id"] == t3["id"]
-
-    # 4. Unchecking is_next_action on t3 promotes the first other pending task (t1)
-    unchecked = client.put(
-        f"/api/projects/{project['id']}/tasks/{t3['id']}",
-        json={"is_next_action": False},
-        headers=headers,
-    ).get_json()["task"]
-    assert unchecked["is_next_action"] is False
-    ov = client.get("/api/projects/overview").get_json()["active_projects"][0]
-    assert ov["next_action"]["id"] == t1["id"]
-
-    # 5. Completing current next action (t1) automatically promotes t2
-    client.put(
-        f"/api/projects/{project['id']}/tasks/{t1['id']}",
-        json={"done": True},
-        headers=headers,
-    )
-    ov = client.get("/api/projects/overview").get_json()["active_projects"][0]
-    assert ov["next_action"]["id"] == t2["id"]
-
-    # 6. Deleting current next action (t2) automatically promotes t3
-    client.delete(
-        f"/api/projects/{project['id']}/tasks/{t2['id']}",
-        headers=headers,
-    )
-    ov = client.get("/api/projects/overview").get_json()["active_projects"][0]
-    assert ov["next_action"]["id"] == t3["id"]
-
-    # 7. Unchecking is_next_action on the ONLY remaining pending task (t3) keeps it True
-    only_remaining = client.put(
-        f"/api/projects/{project['id']}/tasks/{t3['id']}",
-        json={"is_next_action": False},
-        headers=headers,
-    ).get_json()["task"]
-    assert only_remaining["is_next_action"] is True
-
-    # 8. Completing the last pending task leaves next_action as None
-    client.put(
-        f"/api/projects/{project['id']}/tasks/{t3['id']}",
-        json={"done": True},
-        headers=headers,
-    )
-    ov = client.get("/api/projects/overview").get_json()["active_projects"][0]
-    assert ov["next_action"] is None
+    project = _create_project(client, headers)
+    first = _create_task(client, headers, project["id"], "步骤一", highlighted=True)
+    second = _create_task(client, headers, project["id"], "步骤二")
+    assert not second["highlighted"]
+    url = f"/api/projects/{project['id']}/tasks/{first['id']}"
+    assert client.put(url, headers=headers, json={"done": True}).status_code == 200
+    items = client.get("/api/projects/todos").get_json()["items"]
+    assert [(item["task_id"], item["done"]) for item in items] == [(first["id"], True)]
+    assert client.put(url, headers=headers, json={"done": False}).status_code == 200
+    assert not client.get("/api/projects/todos").get_json()["items"][0]["done"]
 
 
 def test_task_move_and_reorder_validates_complete_order(tmp_path, monkeypatch):
@@ -328,25 +258,43 @@ def test_complete_archive_and_reopen_preserve_unfinished_tasks(tmp_path, monkeyp
     assert archived["archived_at"]
 
 
-def test_project_overview_main_only_and_upcoming_task_order(tmp_path, monkeypatch):
+def test_project_overview_summarizes_active_projects_without_a_pinned_task(tmp_path, monkeypatch):
     client, headers = _client(tmp_path, monkeypatch)
-    main = _create_project(client, headers, "主项目", objective="一句话目标", due_date="2026-07-30")
+    project = _create_project(client, headers, "竞赛", objective="一句话目标")
     _create_project(client, headers, "另一个项目")
-    next_task = _create_task(client, headers, main["id"], "下一步", is_next_action=True)
-    overdue = _create_task(client, headers, main["id"], "逾期", due_date="2026-01-01")
-    dated = _create_task(client, headers, main["id"], "有日期", due_date="2026-08-01")
-    _create_task(client, headers, main["id"], "无日期")
-    _post(client, headers, f"/api/projects/{main['id']}/set-main")
-
+    _create_task(client, headers, project["id"], "逾期", due_date="2020-01-01")
+    _create_task(client, headers, project["id"], "无日期")
     overview = client.get("/api/projects/overview").get_json()
-    assert overview["main_project"]["id"] == main["id"]
-    assert overview["main_project"]["next_action"]["id"] == next_task["id"]
-    assert [task["id"] for task in overview["main_project"]["upcoming_tasks"]] == [
-        overdue["id"],
-        dated["id"],
-    ]
-    assert overview["main_project"]["hidden_task_count"] == 1
+    entry = overview["active_projects"][0]
+    assert (entry["id"], entry["pending_count"], entry["overdue_count"]) == (project["id"], 2, 1)
+    assert "main_project" not in overview and "next_action" not in entry
     assert overview["active_project_count"] == 2
+
+
+def test_project_overview_recomputes_recent_task_from_pending_deadlines(tmp_path, monkeypatch):
+    client, headers = _client(tmp_path, monkeypatch)
+    project_id = _create_project(client, headers)["id"]
+    tasks_url = f"/api/projects/{project_id}/tasks"
+    first_group = _post(client, headers, f"/api/projects/{project_id}/groups", {"name": "准备"}).get_json()["group"]
+    second_group = _post(client, headers, f"/api/projects/{project_id}/groups", {"name": "交付"}).get_json()["group"]
+    ungrouped = _create_task(client, headers, project_id, "无截止")
+    grouped = _create_task(client, headers, project_id, "按分组顺序", group_id=first_group["id"])
+    later = _create_task(client, headers, project_id, "较晚截止", due_date="2026-12-12")
+    second = _create_task(client, headers, project_id, "同日后分组", due_date="2026-12-06", group_id=second_group["id"])
+    first = _create_task(client, headers, project_id, "同日前分组", due_date="2026-12-06", group_id=first_group["id"])
+    finished = _create_task(client, headers, project_id, "已完成的较早任务", due_date="2026-12-05")
+    assert client.put(f"{tasks_url}/{finished['id']}", headers=headers, json={"done": True}).status_code == 200
+
+    def recent_task():
+        overview = client.get("/api/projects/overview").get_json()
+        return overview["active_projects"][0]["recent_task"]
+
+    for task in (first, second, later, grouped, ungrouped):
+        assert recent_task() == {key: task[key] for key in ("id", "name", "due_date")}
+        assert client.put(f"{tasks_url}/{task['id']}", headers=headers, json={"done": True}).status_code == 200
+    assert recent_task() is None
+    assert client.put(f"{tasks_url}/{first['id']}", headers=headers, json={"done": False}).status_code == 200
+    assert recent_task()["id"] == first["id"]
 
 
 def test_project_and_group_order_and_last_viewed_are_persisted(tmp_path, monkeypatch):

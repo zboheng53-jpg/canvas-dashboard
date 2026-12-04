@@ -130,23 +130,11 @@ Completed parents suppress all their subtasks. Completed or undated subtasks are
 
 All six imported platforms support local subtasks via `external_subtasks.py` and `/api/external-subtasks`. Records use stable `source:item_id` keys and never modify upstream caches. Dates in platform todo responses use Shanghai time and a full `YYYY-MM-DD` date, with time included when present; legacy cached display strings are normalized during projection.
 
-## AI Agent Integration (MCP and Skills)
+## AI Agent Integration
 
-The Agent integration enables external AI assistants (such as Claude Desktop, Cursor, Cline, Claude Code, and Antigravity) to securely query and manipulate dashboard data on behalf of the user.
+The dashboard serves six versioned tools over `/mcp` (Streamable HTTP) and `/api/agent/v2/tools/<name>`. They share the same per-account preferences, change cursor, and permission checks. The dedicated account sync loop uses the existing bounded HTTP executor and the separate Zhihuishu worker.
 
-### Security and Token Lifecycle
-
-- **Cryptographic Token**: Tokens are high-entropy strings prefixed with `cda_`.
-- **Hashed Storage**: `agent_auth.py` persists only the SHA-256 hash in `data/users/<username>/agent_token.json`. The raw token is displayed only once upon generation.
-- **Validation**: Incoming requests authenticate via HTTP header `Authorization: Bearer <cda_token>`. The hash is verified in constant time (`hmac.compare_digest`).
-- **Instant Revocation**: Users can revoke or regenerate their token at any time from the web console. Revocation immediately clears the token record, rejecting future agent requests.
-- **CSRF Exemption**: Agent API routes (`/api/agent/v1/...`) bypass browser cookie-session CSRF requirements, relying purely on Bearer token authentication.
-
-### MCP and Skills Protocols
-
-- **MCP Server (`agent_mcp.py`)**: A standalone, zero-dependency script written with the Python 3 standard library. It speaks JSON-RPC 2.0 over standard I/O (stdio) to interact with tools like Claude Desktop, Cursor, and Cline. It exposes tools for querying today's schedule, full semester timetables, aggregated multi-platform todos, adding and completing todos, inspecting long-term projects, and retrieving platform sync statuses.
-- **Agent Skill**: Standard `SKILL.md` packaging for agent platforms (e.g. Claude Code, Antigravity) with self-contained client scripts.
-- **Export Packaging**: The web endpoints `/api/agent/export/mcp-bundle.zip` and `/api/agent/export/skill-bundle.zip` generate ready-to-run bundles containing the server/client scripts and configuration.
+Agent tokens are stored as SHA-256 hashes. A newly issued v2 token can perform reads to verify the connection. The first successful read activates the token and invalidates the account's older credentials. The download bundles provide legacy stdio and Skill clients until that account switches.
 
 ## Dashboard V2 Schedule And Projects
 
@@ -181,4 +169,4 @@ Each release links to shared `data/`, creates its own `.venv/`, and records inst
 
 Operational commands and rollback procedure are in `docs/operations.md`.
 
-Project and task deletion is permanent within the same locked project store, with no recycle bin. The historical `materials` / `material_entries` fields are read-only compatibility data: they are preserved for restored projects but no longer written or shown by the UI. Agenda and calendar projections suppress inactive/deleted project references without deleting schedule history.
+Project and task deletion is permanent within the same locked project store, with no recycle bin. The historical `materials` / `material_entries` fields are read-only compatibility data: they are preserved for restored projects but no longer written or shown by the UI. Agenda and calendar projections display saved personal time blocks independently of project status. Existing occurrence exceptions and schedule history are retained.

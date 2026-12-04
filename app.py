@@ -31,7 +31,6 @@ from static_assets import load_manifest
 from action_contract import ActionConflictError, ActionValidationError
 from agent_mcp import WRITING_RULES
 from canvas_auth import (
-    delete_expired_completed as delete_canvas_expired_completed,
     cached_items as canvas_cached_items,
     delete_expired_hidden as delete_canvas_expired_hidden,
     fetch_canvas_planner,
@@ -50,7 +49,6 @@ from datetime import datetime, timedelta
 from external_subtasks import attach_subtasks, save_subtasks
 from flask import Flask, abort, g, jsonify, redirect, render_template, request, session
 from haoke_client import (
-    delete_expired_completed as delete_haoke_expired_completed,
     clear_credentials as clear_haoke_credentials,
     delete_expired_hidden as delete_haoke_expired_hidden,
     fetch_haoke_todos,
@@ -65,7 +63,6 @@ from haoke_client import (
     update_state as update_haoke_state,
 )
 from ketangpai_client import (
-    delete_expired_completed as delete_ktp_expired_completed,
     delete_expired_hidden as delete_ktp_expired_hidden,
     fetch_assignments as fetch_ktp_assignments,
     fetch_courses as fetch_ktp_courses,
@@ -88,7 +85,6 @@ from services.academic import _check_today_holiday, get_term_info
 from services.workspace import CALENDAR_CATEGORIES, CATEGORY_ALIASES, _calendar_items, _parse_calendar_due
 from storage import JsonFileCorruptionError, read_json_file
 from tongji_oj_client import (
-    delete_expired_completed as delete_tjoj_expired_completed,
     delete_expired_hidden as delete_tjoj_expired_hidden,
     get_selected_course as get_tjoj_selected_course,
     has_credentials as has_tjoj_credentials,
@@ -113,7 +109,6 @@ from web_common import (
 )
 from werkzeug.middleware.proxy_fix import ProxyFix
 from zhixuemeng_client import (
-    delete_expired_completed as delete_zxm_expired_completed,
     delete_expired_hidden as delete_zxm_expired_hidden,
     fetch_assignments as fetch_zxm_assignments,
     fetch_courses as fetch_zxm_courses,
@@ -530,7 +525,7 @@ def _clear_json_file(path: Path) -> None:
 def _require_login():
     if request.endpoint in _LOGIN_EXEMPT_ENDPOINTS or request.endpoint is None:
         return
-    if request.path.startswith("/api/agent/v1/"):
+    if request.path.startswith(("/api/agent/v1/", "/api/agent/v2/")) or request.path == "/mcp":
         return
     username = session.get("username")
     if not username:
@@ -597,7 +592,7 @@ def _release_account_operation(error=None):
 def _protect_csrf():
     if request.method not in _CSRF_METHODS:
         return
-    if request.path.startswith("/api/agent/v1/"):
+    if request.path.startswith(("/api/agent/v1/", "/api/agent/v2/")) or request.path == "/mcp":
         return
     expected = session.get(_CSRF_SESSION_KEY)
     supplied = request.headers.get(_CSRF_HEADER, "")
@@ -1177,7 +1172,6 @@ def api_canvas_todos():
         result,
         state,
         expire_hidden=lambda expired_ids: delete_canvas_expired_hidden(username, expired_ids),
-        expire_completed=lambda items, now: delete_canvas_expired_completed(username, items, now),
         now=datetime.now(CST),
     )
     result = attach_subtasks(username, "canvas", result)
@@ -1274,7 +1268,6 @@ def api_haoke_todos():
         result,
         state,
         expire_hidden=lambda expired_ids: delete_haoke_expired_hidden(username, expired_ids),
-        expire_completed=lambda items, now: delete_haoke_expired_completed(username, items, now),
         now=datetime.now(CST),
     )
     result = attach_subtasks(username, "haoke", result)
@@ -1400,7 +1393,6 @@ def api_zxm_todos():
         state,
         items_key="items",
         expire_hidden=lambda expired_ids: delete_zxm_expired_hidden(username, expired_ids),
-        expire_completed=lambda items, now: delete_zxm_expired_completed(username, items, now),
         now=datetime.now(CST),
     )
     result = attach_subtasks(username, "zhixuemeng", result)
@@ -1524,7 +1516,6 @@ def api_ktp_todos():
         state,
         items_key="items",
         expire_hidden=lambda expired_ids: delete_ktp_expired_hidden(username, expired_ids),
-        expire_completed=lambda items, now: delete_ktp_expired_completed(username, items, now),
         now=datetime.now(CST),
     )
     result = attach_subtasks(username, "ketangpai", result)
@@ -1672,7 +1663,6 @@ def api_tjoj_todos():
         state,
         items_key="items",
         expire_hidden=lambda expired_ids: delete_tjoj_expired_hidden(username, expired_ids),
-        expire_completed=lambda items, now: delete_tjoj_expired_completed(username, items, now),
         now=datetime.now(CST),
     )
     result = attach_subtasks(username, "tongjioj", result)
@@ -1751,8 +1741,7 @@ def api_zhihuishu_todos():
         "fetched_at": cache["fetched_at"],
         "status": status,
     }
-    result = build_platform_todos_response(result, state, now=datetime.now(CST),
-        expire_completed=lambda items, now: zhihuishu_store.delete_expired_completed(username, items, now))
+    result = build_platform_todos_response(result, state, now=datetime.now(CST))
     result = attach_subtasks(username, "zhihuishu", result)
     state_name = "connected" if status.get("session") == "active" else platform_sync.get(username, "zhihuishu")["connection_state"]
     return jsonify(_attach_sync(result, "zhihuishu", connection_state=state_name))
@@ -2025,6 +2014,8 @@ def api_agent_token_info():
 @app.route("/api/agent/token", methods=["POST"])
 def api_agent_token_create():
     username = session["username"]
+    if agent_auth.get_token_info(username)["v2_cutover"]:
+        return api_error("legacy_agent_retired", "请从 Agent 接入页生成新版连接口令", 410)
     data = read_json_request() or {}
     name = str(data.get("name", "")).strip()
     scopes = data.get("scopes")
@@ -2227,6 +2218,8 @@ description: 通过用户授权管理 Canvas Dashboard 的责任待办、成长�
 
 app.register_blueprint(planning_bp)
 app.register_blueprint(agent_bp)
+from routes.agent_v2 import bp as agent_v2_bp
+app.register_blueprint(agent_v2_bp)
 
 
 if __name__ == "__main__":

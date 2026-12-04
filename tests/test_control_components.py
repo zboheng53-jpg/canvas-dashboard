@@ -23,6 +23,7 @@ BUTTON_EXCEPTIONS = {
     "mobile-attention-banner",
     "mobile-nav-item",
     "proj-name",
+    "proj-overview-all-card",  # The project card itself opens the project view.
     "project-todo-link",
     "project-browser-item",
     "project-choice-row",

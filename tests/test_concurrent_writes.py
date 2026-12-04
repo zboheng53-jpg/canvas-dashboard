@@ -84,7 +84,7 @@ def test_custom_todo_concurrent_posts_do_not_drop_items(isolated_app):
     assert all("labels" in item and "subtasks" in item for item in stored)
 
 
-def test_expired_custom_todo_cleanup_preserves_active_todos(isolated_app):
+def test_loading_completed_todos_preserves_active_and_completed_records(isolated_app):
     todo_file = isolated_app / "custom_todos.json"
     todo_file.write_text(
         json.dumps(
@@ -96,10 +96,10 @@ def test_expired_custom_todo_cleanup_preserves_active_todos(isolated_app):
         encoding="utf-8",
     )
 
-    todos = workspace_service._remove_expired_completed_todos("alice", date(2026, 7, 10))
+    todos = workspace_service._load_todos("alice")
 
-    assert [todo["id"] for todo in todos] == [2]
-    assert [todo["id"] for todo in json.loads(todo_file.read_text(encoding="utf-8"))] == [2]
+    assert [todo["id"] for todo in todos] == [1, 2]
+    assert [todo["id"] for todo in json.loads(todo_file.read_text(encoding="utf-8"))] == [1, 2]
 
 
 def test_platform_state_consecutive_updates_preserve_fields(tmp_path):

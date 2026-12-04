@@ -56,13 +56,12 @@ if seed_preview and args.scenario != "empty":
     day = lambda offset: (today + timedelta(days=offset)).isoformat()
 
     english = project_store.create_project("preview", {"name": "英语｜六级学习与持续提升", "objective": "稳定练习，记录听辨和词汇的进步", "materials": "项目资料示例：复用真题音频与错题记录。\n雅思暂缓；确认具体需求后再制定计划。"})
-    listening = project_store.create_task("preview", english["id"], {"name": "完成听力诊断与核心词复习", "details": "1. 用一段真题完成听力并对照原文。\n2. 区分词汇不认识与听音辨认困难。\n3. 学习 5–8 个核心词，遮住释义回忆。\n完成标准：留下主要障碍与待复习词。", "commitment": "growth", "planned_on": day(1), "estimate_minutes": 25, "is_next_action": True})
-    project_store.create_task("preview", english["id"], {"name": "核实六级报名资格与校内窗口", "details": "这是演示事项，未设置未经核实的截止日期。", "commitment": "obligation"})
+    listening = project_store.create_task("preview", english["id"], {"name": "完成听力诊断与核心词复习", "details": "1. 用一段真题完成听力并对照原文。\n2. 区分词汇不认识与听音辨认困难。\n3. 学习 5–8 个核心词，遮住释义回忆。\n完成标准：留下主要障碍与待复习词。", "planned_on": day(1), "estimate_minutes": 25, "highlighted": True})
+    project_store.create_task("preview", english["id"], {"name": "核实六级报名资格与校内窗口", "details": "这是演示事项，未设置未经核实的截止日期。"})
     gym = project_store.create_project("preview", {"name": "健身｜稳定训练与引体进步", "objective": "建立可持续的训练节奏"})
-    project_store.create_task("preview", gym["id"], {"name": "完成一次基础力量训练", "details": "按熟悉动作练习，记录感受和完成情况。", "commitment": "growth", "planned_on": day(2), "estimate_minutes": 45, "is_next_action": True})
+    project_store.create_task("preview", gym["id"], {"name": "完成一次基础力量训练", "details": "按熟悉动作练习，记录感受和完成情况。", "due_date": day(2), "estimate_minutes": 45})
     project_store.create_project("preview", {"name": "科研｜导师沟通到真实项目", "objective": "等待资料，收到后整理问题"})
     project_store.create_project("preview", {"name": "竞赛｜TU 主线与技术积累", "objective": "逐步沉淀技术笔记"})
-    project_store.set_main_project("preview", english["id"])
     homework = workspace_service._create_custom_action("preview", {"text": "提交自动控制实验报告", "details": "示例责任事项：核对实验图表并提交报告。\n请勿将此数据视为真实课程要求。", "due_date": day(2), "request_id": "preview-homework"})
     workspace_service._create_custom_action("preview", {"text": "确认项目组会材料", "due_date": day(5), "request_id": "preview-meeting"})
     for title, offset, done in (("截止规则示例：已完成未截止（沉底）", 3, True),
@@ -79,17 +78,17 @@ if seed_preview and args.scenario != "empty":
                         item["completed_at"] = workspace_service._todo_timestamp()
                 return todos
             locked_json_update(workspace_service._todos_file("preview"), [], complete)
-    schedule_store.create_item("preview", "one_off", {"title": "提交自动控制实验报告", "action_ref": homework["ref"], "date": day(0), "start_time": "16:00", "end_time": "16:45", "location": "图书馆"})
-    schedule_store.create_item("preview", "one_off", {"title": listening["name"], "action_ref": f"project:{english['id']}:{listening['id']}", "date": day(1), "start_time": "19:00", "end_time": "19:25", "location": ""})
-    schedule_store.create_item("preview", "recurring", {"title": "每周英语练习", "action_ref": f"project:{english['id']}:{listening['id']}", "weekday": (today.weekday()+3)%7, "start_date": day(0), "end_date": day(20), "start_time": "19:00", "end_time": "19:25", "enabled": True})
+    schedule_store.create_item("preview", "one_off", {"title": "提交自动控制实验报告", "date": day(0), "start_time": "16:00", "end_time": "16:45", "location": "图书馆"})
+    schedule_store.create_item("preview", "one_off", {"title": listening["name"], "date": day(1), "start_time": "19:00", "end_time": "19:25", "location": ""})
+    schedule_store.create_item("preview", "recurring", {"title": "每周英语练习", "weekday": (today.weekday()+3)%7, "start_date": day(0), "end_date": day(20), "start_time": "19:00", "end_time": "19:25", "enabled": True})
     schedule_store.save_courses("preview", "本地验收 · 示例课表", day(-today.weekday()), [{"name": "自动控制原理（示例）", "teacher": "示例教师", "sessions": [{"weekday": today.weekday(), "weeks": [], "start_time": "09:50", "end_time": "11:25", "location": "北楼 229"}]}], datetime.now(timezone.utc).isoformat())
 
     # Focus/history examples use only isolated synthetic data.
-    project_store.update_task("preview", english["id"], listening["id"], {"planned_on": day(0)})
+    project_store.update_task("preview", english["id"], listening["id"], {"highlighted": True})
     current = project_store.load_projects("preview")
     research = next(p for p in current if p["name"].startswith("科研"))
-    project_store.create_task("preview", research["id"], {"name": "整理一个想问导师的问题", "is_next_action": True})
-    project_store.create_task("preview", gym["id"], {"name": "确认下次训练地点", "planned_on": day(-1)})
+    project_store.create_task("preview", research["id"], {"name": "整理一个想问导师的问题", "highlighted": True})
+    project_store.create_task("preview", gym["id"], {"name": "确认下次训练地点", "due_date": day(-1)})
     group = project_store.create_group("preview", research["id"], "首次沟通")
     finished = project_store.create_task("preview", research["id"], {"name": "记录首次交流要点", "group_id": group["id"]})
     project_store.update_task("preview", research["id"], finished["id"], {"done": True})
@@ -102,7 +101,7 @@ if seed_preview and args.scenario != "empty":
             })
         for index in range(12):
             project_store.create_task("preview", english["id"], {
-                "name": f"听力练习与错题复盘 {index + 1}", "planned_on": day(0),
+                "name": f"听力练习与错题复盘 {index + 1}", "highlighted": True,
                 "details": "展开后应完整显示执行说明，保存后状态保持一致。",
             })
 

@@ -3,8 +3,11 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import logging
 
-from storage import locked_json_update, read_json_file
+import agent_ledger
+
+from storage import JsonFileCorruptionError, locked_json_update, read_json_file
 from user_paths import user_dir
 
 PLATFORMS = ("canvas", "haoke", "zhixuemeng", "zhihuishu", "ketangpai", "tongjioj")
@@ -81,6 +84,14 @@ def update(username: str, platform: str, mutate) -> dict:
     return locked_json_update(_path(username), {"version": 1, "platforms": {}}, apply)["platforms"][platform]
 
 
+def _record_agent_change(username, platform, status, **kwargs):
+    try:
+        agent_ledger.record(username, platform, status, **kwargs)
+    except (OSError, JsonFileCorruptionError, ValueError, TypeError, KeyError):
+        logging.getLogger(__name__).exception("Unable to record Agent change for %s", platform)
+    return status
+
+
 def mark_connected(username: str, platform: str) -> dict:
     def apply(value):
         if value["connection_state"] != "connected":
@@ -103,13 +114,14 @@ def mark_disconnected(username: str, platform: str, has_cache: bool) -> dict:
         value["error_code"] = None
         value["error_message"] = None
         return value
-    return update(username, platform, apply)
+    return _record_agent_change(username, platform, update(username, platform, apply))
 
 
 def mark_unconfigured(username: str, platform: str) -> dict:
     def apply(value):
         value.update(_default_platform())
         return value
+    agent_ledger.clear_platform(username, platform)
     return update(username, platform, apply)
 
 
@@ -135,7 +147,8 @@ def record_result(username: str, platform: str, *, ok: bool, has_cache: bool,
             value["error_code"] = error_code or "sync_failed"
             value["error_message"] = (error_message or "同步失败")[:240]
         return value
-    return update(username, platform, apply)
+    status = update(username, platform, apply)
+    return _record_agent_change(username, platform, status, successful=bool(ok and not cached), attempt=True)
 
 
 def response_sync(username: str, platform: str, *, connection_state: str | None = None,

@@ -48,15 +48,20 @@ def normalize_state(state: dict | None, id_type: Callable = str) -> dict:
         for item_id, patch in overrides.items()
         if isinstance(patch, dict)
     } if isinstance(overrides, dict) else {}
+    if raw.get("notes"):
+        normalized["notes"] = raw["notes"]
+    if raw.get("completed_items"):
+        normalized["completed_items"] = raw["completed_items"]
     if raw.get("expired_deleted"):
         normalized["expired_deleted"] = [id_type(item) for item in raw["expired_deleted"]]
     return normalized
 
 
 class PlatformStateStore:
-    def __init__(self, state_path: Callable[[str], Path], id_type: Callable = str):
+    def __init__(self, state_path: Callable[[str], Path], id_type: Callable = str, *, cache_filename=None):
         self._state_path = state_path
         self._id_type = id_type
+        self._cache_filename = cache_filename
 
     def load(self, username: str) -> dict:
         return normalize_state(read_json_file(self._state_path(username), DEFAULT_STATE.copy()), self._id_type)
@@ -64,21 +69,45 @@ class PlatformStateStore:
     def save(self, username: str, state: dict) -> dict:
         normalized = normalize_state(state, self._id_type)
         def apply(raw):
-            permanent = set(normalize_state(raw, self._id_type).get("expired_deleted", []))
+            old = normalize_state(raw, self._id_type)
+            permanent = set(old.get("expired_deleted", []))
             permanent.update(normalized.get("expired_deleted", []))
             if permanent:
                 normalized["expired_deleted"] = sorted(permanent)
                 normalized["deleted"] = list(dict.fromkeys(normalized["deleted"] + sorted(permanent)))
+            if old.get("notes"):
+                normalized["notes"] = old["notes"]
+            if old.get("completed_items"):
+                completed_ids = {str(item_id) for item_id in normalized["completed"]}
+                normalized["completed_items"] = {key: value for key, value in old["completed_items"].items() if key in completed_ids}
             return normalized
         return locked_json_update(self._state_path(username), DEFAULT_STATE.copy(), apply)
 
-    def update(self, username: str, action: str, item_id) -> dict:
+    def update(self, username: str, action: str, item_id, *, note=None, exclusive=False) -> dict:
         item_id = self._id_type(item_id)
+        snapshot = None
+        path = self._state_path(username)
+        if action == "complete" and self._cache_filename:
+            cached = read_json_file(path.with_name(self._cache_filename), [])
+            rows = cached.get("items", []) if isinstance(cached, dict) else cached
+            snapshot = next((item for item in rows if str(item.get("id")) == str(item_id)), None)
 
         def apply_update(raw_state):
             state = normalize_state(raw_state, self._id_type)
             if item_id in state.get("expired_deleted", []):
                 return state
+            if note is not None:
+                notes = state.setdefault("notes", {})
+                if note:
+                    notes[str(item_id)] = note
+                else:
+                    notes.pop(str(item_id), None)
+            if exclusive:
+                if action in {"complete", "uncomplete"}:
+                    state["hidden"] = [existing for existing in state["hidden"] if existing != item_id]
+                if action == "hide":
+                    state["completed"] = [existing for existing in state["completed"] if existing != item_id]
+                    state.get("completed_items", {}).pop(str(item_id), None)
             if action == "hide" and item_id not in state["hidden"]:
                 state["hidden"].append(item_id)
             elif action == "unhide":
@@ -93,10 +122,17 @@ class PlatformStateStore:
                 state["highlighted"] = [existing for existing in state["highlighted"] if existing != item_id]
             elif action == "undelete":
                 state["deleted"] = [existing for existing in state["deleted"] if existing != item_id]
-            elif action == "complete" and item_id not in state["completed"]:
-                state["completed"].append(item_id)
+            elif action == "complete":
+                if item_id not in state["completed"]:
+                    state["completed"].append(item_id)
+                if snapshot:
+                    state.setdefault("completed_items", {}).setdefault(str(item_id), {
+                        field: snapshot[field] for field in ("id", "title", "course", "due_ts", "due_str", "type", "url")
+                        if field in snapshot
+                    })
             elif action == "uncomplete":
                 state["completed"] = [existing for existing in state["completed"] if existing != item_id]
+                state.get("completed_items", {}).pop(str(item_id), None)
             return state
 
         return locked_json_update(self._state_path(username), DEFAULT_STATE.copy(), apply_update)
@@ -113,23 +149,6 @@ class PlatformStateStore:
                 state["overrides"].pop(key, None)
             elif allowed:
                 state["overrides"][key] = {**state["overrides"].get(key, {}), **allowed}
-            return state
-        return locked_json_update(self._state_path(username), DEFAULT_STATE.copy(), apply_update)
-
-    def delete_expired_completed(self, username: str, items: list[dict], now: datetime) -> dict:
-        """Recheck completion and effective deadline inside the state lock."""
-        def apply_update(raw_state):
-            state = normalize_state(raw_state, self._id_type)
-            expired = _expired_completed_ids(items, state, now)
-            if expired:
-                permanent = state.setdefault("expired_deleted", [])
-                for item_id in expired:
-                    if item_id not in state["deleted"]:
-                        state["deleted"].append(item_id)
-                    if item_id not in permanent:
-                        permanent.append(item_id)
-                for field in ("hidden", "highlighted", "completed"):
-                    state[field] = [item for item in state[field] if item not in expired]
             return state
         return locked_json_update(self._state_path(username), DEFAULT_STATE.copy(), apply_update)
 
@@ -177,22 +196,11 @@ def _auto_delete_expired_hidden(items: list[dict], state: dict, now: datetime) -
     return expired_ids
 
 
-def _expired_completed_ids(items, state, now):
-    now = now.replace(tzinfo=CST) if now.tzinfo is None else now.astimezone(CST)
-    completed = set(state.get("completed", []))
-    overrides = state.get("overrides", {})
-    expired = []
-    for item in items:
-        item_id = item.get("id")
-        if item_id in state.get("deleted", []):
-            continue
-        if item_id not in completed and not item.get("done"):
-            continue
-        patch = overrides.get(str(item_id), {})
-        due = _parse_due_datetime(patch.get("due_ts", item.get("due_ts")))
-        if due and due < now:
-            expired.append(item_id)
-    return expired
+def include_completed_items(items, state):
+    records = state.get("completed_items", {})
+    known = {str(item.get("id")) for item in items}
+    return [*items, *(records[key] for item_id in state.get("completed", [])
+                      if (key := str(item_id)) in records and key not in known)]
 
 
 def build_platform_todos_response(
@@ -204,7 +212,6 @@ def build_platform_todos_response(
     expire_hidden: Callable[[list], None] | None = None,
     now: datetime | None = None,
     auto_delete_expired_hidden: bool = False,
-    expire_completed: Callable[[list[dict], datetime], dict] | None = None,
 ) -> dict:
     response = dict(result)
     # Callers already loaded state through their typed store (Canvas/好课 use
@@ -213,10 +220,7 @@ def build_platform_todos_response(
     state = {key: list(input_state.get(key, [])) for key in STATE_KEYS}
     raw_overrides = input_state.get("overrides", {})
     state["overrides"] = raw_overrides if isinstance(raw_overrides, dict) else {}
-    items = [dict(item) for item in response.get(items_key, [])]
-    if expire_completed is not None and now is not None and _expired_completed_ids(items, state, now):
-        state = expire_completed(items, now)
-
+    items = [dict(item) for item in include_completed_items(response.get(items_key, []), input_state)]
     if auto_delete_expired_hidden and now is not None:
         expired_ids = _auto_delete_expired_hidden(items, state, now)
         if expired_ids:

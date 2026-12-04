@@ -1,5 +1,6 @@
 """Persistent per-user subtasks for imported platform assignments."""
 from datetime import datetime, timezone
+from action_contract import normalize_subtasks
 from storage import locked_json_update, read_json_file
 from user_paths import user_dir
 
@@ -32,25 +33,7 @@ def load_subtasks(username: str, source: str, item_id) -> list:
 
 def save_subtasks(username: str, source: str, item_id, subtasks: list) -> list:
     """Atomically save subtasks for a specific platform item."""
-    if not isinstance(subtasks, list):
-        raise ValueError("subtasks must be a list")
-
-    validated_subtasks = []
-    for idx, s in enumerate(subtasks, 1):
-        if not isinstance(s, dict):
-            continue
-        text = str(s.get("text", "")).strip()
-        if not text:
-            continue
-        s_id = s.get("id")
-        if s_id is None:
-            s_id = idx
-        validated_subtasks.append({
-            "id": s_id,
-            "text": text,
-            "done": bool(s.get("done", False)),
-            "due_date": s.get("due_date") or None,
-        })
+    validated_subtasks = normalize_subtasks(subtasks)
 
     if source == "canvas":
         from canvas_auth import resolve_item_id

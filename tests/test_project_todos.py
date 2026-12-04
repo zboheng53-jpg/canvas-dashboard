@@ -34,11 +34,11 @@ def _task(client, headers, project_id, name, **payload):
         client,
         headers,
         f"/api/projects/{project_id}/tasks",
-        {"name": name, "commitment": "obligation" if payload.get("due_date") else "growth", **payload},
+        {"name": name, **payload},
     ).get_json()["task"]
 
 
-def test_only_active_undone_obligations_and_project_due_are_listed(tmp_path, monkeypatch):
+def test_active_project_deadlines_and_completed_tasks_are_listed(tmp_path, monkeypatch):
     client, headers = _client(tmp_path, monkeypatch)
     project = _project(client, headers, due_date="2026-09-01")
     dated = _task(client, headers, project["id"], "有日期", due_date="2026-07-30")
@@ -51,9 +51,10 @@ def test_only_active_undone_obligations_and_project_due_are_listed(tmp_path, mon
     )
 
     payload = client.get("/api/projects/todos").get_json()
-    assert payload["count"] == 2
+    assert payload["count"] == 3
     assert {(item["kind"], item["title"]) for item in payload["items"]} == {
         ("project_task", dated["name"]),
+        ("project_task", done["name"]),
         ("project_due", "完成项目：Python 学习"),
     }
     assert all(item["source"] == "Project" for item in payload["items"])
@@ -97,14 +98,14 @@ def test_todo_actions_write_back_to_single_project_source(tmp_path, monkeypatch)
         headers=headers,
     )
     items = client.get("/api/projects/todos").get_json()["items"]
-    assert all(item["kind"] != "project_task" for item in items)
+    assert next(item for item in items if item["kind"] == "project_task")["done"] is True
 
     client.put(
         f"/api/projects/{project['id']}",
         json={"due_highlighted": True, "due_date": "2026-09-03"},
         headers=headers,
     )
-    due = client.get("/api/projects/todos").get_json()["items"][0]
+    due = next(item for item in client.get("/api/projects/todos").get_json()["items"] if item["kind"] == "project_due")
     assert due["kind"] == "project_due"
     assert due["flagged"] is True
     assert due["due_date"] == "2026-09-03"

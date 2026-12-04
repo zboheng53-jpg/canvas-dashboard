@@ -36,24 +36,6 @@ def load_store(username):
     return read_json_file(_store_file(username), _empty_store())
 
 
-def delete_expired_completed(username, today):
-    """Delete just the completed occurrence; leave future occurrences intact."""
-    def expired(occ, original):
-        return occ.get("status") == "completed" and date.fromisoformat(occ.get("due_date") or original) < today
-    current = load_store(username)
-    if not any(expired(occ, original) for s in current.get("series", [])
-               for original, occ in s.get("occurrences", {}).items()):
-        return current
-    def update(store):
-        for series in store.get("series", []):
-            for original, occ in series.get("occurrences", {}).items():
-                if expired(occ, original):
-                    occ["status"] = "deleted"
-                    occ["deleted_at"] = _now_iso()
-        return store
-    return locked_json_update(_store_file(username), _empty_store(), update)
-
-
 def get_series(username, series_id):
     store = load_store(username)
     for s in store.get("series", []):
@@ -450,16 +432,20 @@ def get_homepage_item_for_series(series, today):
     return None
 
 
-def get_homepage_items(username, today=None):
-    """Retrieve all homepage-eligible recurring items for user (at most 1 per series)."""
+def get_homepage_items(username, today=None, *, include_completed=False):
+    """Read at most one pending occurrence per series and optional completed history."""
     if today is None:
         today = datetime.now(CST).date()
-    store = delete_expired_completed(username, today)
+    store = load_store(username)
     items = []
     for s in store.get("series", []):
         item = get_homepage_item_for_series(s, today)
         if item:
             items.append(item)
+        if include_completed and not s.get("deleted_at"):
+            for original, meta in s.get("occurrences", {}).items():
+                if meta.get("status") == "completed":
+                    items.append(_occurrence_view(s, original))
     return items
 
 
@@ -496,6 +482,11 @@ def get_occurrence_by_ref(username, ref):
     if not series or series.get("deleted_at"):
         return None
 
+    return _occurrence_view(series, orig_due_date)
+
+
+def _occurrence_view(series, orig_due_date):
+    ref = f"recurring:{series['id']}:{orig_due_date}"
     occ_meta = (series.get("occurrences") or {}).get(orig_due_date, {})
     status = occ_meta.get("status", "pending")
     if status == "deleted":
@@ -533,5 +524,6 @@ def get_occurrence_by_ref(username, ref):
         "skipped_at": occ_meta.get("skipped_at"),
         "updated_at": occ_meta.get("updated_at") or series.get("updated_at"),
         "created_at": series.get("created_at"),
+        "series_created_at": series.get("created_at"),
     }
 

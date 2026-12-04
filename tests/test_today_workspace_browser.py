@@ -26,29 +26,27 @@ def test_today_workspace_browser(live_app, browser):
         # Step 1: current action
         s1 = project_store.create_task(username, p["id"], {
             "name": "撰写绪论与研究背景",
-            "is_next_action": True,
-            "planned_on": today.isoformat(),
+            "highlighted": True,
             "due_date": (today + timedelta(days=10)).isoformat(),
             "details": "包含国内外现状分析、主要创新点与论文结构安排。",
         })
         # Step 2: missed plan (planned_on < today, not genuinely overdue)
         s2 = project_store.create_task(username, p["id"], {
             "name": "整理前期仿真数据",
-            "planned_on": (today - timedelta(days=2)).isoformat(),
-            "commitment": "obligation",
+            "highlighted": True,
         })
         # Step 3-6: future roadmap steps
         s3 = project_store.create_task(username, p["id"], {
             "name": "核心算法实现",
-            "planned_on": (today + timedelta(days=1)).isoformat(),
+            "due_date": (today + timedelta(days=1)).isoformat(),
         })
         s4 = project_store.create_task(username, p["id"], {
             "name": "实验对比分析",
-            "planned_on": (today + timedelta(days=3)).isoformat(),
+            "due_date": (today + timedelta(days=3)).isoformat(),
         })
         s5 = project_store.create_task(username, p["id"], {
             "name": "撰写结论与展望",
-            "planned_on": (today + timedelta(days=7)).isoformat(),
+            "due_date": (today + timedelta(days=7)).isoformat(),
         })
         s6 = project_store.create_task(username, p["id"], {
             "name": "格式排版与查重",
@@ -84,12 +82,13 @@ def test_today_workspace_browser(live_app, browser):
         proj_rows = overview_projects.locator(".proj-summary-row")
         expect(proj_rows).to_have_count(1)
         expect(proj_rows.first).to_contain_text("毕业设计论文")
-        expect(proj_rows.first).to_contain_text("撰写绪论与研究背景")
+        expect(proj_rows.first).not_to_contain_text("撰写绪论与研究背景")
         expect(proj_rows.first).to_contain_text("2/8")
+        expect(proj_rows.first).to_have_accessible_name("毕业设计论文")
 
         # ---- Verification B: No steps/materials flood on homepage ----
-        # Upcoming steps and materials should not flood the homepage
-        expect(page.locator("#project-overview-content").get_by_text("核心算法实现")).to_have_count(0)
+        # Only the earliest dated pending task is shown next to the project.
+        expect(proj_rows.first.locator(".proj-overview-step")).to_have_text("核心算法实现")
         expect(page.locator("#project-overview-content").get_by_text("实验对比分析")).to_have_count(0)
         expect(page.locator("#project-overview-content").get_by_text("导师给出的参考文献与实验要求")).to_have_count(0)
 
@@ -122,14 +121,10 @@ def test_today_workspace_browser(live_app, browser):
         expect(detail).to_be_visible()
         expect(detail.locator("h2")).to_have_text("毕业设计论文")
 
-        # ONE current step card with full escaped details
-        step_card = page.locator(".project-current-step-card")
-        expect(step_card).to_be_visible()
-        expect(step_card).to_contain_text("撰写绪论与研究背景")
-        expect(step_card.locator(".project-current-step-details")).to_contain_text("包含国内外现状分析、主要创新点与论文结构安排。")
-        expect(step_card.locator(".project-current-step-controls button").filter(has_text="完成步骤")).to_be_visible()
-        expect(step_card.locator(".project-current-step-controls button").filter(has_text="编辑步骤")).to_be_visible()
-        expect(step_card.locator(".project-current-step-controls button").filter(has_text="安排日程")).to_be_visible()
+        detail.get_by_role("button", name="撰写绪论与研究背景").click()
+        modal = page.locator("#action-detail-dialog")
+        expect(modal).to_contain_text("包含国内外现状分析、主要创新点与论文结构安排。")
+        modal.get_by_role("button", name="关闭事项详情").click()
 
         # Task groups list shows all steps directly
         groups = page.locator("#project-detail .project-groups")
@@ -150,12 +145,10 @@ def test_today_workspace_browser(live_app, browser):
         today_group = page.locator("#todo-list .todo-group").filter(has=page.get_by_role("heading", name="今天", exact=True))
         expect(today_group).to_be_visible()
         expect(today_group.get_by_text("整理前期仿真数据")).to_be_visible()
-        expect(today_group.locator(".todo-row").filter(has_text="整理前期仿真数据")).to_contain_text("原计划")
 
         # Completing the current step promotes the earliest missed plan.
         page.locator('[data-dashboard-view="projects"]').click()
-        step_card.get_by_role("button", name="完成步骤", exact=True).click()
-        expect(step_card).to_contain_text("整理前期仿真数据")
+        detail.get_by_role("checkbox", name="完成撰写绪论与研究背景").check()
         expect(page.locator(".project-progress-pill")).to_contain_text("3/8")
 
     finally:

@@ -22,22 +22,21 @@ def _client(tmp_path, monkeypatch, username="testuser"):
     return client, {"X-CSRF-Token": "csrf"}
 
 
-def test_todo_items_include_category_next_action_and_main_flag(tmp_path, monkeypatch):
+def test_todo_items_include_existing_categories_and_stars(tmp_path, monkeypatch):
     client, headers = _client(tmp_path, monkeypatch)
 
     today = workspace_service.datetime.now(workspace_service.CST).date().isoformat()
     res1 = client.post("/api/projects", json={"name": "竞赛 | TU主线与技术积累", "due_date": "2026-10-01"}, headers=headers)
     p1 = res1.get_json()["project"]
-    client.post(f"/api/projects/{p1['id']}/set-main", headers=headers)
 
     client.post(
         f"/api/projects/{p1['id']}/tasks",
-        json={"name": "数模：确认分工与最小交付", "due_date": "2026-09-14", "is_next_action": True, "commitment": "obligation", "planned_on": today},
+        json={"name": "数模：确认分工与最小交付", "due_date": "2026-09-14", "highlighted": True},
         headers=headers,
     )
     client.post(
         f"/api/projects/{p1['id']}/tasks",
-        json={"name": "两周全局复盘", "due_date": "2026-09-27", "commitment": "obligation", "planned_on": today},
+        json={"name": "两周全局复盘", "due_date": today},
         headers=headers,
     )
 
@@ -45,7 +44,7 @@ def test_todo_items_include_category_next_action_and_main_flag(tmp_path, monkeyp
     p2 = res2.get_json()["project"]
     client.post(
         f"/api/projects/{p2['id']}/tasks",
-        json={"name": "完成一次完整六级诊断并记录分项错因", "due_date": "2026-09-19", "commitment": "obligation", "planned_on": today},
+        json={"name": "完成一次完整六级诊断并记录分项错因", "due_date": today},
         headers=headers,
     )
 
@@ -59,17 +58,14 @@ def test_todo_items_include_category_next_action_and_main_flag(tmp_path, monkeyp
     assert "英语" in categories
 
     next_action_item = next(it for it in items if it["title"] == "数模：确认分工与最小交付")
-    assert next_action_item["is_next_action"] is True
-    assert next_action_item["is_main"] is True
+    assert next_action_item["flagged"] is True
     assert next_action_item["project_category"] == "竞赛"
 
     review_item = next(it for it in items if it["title"] == "两周全局复盘")
-    assert review_item["is_next_action"] is False
-    assert review_item["is_main"] is True
+    assert review_item["flagged"] is False
 
     english_item = next(it for it in items if it["title"] == "完成一次完整六级诊断并记录分项错因")
-    assert english_item["is_next_action"] is True
-    assert english_item["is_main"] is False
+    assert english_item["flagged"] is False
     assert english_item["project_category"] == "英语"
 
 
@@ -78,7 +74,6 @@ def test_overview_includes_active_projects_and_preview_tasks(tmp_path, monkeypat
 
     res1 = client.post("/api/projects", json={"name": "健身 | 稳定训练与引体进步"}, headers=headers)
     p1 = res1.get_json()["project"]
-    client.post(f"/api/projects/{p1['id']}/set-main", headers=headers)
 
     res2 = client.post("/api/projects", json={"name": "竞赛 | TU主线与技术积累"}, headers=headers)
     p2 = res2.get_json()["project"]
@@ -87,12 +82,10 @@ def test_overview_includes_active_projects_and_preview_tasks(tmp_path, monkeypat
     assert overview_res.status_code == 200
     data = overview_res.get_json()
 
-    assert data["main_project"]["id"] == p1["id"]
+    assert "main_project" not in data
     assert len(data["active_projects"]) == 2
     p1_active = next(p for p in data["active_projects"] if p["id"] == p1["id"])
-    assert p1_active["is_main"] is True
-    assert p1_active["project_category"] == "健身"
+    assert p1_active["name"].startswith("健身")
 
     p2_active = next(p for p in data["active_projects"] if p["id"] == p2["id"])
-    assert p2_active["is_main"] is False
-    assert p2_active["project_category"] == "竞赛"
+    assert p2_active["name"].startswith("竞赛")
