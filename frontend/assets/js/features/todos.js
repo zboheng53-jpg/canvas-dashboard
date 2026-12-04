@@ -835,14 +835,15 @@
         container.innerHTML = `
           <div class="ui-empty empty-state">
             <span class="ui-empty__art" aria-hidden="true">
-              <svg width="72" height="64" viewBox="0 0 72 64" fill="none" xmlns="http://www.w3.org/2000/svg">
-                <circle cx="36" cy="32" r="28" fill="#EFF6FF" opacity="0.9"/>
-                <rect x="18" y="14" width="36" height="36" rx="6" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.5" stroke-dasharray="3 3"/>
-                <rect x="24" y="22" width="8" height="8" rx="2" stroke="#3B82F6" stroke-width="1.5" fill="#FFFFFF"/>
-                <path d="M26 26L28 28L30 25" stroke="#2563EB" stroke-width="1.5" stroke-linecap="round"/>
-                <rect x="36" y="25" width="12" height="3" rx="1.5" fill="#60A5FA"/>
-                <rect x="24" y="36" width="20" height="3" rx="1.5" fill="#BFDBFE"/>
-                <path d="M54 14L55 17L58 18L55 19L54 22L53 19L50 18L53 17L54 14Z" fill="#3B82F6"/>
+              <svg class="ui-empty-svg" width="72" height="64" viewBox="0 0 72 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+                <circle cx="36" cy="32" r="27" fill="var(--color-empty-halo)" stroke="var(--color-empty-halo-ring)" stroke-width="1"/>
+                <rect x="18" y="14" width="36" height="36" rx="6" fill="var(--color-empty-surface)" stroke="var(--color-empty-stroke)" stroke-width="1.4" stroke-dasharray="3.5 3"/>
+                <rect x="24" y="21.5" width="9" height="9" rx="2.5" fill="var(--color-empty-surface)" stroke="var(--color-empty-accent)" stroke-width="1.5"/>
+                <path d="M26.3 26.2L28 27.9L30.8 24.7" stroke="var(--color-empty-accent)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+                <rect x="36.5" y="24.5" width="12" height="2.8" rx="1.4" fill="var(--color-empty-accent-soft)"/>
+                <circle cx="26.5" cy="37.5" r="2" fill="var(--color-empty-stroke-soft)"/>
+                <rect x="31.5" y="36.2" width="16.5" height="2.6" rx="1.3" fill="var(--color-empty-stroke-soft)"/>
+                <path d="M54.5 14L55.3 16.5L57.8 17.3L55.3 18.1L54.5 20.6L53.7 18.1L51.2 17.3L53.7 16.5L54.5 14Z" fill="var(--color-empty-accent)"/>
               </svg>
             </span>
             <strong>${escapeHtml(emptyTitle)}</strong>
