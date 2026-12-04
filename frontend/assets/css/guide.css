@@ -9,13 +9,14 @@
 .guide-toc { position: sticky; top: 0; align-self: start; padding: var(--space-4) var(--space-4) var(--space-4) 0; border-right: 1px solid var(--color-border); }
 .guide-toc-list { padding-left: 0; margin: var(--space-4) 0 0; list-style: none; font-size: var(--font-size-control); }
 .guide-toc-list li + li { margin-top: var(--space-1); }
-.guide-toc-list > li > a { display: block; padding-block: var(--space-1); color: var(--color-text-secondary); text-decoration: none; }
+.guide-toc-list > li > a { display: block; padding: 4px 8px; border-radius: var(--radius-control); color: var(--color-text-secondary); text-decoration: none; transition: color var(--duration-fast) var(--ease-standard), background-color var(--duration-fast) var(--ease-standard); }
 .guide-toc-group { margin-top: var(--space-3); }
 .guide-toc-group__label { display: block; padding-left: var(--space-3); color: var(--color-text-muted); font-size: var(--font-size-label); font-weight: 650; letter-spacing: 0.06em; }
-.guide-toc-group ol { padding-left: var(--space-3); margin: var(--space-2) 0 0 var(--space-2); list-style: none; border-left: 1px solid var(--color-border); }
-.guide-toc-group ol li + li { margin-top: 0; }
-.guide-toc-group ol a { display: block; padding: 3px 0 3px var(--space-2); color: var(--color-text-secondary); text-decoration: none; }
-.guide-toc a:hover, .guide-toc a:focus-visible { color: var(--color-primary); text-decoration: underline; text-underline-offset: 4px; }
+.guide-toc-group ol { padding-left: var(--space-2); margin: var(--space-2) 0 0 var(--space-2); list-style: none; border-left: 1px solid var(--color-border); }
+.guide-toc-group ol li + li { margin-top: 2px; }
+.guide-toc-group ol a { display: block; padding: 4px 8px; border-radius: var(--radius-control); color: var(--color-text-secondary); text-decoration: none; transition: color var(--duration-fast) var(--ease-standard), background-color var(--duration-fast) var(--ease-standard); }
+.guide-toc a:hover, .guide-toc a:focus-visible { color: var(--color-action-hover); background: var(--color-nav-hover); text-decoration: none; }
+.guide-toc a.is-active, .guide-toc a[aria-current="true"] { color: var(--color-action-hover); background: var(--color-action-soft); font-weight: 600; }
 .guide-card a:focus-visible, .guide-details summary:focus-visible { outline: 2px solid var(--color-focus-outline); outline-offset: var(--space-1); }
 
 /* ---------- 正文骨架 ---------- */
@@ -36,7 +37,8 @@
 
 /* ---------- 第 1 节 ---------- */
 .guide-concepts { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: var(--space-4); margin-block: var(--space-5); }
-.guide-concept { padding: var(--space-4); border: 1px solid var(--color-border); border-radius: var(--radius-surface); background: var(--color-surface-subtle); }
+.guide-concept { padding: var(--space-4); border: 1px solid var(--color-border); border-radius: var(--radius-surface); background: var(--color-surface-subtle); box-shadow: var(--shadow-card); transition: border-color var(--duration-fast) var(--ease-standard), box-shadow var(--duration-fast) var(--ease-standard); }
+.guide-concept:hover { border-color: var(--color-card-border-hover); box-shadow: var(--shadow-card-hover); }
 .guide-concept__head { display: flex; align-items: center; gap: var(--space-2); }
 .guide-concept__label { color: var(--color-text-muted); font-size: var(--font-size-label); font-weight: 650; letter-spacing: 0.06em; }
 .guide-key { color: var(--color-text-primary); font-weight: 650; }
@@ -68,11 +70,11 @@
 .guide-points--columns li { break-inside: avoid; }
 
 /* ---------- 界面示意图 ---------- */
-.guide-specimen { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-4); background: var(--color-surface-subtle); border: 1px solid var(--color-border); border-radius: var(--radius-card); }
+.guide-specimen { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-4); background: var(--color-surface-subtle); border: 1px solid var(--color-border); border-radius: var(--radius-card); box-shadow: var(--shadow-card); }
 .guide-specimen__head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); margin-bottom: var(--space-1); }
 .guide-specimen__title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-title); font-size: 13px; font-weight: 650; color: var(--color-text-primary); }
 .guide-specimen__group { margin-top: var(--space-1); color: var(--color-text-muted); font-size: var(--font-size-help); letter-spacing: 0.04em; }
-.guide-pill { display: inline-flex; flex: none; align-items: center; padding: 1px 8px; border: 1px solid var(--color-border); border-radius: var(--radius-pill); background: var(--color-surface); color: var(--color-text-secondary); font-size: var(--font-size-help); font-weight: 600; line-height: 1.6; }
+.guide-pill { display: inline-flex; flex: none; align-items: center; padding: 1.5px 8px; border: 1px solid var(--color-border); border-radius: var(--radius-pill); background: var(--color-surface); color: var(--color-text-secondary); font-size: var(--font-size-help); font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.6; }
 .guide-pill--warning { background: var(--color-warning-soft); border-color: var(--color-warning-border); color: var(--color-warning); }
 .guide-pill--action { background: var(--color-action-soft); border-color: var(--color-action-border); color: var(--color-action-hover); }
 .guide-pill--quiet { color: var(--color-text-muted); }
@@ -84,9 +86,9 @@
 .guide-mock-meta--late { color: var(--color-danger); }
 /* 示例里的截止标签沿用清单的视觉语言：都是同一枚胶囊，只换字色与底色深浅。 */
 .guide-mock-meta--danger,
-.guide-mock-meta--today { color: var(--color-danger); background: var(--ds-danger-soft, #fdf0f0); border: 1px solid var(--ds-danger-border, #f0c7c4); border-radius: 999px; padding: 2px 8px; }
-.guide-mock-meta--warning { color: var(--color-warning); background: var(--color-warning-soft); border: 1px solid var(--color-warning-border); border-radius: 999px; padding: 2px 8px; }
-.guide-mock-meta--plain { color: var(--ds-ink-2, #5b6472); background: var(--color-surface); border: 1px solid var(--color-border); border-radius: 999px; padding: 2px 8px; }
+.guide-mock-meta--today { color: var(--color-danger); background: var(--color-danger-soft); border: 1px solid var(--color-danger-border); border-radius: var(--radius-pill); padding: 2px 8px; font-size: var(--font-size-help); font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.5; }
+.guide-mock-meta--warning { color: var(--color-warning); background: var(--color-warning-soft); border: 1px solid var(--color-warning-border); border-radius: var(--radius-pill); padding: 2px 8px; font-size: var(--font-size-help); font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.5; }
+.guide-mock-meta--plain { color: var(--color-text-secondary); background: var(--color-surface); border: 1px solid var(--color-border); border-radius: var(--radius-pill); padding: 2px 8px; font-size: var(--font-size-help); font-weight: 500; font-variant-numeric: tabular-nums; line-height: 1.5; }
 .guide-mock-time { flex: none; font-family: var(--font-mono); font-size: var(--font-size-control-sm); color: var(--color-text-muted); }
 .guide-mock-row--done .guide-mock-name { color: var(--color-text-muted); text-decoration: line-through; }
 .guide-check { flex: none; width: 14px; text-align: center; color: var(--color-text-muted); font-size: var(--font-size-control-sm); }
@@ -94,8 +96,9 @@
 .guide-dot { flex: none; width: 4px; height: 4px; border-radius: var(--radius-pill); background: var(--color-text-muted); }
 .guide-chip { display: inline-flex; align-items: center; gap: var(--space-1); padding: 1px 8px; border: 1px solid var(--color-border); border-radius: var(--radius-pill); background: var(--color-surface); color: var(--color-text-secondary); font-size: var(--font-size-help); line-height: 1.7; }
 .guide-chip--course { background: var(--color-series-course-soft); border-color: var(--color-series-course-border); color: var(--color-series-course); }
-.guide-chip--link { padding: 4px 12px; color: var(--color-action); border-color: var(--color-action-border); font-size: var(--font-size-control); text-decoration: none; transition: background var(--duration-fast) var(--ease-standard), border-color var(--duration-fast) var(--ease-standard); }
-.guide-chip--link:hover { background: var(--color-action-soft); }
+.guide-chip--link { padding: 4px 12px; background: var(--color-surface); color: var(--color-action-hover); border-color: var(--color-action-border); font-size: var(--font-size-control); text-decoration: none; transition: background-color var(--duration-fast) var(--ease-standard), border-color var(--duration-fast) var(--ease-standard), transform var(--duration-fast) var(--ease-standard); }
+.guide-chip--link:hover { background: var(--color-action-soft); border-color: var(--color-action); }
+.guide-chip--link:active { transform: scale(0.98); }
 .guide-field { overflow: hidden; padding: 6px 10px; border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-surface); color: var(--color-text-primary); font-size: var(--font-size-todo-meta); }
 .guide-field--mono { font-family: var(--font-mono); font-size: var(--font-size-control-sm); color: var(--color-text-secondary); text-overflow: ellipsis; white-space: nowrap; }
 .guide-fake-button { display: inline-flex; align-items: center; padding: 4px 10px; border: 1px solid var(--color-border); border-radius: var(--radius-btn); background: var(--color-surface); color: var(--color-text-secondary); font-size: var(--font-size-control-sm); }
@@ -129,14 +132,14 @@
 /* ---------- Canvas 日历馈送：三步截图 ---------- */
 .guide-shots { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: var(--space-4); margin-block: var(--space-2) var(--space-4); }
 .guide-shot { margin: 0; }
-.guide-shot-frame { display: block; aspect-ratio: 16 / 10; overflow: hidden; border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-surface-subtle); }
+.guide-shot-frame { display: block; aspect-ratio: 16 / 10; overflow: hidden; border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-surface-subtle); box-shadow: var(--shadow-card); }
 .guide-shot-frame img { display: block; width: 100%; height: 100%; object-fit: contain; }
 .guide-shot figcaption { display: flex; align-items: baseline; gap: var(--space-2); margin-top: var(--space-2); color: var(--color-text-secondary); font-size: var(--font-size-control-sm); line-height: 1.6; }
-.guide-shot figcaption b { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 18px; height: 18px; border-radius: var(--radius-pill); background: var(--color-action-soft); color: var(--color-action); font-size: var(--font-size-help); }
-.guide-card p.guide-note { margin-block: 0 var(--space-4); padding-left: var(--space-4); border-left: 3px solid var(--color-border); font-size: var(--font-size-control); }
+.guide-shot figcaption b { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 18px; height: 18px; border-radius: var(--radius-pill); background: var(--color-action-soft); color: var(--color-action-hover); font-size: var(--font-size-help); }
+.guide-card p.guide-note { margin-block: 0 var(--space-4); padding: var(--space-3) var(--space-4); border: 1px solid var(--color-border); border-left: 3px solid var(--color-action-border); border-radius: 0 var(--radius-control) var(--radius-control) 0; background: var(--color-surface-subtle); color: var(--color-text-secondary); font-size: var(--font-size-control); }
 
 /* ---------- 教程跳转卡片 ---------- */
-.guide-linkcard { margin: var(--space-4) 0 var(--space-5); padding: var(--space-4); border: 1px solid var(--color-action-border); border-radius: var(--radius-surface); background: var(--color-action-soft); }
+.guide-linkcard { margin: var(--space-4) 0 var(--space-5); padding: var(--space-4); border: 1px solid var(--color-action-border); border-radius: var(--radius-surface); background: var(--color-action-soft); box-shadow: var(--shadow-card); }
 .guide-linkcard__head { display: flex; align-items: center; gap: var(--space-2); }
 .guide-linkcard__icon { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 18px; height: 18px; border-radius: var(--radius-pill); background: var(--color-action); color: var(--color-on-strong); font-size: var(--font-size-help); line-height: 1; }
 .guide-linkcard__title { color: var(--color-text-primary); font-size: var(--font-size-control); font-weight: 650; }
@@ -146,7 +149,8 @@
 
 /* ---------- 常见问题与页脚 ---------- */
 .guide-details details { padding-block: var(--space-4); border-top: 1px solid var(--color-border); }
-.guide-details summary { cursor: pointer; font-weight: 600; line-height: 1.7; }
+.guide-details summary { cursor: pointer; font-weight: 600; line-height: 1.7; color: var(--color-text-primary); transition: color var(--duration-fast) var(--ease-standard); }
+.guide-details summary:hover { color: var(--color-action-hover); }
 .guide-details details p { margin-bottom: 0; }
 .guide-updates-note { color: var(--color-text-muted); font-size: var(--font-size-control); }
 .guide-back-top { display: inline-block; margin-top: var(--space-8); }
