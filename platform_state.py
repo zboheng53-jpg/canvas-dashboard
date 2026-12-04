@@ -87,17 +87,29 @@ class PlatformStateStore:
         item_id = self._id_type(item_id)
         snapshot = None
         path = self._state_path(username)
-        if action == "complete" and self._cache_filename:
-            cached = read_json_file(path.with_name(self._cache_filename), [])
+        source_name = path.name[:-len("_state.json")] if path.name.endswith("_state.json") else None
+        cache_name = self._cache_filename or (f"{source_name}_cache.json" if source_name else None)
+        if cache_name and (action in {"complete", "uncomplete", "hide", "unhide", "delete"} or note is not None):
+            cached = read_json_file(path.with_name(cache_name), [])
             rows = cached.get("items", []) if isinstance(cached, dict) else cached
-            snapshot = next((item for item in rows if str(item.get("id")) == str(item_id)), None)
+            if isinstance(rows, list):
+                snapshot = next((item for item in rows if isinstance(item, dict) and str(item.get("id")) == str(item_id)), None)
+
+        changed_meta = {"action": None, "note": None, "item": snapshot}
 
         def apply_update(raw_state):
             state = normalize_state(raw_state, self._id_type)
             if item_id in state.get("expired_deleted", []):
                 return state
+            if changed_meta["item"] is None:
+                completed_snap = (state.get("completed_items") or {}).get(str(item_id))
+                if isinstance(completed_snap, dict):
+                    changed_meta["item"] = completed_snap
             if note is not None:
                 notes = state.setdefault("notes", {})
+                prev_note = notes.get(str(item_id), "")
+                if note != prev_note:
+                    changed_meta["note"] = note
                 if note:
                     notes[str(item_id)] = note
                 else:
@@ -110,8 +122,10 @@ class PlatformStateStore:
                     state.get("completed_items", {}).pop(str(item_id), None)
             if action == "hide" and item_id not in state["hidden"]:
                 state["hidden"].append(item_id)
-            elif action == "unhide":
+                changed_meta["action"] = "hide"
+            elif action == "unhide" and item_id in state["hidden"]:
                 state["hidden"] = [existing for existing in state["hidden"] if existing != item_id]
+                changed_meta["action"] = "unhide"
             elif action == "highlight" and item_id not in state["highlighted"]:
                 state["highlighted"].append(item_id)
             elif action == "unhighlight":
@@ -120,22 +134,41 @@ class PlatformStateStore:
                 state["deleted"].append(item_id)
                 state["hidden"] = [existing for existing in state["hidden"] if existing != item_id]
                 state["highlighted"] = [existing for existing in state["highlighted"] if existing != item_id]
+                changed_meta["action"] = "delete"
             elif action == "undelete":
                 state["deleted"] = [existing for existing in state["deleted"] if existing != item_id]
             elif action == "complete":
                 if item_id not in state["completed"]:
                     state["completed"].append(item_id)
+                    changed_meta["action"] = "complete"
                 if snapshot:
                     state.setdefault("completed_items", {}).setdefault(str(item_id), {
                         field: snapshot[field] for field in ("id", "title", "course", "due_ts", "due_str", "type", "url")
                         if field in snapshot
                     })
-            elif action == "uncomplete":
+            elif action == "uncomplete" and item_id in state["completed"]:
                 state["completed"] = [existing for existing in state["completed"] if existing != item_id]
                 state.get("completed_items", {}).pop(str(item_id), None)
+                changed_meta["action"] = "uncomplete"
             return state
 
-        return locked_json_update(self._state_path(username), DEFAULT_STATE.copy(), apply_update)
+        result = locked_json_update(self._state_path(username), DEFAULT_STATE.copy(), apply_update)
+        if source_name in {"canvas", "haoke", "zhixuemeng", "zhihuishu", "ketangpai", "tongjioj"} and (
+            changed_meta["action"] or changed_meta["note"] is not None
+        ):
+            try:
+                import agent_ledger
+                agent_ledger.record_local_state(
+                    username,
+                    source_name,
+                    item_id,
+                    action=changed_meta["action"],
+                    note=changed_meta["note"],
+                    item_meta=changed_meta["item"],
+                )
+            except Exception:
+                pass
+        return result
 
     def update_override(self, username: str, item_id, patch: dict | None = None, restore: bool = False) -> dict:
         item_id = self._id_type(item_id)

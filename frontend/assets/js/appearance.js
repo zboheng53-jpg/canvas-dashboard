@@ -14,8 +14,8 @@
   const THEME_COLOR_META = {
     'blue:light': '#f7f8fa',
     'moss:light': '#f1f1e9',
-    'blue:dark': '#0d1117',
-    'moss:dark': '#111510',
+    'blue:dark': '#0f1115',
+    'moss:dark': '#111211',
   };
 
   let themeSwitchTimer = null;
