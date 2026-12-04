@@ -90,9 +90,6 @@ def test_schedule_completion_is_retired_and_weekly_time_blocks_remain(workspace)
     suffix = f"/schedule/recurring/{item['id']}/occurrence"
     payload = {"date": "2026-09-14", "done": True}
     assert c.put("/api" + suffix, json=payload, headers=h).status_code == 410
-    token = agent_auth.create_token("alice", scopes=["read", "write"])
-    assert c.put("/api/agent/v1" + suffix, json=payload,
-                 headers={"Authorization": f"Bearer {token}"}).status_code == 410
     assert path.read_bytes() == before
     days = c.get("/api/agenda?start=2026-09-14&end=2026-09-21").get_json()["days"]
     for day in (days[0], days[7]):
@@ -137,22 +134,26 @@ def test_idempotency_versions_and_deleted_ids_do_not_rebind(workspace):
 
 def test_agent_uses_same_actions_aggregate_and_account_boundary(workspace):
     c, h = workspace
-    token = agent_auth.create_token("alice", scopes=["read", "write", "delete"])
+    token = agent_auth.create_token("alice", scopes=["read"], protocol=2)
     bearer = {"Authorization": f"Bearer {token}"}
     p = create_project(c, h)
-    today = workspace_service.datetime.now(workspace_service.CST).date().isoformat()
-    res = c.post(f"/api/agent/v1/projects/{p['id']}/tasks", headers=bearer, json={"name": "完成听力练习", "highlighted": True, "request_id": "agent-task"})
-    assert res.status_code == 201
-    ref = res.get_json()["ref"]
-    assert c.get(f"/api/agent/v1/actions/{ref}", headers=bearer).get_json()["action"]["title"] == "完成听力练习"
-    assert c.get("/api/agent/v1/agenda?start=2026-09-14&end=2026-09-14", headers=bearer).get_json()["days"] == c.get("/api/agenda?start=2026-09-14&end=2026-09-14").get_json()["days"]
-    todos = c.get("/api/agent/v1/todos", headers=bearer).get_json()
-    assert todos["count"] == 1
-    assert todos["todos"][0]["due_date"] is None
+    res = c.post(f"/api/projects/{p['id']}/tasks", headers=h, json={"name": "完成听力练习", "highlighted": True, "request_id": "agent-task"})
+    assert res.status_code == 200
+    task = res.get_json()["task"]
+    ref = f"project:{p['id']}:{task['id']}"
+    assert c.get(f"/api/actions/{ref}").get_json()["action"]["title"] == "完成听力练习"
+    todos = workspace_service._aggregate_agent_todos("alice")
+    assert len(todos) == 1
+    assert todos[0]["due_date"] is None
+    assert c.post("/api/custom/todos", headers=h, json={"text": "日常准备"}).status_code == 200
+    assert c.put("/api/agent/settings-v2", headers=h, json={"include_personal": True}).status_code == 200
+    v2_tasks = c.post("/api/agent/v2/tools/list_tasks", headers=bearer, json={}).get_json()
+    assert v2_tasks["total"] == 1
+    assert v2_tasks["tasks"][0]["title"] == "日常准备"
     with c.session_transaction() as sess:
         sess["username"] = "bob"
     assert c.get(f"/api/actions/{ref}").status_code == 404
-    assert c.get("/api/agent/v1/actions").status_code == 401
+    assert c.post("/api/agent/v2/tools/get_overview", json={}).status_code == 401
 
 
 def test_bad_titles_dates_and_references_do_not_write(workspace):

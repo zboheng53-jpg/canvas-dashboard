@@ -111,47 +111,31 @@ def test_recurring_todo_web_lifecycle(client_with_user):
 
 
 def test_recurring_todo_agent_api(client_with_user):
-    token = agent_auth.create_token("alice", scopes=["read", "write", "delete"])
-    auth_headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    token = agent_auth.create_token("alice", scopes=["read"], protocol=2)
+    auth_headers = {"Authorization": f"Bearer {token}"}
 
     today = datetime.now(CST).date()
     first_due = (today + timedelta(days=1)).isoformat()
 
-    # 1. Agent creates recurring series
+    # 1. Create recurring series via web API & allow AI personal mirror
     resp = client_with_user.post(
-        "/api/agent/v1/recurring-todos",
-        headers=auth_headers,
-        data=json.dumps({
+        "/api/recurring-todos",
+        headers=client_with_user.csrf_headers,
+        json={
             "title": "双周实验作业",
             "first_due_date": first_due,
             "interval_weeks": 2,
-        }),
+        },
     )
     assert resp.status_code == 201
-    series_id = resp.get_json()["series"]["id"]
+    assert client_with_user.put(
+        "/api/agent/settings-v2",
+        headers=client_with_user.csrf_headers,
+        json={"include_personal": True},
+    ).status_code == 200
 
-    # 2. Agent gets todos list
-    resp = client_with_user.get("/api/agent/v1/todos", headers=auth_headers)
+    # 2. Agent v2 reads the recurring occurrence in list_tasks
+    resp = client_with_user.post("/api/agent/v2/tools/list_tasks", headers=auth_headers, json={})
     assert resp.status_code == 200
-    todos = resp.get_json()["todos"]
-    r_todo = next((t for t in todos if t.get("is_recurring")), None)
-    assert r_todo is not None
-    assert r_todo["title"] == "双周实验作业"
-
-    # 3. Agent marks occurrence complete using standard todo completion endpoint
-    comp_resp = client_with_user.post(
-        f"/api/agent/v1/todos/{r_todo['id']}/complete",
-        headers=auth_headers,
-        data=json.dumps({}),
-    )
-    assert comp_resp.status_code == 200
-    assert comp_resp.get_json()["ok"] is True
-
-    # 4. Stop series
-    stop_resp = client_with_user.post(
-        f"/api/agent/v1/recurring-todos/{series_id}/stop",
-        headers=auth_headers,
-        data=json.dumps({}),
-    )
-    assert stop_resp.status_code == 200
-    assert stop_resp.get_json()["series"]["stopped_at"] is not None
+    tasks = resp.get_json()["tasks"]
+    assert any(t["title"] == "双周实验作业" for t in tasks)
