@@ -6,13 +6,12 @@ import schedule_store
 from remote_operations import background_operation
 import tongji_login_sessions
 import tongji_timetable
-from action_contract import action_fields, check_version, short_title
+from action_contract import action_fields, check_version, migrate_plan, short_title
 from datetime import datetime
 from flask import Blueprint, abort, jsonify, redirect, request, session
 from login_capacity import LoginCapacityError
 from services.academic import get_term_info
 from services.workspace import (
-    _complete_schedule_occurrence,
     _create_custom_action,
     _custom_action_ref,
     _manage_project_record,
@@ -33,8 +32,7 @@ from services.workspace import (
     _recurring_todo_stop_response,
     _recurring_todo_update_response,
     _recurring_todos_list_response,
-    _remove_expired_completed_todos,
-    _schedule_exception_response,
+    _load_todos,
     _schedule_item_payload,
     _schedule_overlap,
     _schedule_update_payload,
@@ -62,9 +60,9 @@ def api_custom_todos():
         return jsonify({"ok": True, "todo": _create_custom_action(username, data)})
 
     today = datetime.now(CST).date()
-    todos = _remove_expired_completed_todos(username, today)
+    todos = _load_todos(username)
 
-    for r_item in recurring_todo_store.get_homepage_items(username, today=today):
+    for r_item in recurring_todo_store.get_homepage_items(username, today=today, include_completed=True):
         todos.append({
             "id": r_item["id"],
             "raw_id": r_item["id"],
@@ -79,7 +77,6 @@ def api_custom_todos():
             "interval_weeks": r_item["interval_weeks"],
             "repeat_label": r_item["repeat_label"],
             "labels": [f"↻ {r_item['repeat_label']}"],
-            "commitment": "obligation",
             "source": "custom",
             "created_at": r_item.get("series_created_at"),
             "ref": r_item["action_ref"],
@@ -137,9 +134,8 @@ def api_custom_todo_item(todo_id):
                         t["highlighted"] = data["highlighted"]
                     if "labels" in data:
                         t["labels"] = data["labels"]
-                    if "subtasks" in data:
-                        t["subtasks"] = data["subtasks"]
                     t.update({k: v for k, v in fields.items() if k not in ("expected_updated_at", "request_id")})
+                    migrate_plan(t)
                     t["updated_at"] = _todo_timestamp()
                     result["todo"] = dict(t)
                     break
@@ -356,7 +352,6 @@ def api_projects():
     return jsonify({
         "ok": True,
         "projects": project_store.load_projects(username),
-        "main_project_id": state["main_project_id"],
         "last_viewed_project_id": state["last_viewed_project_id"],
     })
 
@@ -371,7 +366,7 @@ def api_projects_overview():
 
 @bp.route("/api/projects/todos")
 def api_project_todos():
-    items = _project_todo_items(session["username"])
+    items = _project_todo_items(session["username"], include_completed=True)
     items.sort(key=lambda item: (item.get("due_date") or "9999-12-31", item["project_id"], item["id"]))
     return jsonify({"ok": True, "items": items, "count": len(items)})
 
@@ -391,16 +386,12 @@ def api_project(project_id):
 
 @bp.route("/api/projects/<int:project_id>/set-main", methods=["POST"])
 def api_project_set_main(project_id):
-    main_project_id = project_store.set_main_project(session["username"], project_id)
-    if main_project_id is None:
-        return api_error("project_not_active", "只能将进行中的项目置顶", 400)
-    return jsonify({"ok": True, "main_project_id": main_project_id})
+    return api_error("project_pin_retired", "项目按手动顺序展示", 410)
 
 
 @bp.route("/api/projects/unset-main", methods=["POST"])
 def api_project_unset_main():
-    project_store.unset_main_project(session["username"])
-    return jsonify({"ok": True, "main_project_id": None})
+    return api_error("project_pin_retired", "项目按手动顺序展示", 410)
 
 
 @bp.route("/api/projects/<int:project_id>/complete", methods=["POST"])
@@ -510,10 +501,7 @@ def api_project_task(project_id, task_id):
 
 @bp.route("/api/projects/<int:project_id>/tasks/<int:task_id>/set-next", methods=["POST"])
 def api_project_task_set_next(project_id, task_id):
-    task = project_store.set_next_task(session["username"], project_id, task_id)
-    if task is None:
-        return api_error("next_action_invalid", "只能选择进行中项目的未完成任务", 400)
-    return jsonify({"ok": True, "task": task})
+    return api_error("next_action_retired", "请给需要关注的任务加星标", 410)
 
 
 @bp.route("/api/projects/<int:project_id>/tasks/reorder", methods=["POST"])
@@ -543,12 +531,12 @@ def api_project_tasks_reorder(project_id):
 
 @bp.route("/api/schedule/<kind>/<int:item_id>/occurrence", methods=["PUT"])
 def api_schedule_occurrence(kind, item_id):
-    return _complete_schedule_occurrence(session["username"], kind, item_id)
+    return api_error("schedule_completion_retired", "日程只记录时间，待办请在待办清单完成", 410)
 
 
 @bp.route("/api/schedule/recurring/<int:item_id>/exception", methods=["POST"])
 def api_schedule_exception(item_id):
-    return _schedule_exception_response(session["username"], item_id)
+    return api_error("schedule_exception_retired", "请在日程中编辑整个重复安排", 410)
 
 
 @bp.route("/api/agenda")

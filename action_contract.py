@@ -46,6 +46,12 @@ def action_fields(data):
         if value is not None and (type(value) is not int or not 1 <= value <= 1440):
             raise ActionValidationError("预计时长请填写 1–1440 分钟，或留空")
         result["estimate_minutes"] = value
+    if "subtasks" in data:
+        result["subtasks"] = normalize_subtasks(data["subtasks"])
+    if "highlighted" in data:
+        if type(data["highlighted"]) is not bool:
+            raise ActionValidationError("星标必须是布尔值")
+        result["highlighted"] = data["highlighted"]
     for field in ("request_id", "expected_updated_at"):
         if field in data:
             value = data[field]
@@ -53,6 +59,47 @@ def action_fields(data):
                 raise ActionValidationError(f"{field} 必须是非空短文本")
             result[field] = value.strip()
     return result
+
+
+def normalize_subtasks(items):
+    if not isinstance(items, list):
+        raise ActionValidationError("子步骤必须为列表")
+    normalized = []
+    ids = set()
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("text"), str):
+            raise ActionValidationError("子步骤需要文字说明")
+        text = item["text"].strip()
+        if not text or len(text) > 1000:
+            raise ActionValidationError("子步骤文字须为 1–1000 字")
+        item_id = item.get("id")
+        if item_id is None:
+            item_id = max(ids, default=0) + 1
+        if type(item_id) is not int or item_id < 0 or item_id in ids:
+            raise ActionValidationError("子步骤编号无效或重复")
+        ids.add(item_id)
+        try:
+            due = date.fromisoformat(item["due_date"]).isoformat() if item.get("due_date") else None
+        except (TypeError, ValueError):
+            raise ActionValidationError("子步骤截止日期请使用 YYYY-MM-DD") from None
+        done = item.get("done", False)
+        if type(done) is not bool:
+            raise ActionValidationError("子步骤完成状态必须为布尔值")
+        normalized.append({**item, "id": item_id, "text": text, "due_date": due, "done": done})
+    return normalized
+
+
+def migrate_plan(item):
+    """Keep an older planning date as a note alongside the task's real deadline."""
+    old_day = item.pop("planned_on", None)
+    if old_day:
+        note = f"原计划日期：{old_day}"
+        details = item.get("details") or ""
+        if note not in details.splitlines():
+            item["details"] = f"{details}\n\n{note}" if details else note
+    item.pop("commitment", None)
+    item.pop("missed_plan", None)
+    return item
 
 
 def fingerprint(payload):

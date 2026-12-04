@@ -1180,10 +1180,9 @@ def fetch_assignments(
 
 has_token = has_credentials
 
-_STATE = PlatformStateStore(lambda username: user_dir(username) / "tongjioj_state.json", str)
+_STATE = PlatformStateStore(lambda username: user_dir(username) / "tongjioj_state.json", str, cache_filename="tongjioj_cache.json")
 load_state = _STATE.load
 save_state = _STATE.save
 update_state = _STATE.update
 update_override = _STATE.update_override
 delete_expired_hidden = _STATE.delete_expired_hidden
-delete_expired_completed = _STATE.delete_expired_completed

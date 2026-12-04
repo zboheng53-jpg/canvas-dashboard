@@ -76,7 +76,7 @@ function isActionEditorDirty() {
   return (
     form.elements.title.value !== initial.title ||
     form.elements.details.value !== initial.details ||
-    form.elements.planned_on.value !== initial.planned_on ||
+    Boolean(form.elements.highlighted?.checked) !== initial.highlighted ||
     form.elements.due_date.value !== initial.due_date ||
     form.elements.estimate_minutes.value !== initial.estimate_minutes
   );
@@ -97,7 +97,7 @@ async function cancelActionEditor() {
   renderActionDetail();
 }
 
-async function openActionDetail(ref, occurrence = null) {
+async function openActionDetail(ref) {
   const dialog = document.getElementById('action-detail-dialog');
   if (!dialog) return;
   const body = document.getElementById('action-detail-body');
@@ -119,7 +119,7 @@ async function openActionDetail(ref, occurrence = null) {
   try {
     const data = await workspaceRequest(`/api/actions/${encodeURIComponent(ref)}`);
     if (workspaceDetail?.requestToken !== requestToken || !dialog.open) return;
-    workspaceDetail = { ...data, occurrence };
+    workspaceDetail = data;
     body.removeAttribute('aria-busy');
     renderActionDetail();
   } catch (error) {
@@ -158,18 +158,18 @@ async function closeActionDetail({ force = false } = {}) {
 }
 
 function renderActionDetail() {
-  const {action: a, schedules, occurrence} = workspaceDetail;
+  const {action: a} = workspaceDetail;
   document.getElementById('action-detail-title').textContent = a.title;
   const body = document.getElementById('action-detail-body');
   const meta = [a.project_name || a.course, a.done ? '已完成' : '',
-    a.planned_on ? `计划 ${a.planned_on}` : '', a.due_date ? `截止 ${a.due_date}${a.deadline_time ? ' ' + a.deadline_time : ''}` : '',
+    a.highlighted ? '已加星标' : '', a.due_date ? `截止 ${a.due_date}${a.deadline_time ? ' ' + a.deadline_time : ''}` : '',
     a.estimate_minutes ? `${a.estimate_minutes} 分钟` : ''].filter(Boolean);
   body.innerHTML = `<p class="action-detail-meta">${meta.map(wEscape).join(' · ')}</p>
-    ${a.commitment === 'legacy' ? '<p class="action-legacy-hint">这条早期事项保留了原日期。如需按日历计划推进，可点编辑调整计划日期与截止日期。</p>' : ''}
     <div class="action-detail-text">${wEscape(a.details || '暂无详细说明')}</div>
     ${a.original_name ? `<details class="action-original"><summary><svg class="project-disclosure-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg><span>原始标题</span></summary><p>${wEscape(a.original_name)}</p></details>` : ''}
+    ${a.note ? `<p class="action-detail-text">备注：${wEscape(a.note)}</p>` : ''}
     <div class="action-detail-buttons" id="action-primary-buttons"></div>
-    <section class="action-linked-section"><h3>时间安排</h3><div id="action-linked-list"></div></section>
+    ${a.source === 'project' && a.editable ? `<div id="project-action-subtasks">${renderSubtaskPanel('project', a.ref, a.subtasks)}</div>` : ''}
     <p id="action-detail-error" class="ui-error" role="alert"></p>`;
   body.querySelectorAll('details.action-original').forEach((d) => window.uiMotion?.enhanceDisclosure?.(d));
   const buttons = document.getElementById('action-primary-buttons');
@@ -185,7 +185,6 @@ function renderActionDetail() {
   if (a.editable) button('编辑事项', renderActionEditor);
   const canCompleteOrReopen = a.source !== 'project_due' && a.source !== 'custom_subtask';
   if (!a.done && a.active !== false && canCompleteOrReopen) {
-    button('安排时间', () => scheduleAction(a));
     button(a.source === 'recurring' ? '完成本次待办' : '完成事项', () => saveActionCompletion(true), true);
   } else if (a.done && canCompleteOrReopen && (a.editable || ['canvas', 'haoke', 'zhixuemeng', 'zhihuishu', 'ketangpai', 'tongjioj', 'project', 'custom', 'recurring'].includes(a.source))) {
     button(a.source === 'recurring' ? '撤销本次完成' : '重新开启事项', () => saveActionCompletion(false));
@@ -238,34 +237,9 @@ function renderActionDetail() {
     const url = sanitizeExternalUrl(a.url);
     if (url) { const link = wNode('a', 'ui-button ui-button--secondary', '打开原始任务'); link.href = url; link.target = '_blank'; link.rel = 'noopener noreferrer'; buttons.append(link); }
   }
-  const isRealScheduleOccurrence = occurrence?.id && ['one_off', 'recurring', 'one-off'].includes(occurrence.kind);
-  if (isRealScheduleOccurrence && !a.done) {
-    button(occurrence.occurrence_done ? '撤销本次安排完成' : '完成本次安排', async () => {
-      try {
-        await workspaceWrite(`/api/schedule/${occurrence.kind.replace('_', '-')}/${occurrence.id}/occurrence`, {date: occurrence.date, done: !occurrence.occurrence_done});
-        occurrence.occurrence_done = !occurrence.occurrence_done;
-        await refreshWorkspaceSurfaces(); await openActionDetail(a.ref, occurrence);
-      } catch (error) { document.getElementById('action-detail-error').textContent = error.message; }
-    });
-  }
   if (dangerGroup.children.length > 0) {
     buttons.append(dangerGroup);
   }
-  const list = document.getElementById('action-linked-list');
-  if (!schedules.length) list.append(wNode('p', 'muted', a.planned_on ? `计划在 ${a.planned_on} 推进，尚未安排具体时间。` : '尚未安排时间。'));
-  schedules.forEach(item => {
-    const row = wNode('div', 'action-linked-row');
-    const when = item.kind === 'recurring' ? `每${['周一','周二','周三','周四','周五','周六','周日'][item.weekday]}` : item.date;
-    row.append(wNode('span', '', `${when} ${item.start_time}–${item.end_time}${a.done ? ' · 事项已完成' : ''}`));
-    const edit = wNode('button', 'ui-button ui-button--text', '调整');
-    edit.type = 'button';
-    edit.addEventListener('click', () => {
-      const sameOccurrence = occurrence?.id === item.id && occurrence?.kind === item.kind;
-      closeActionDetail({ force: true });
-      openScheduleItemModal(item.kind.replace('_', '-'), {...item, title: a.title}, {date: sameOccurrence ? occurrence.date : item.date});
-    });
-    row.append(edit); list.append(row);
-  });
 }
 
 function renderActionEditor() {
@@ -273,7 +247,7 @@ function renderActionEditor() {
   workspaceDetail.editorInitial = {
     title: String(a.title || ''),
     details: String(a.details || ''),
-    planned_on: String(a.planned_on || ''),
+    highlighted: Boolean(a.highlighted),
     due_date: String(a.due_date || ''),
     estimate_minutes: a.estimate_minutes ? String(a.estimate_minutes) : '',
   };
@@ -288,9 +262,8 @@ function renderActionEditor() {
       <input class="ui-control" name="title" required maxlength="40" value="${wEscape(a.title)}">
     </label>
     <label class="ui-field ui-label">详细说明<textarea class="ui-control" name="details" rows="7" maxlength="12000" placeholder="步骤、材料和完成标准">${wEscape(a.details || '')}</textarea></label>
-    <div class="action-date-fields"><label class="ui-field ui-label">计划日期<input class="ui-control" type="date" name="planned_on" value="${wEscape(a.planned_on || '')}"></label>
-    <label class="ui-field ui-label">截止日期（选填）<input class="ui-control" type="date" name="due_date" value="${wEscape(a.due_date || '')}"></label></div>
-    ${a.commitment === 'legacy' && a.due_date ? '<button type="button" class="ui-button ui-button--text" id="action-date-to-plan">将这个旧日期改作计划日期</button>' : ''}
+    <label class="ui-field ui-label">截止日期（选填）<input class="ui-control" type="date" name="due_date" value="${wEscape(a.due_date || '')}"></label>
+    ${a.source !== 'recurring' ? `<label class="ui-checkbox-label"><input type="checkbox" class="ui-checkbox" name="highlighted" ${a.highlighted ? 'checked' : ''}>加星标</label>` : ''}
     <label class="ui-field ui-label">预计分钟数<input class="ui-control" type="number" min="1" max="1440" name="estimate_minutes" value="${a.estimate_minutes || ''}"></label>
     <p class="ui-error" id="action-detail-error" role="alert"></p>
     <div class="project-modal-actions"><button type="button" class="ui-button ui-button--secondary" id="action-edit-cancel">取消</button><button type="submit" class="ui-button ui-button--primary">保存事项</button></div></form>`;
@@ -302,18 +275,13 @@ function renderActionEditor() {
   });
   titleInput.focus();
   document.getElementById('action-edit-cancel').onclick = () => cancelActionEditor();
-  document.getElementById('action-date-to-plan')?.addEventListener('click', () => {
-    form.elements.planned_on.value = form.elements.due_date.value; form.elements.due_date.value = '';
-  });
   form.onsubmit = async event => {
     event.preventDefault();
     const payload = Object.fromEntries(new FormData(form));
     payload.estimate_minutes = payload.estimate_minutes ? Number(payload.estimate_minutes) : null;
-    if (a.source === 'project' && a.commitment === 'legacy' && !payload.due_date && payload.planned_on) {
-      payload.commitment = 'growth';
-    }
+    if (form.elements.highlighted) payload.highlighted = form.elements.highlighted.checked;
     if (payload.title === a.title) delete payload.title;
-    payload.expected_updated_at = a.updated_at;
+    if (a.updated_at) payload.expected_updated_at = a.updated_at;
     const submit = form.querySelector('[type=submit]');
     const saveTask = async () => {
       try {
@@ -351,10 +319,6 @@ async function saveActionCompletion(done) {
     }
   } catch (error) { document.getElementById('action-detail-error').textContent = error.message; }
 }
-function scheduleAction(action) {
-  closeActionDetail({ force: true });
-  openScheduleItemModal('one-off', null, {action_ref: action.ref, title: action.title, date: action.planned_on || workspaceTodayISO()});
-}
 async function openTodoAction(source, id) {
   try {
     const {actions} = await workspaceRequest('/api/actions?status=all');
@@ -363,7 +327,6 @@ async function openTodoAction(source, id) {
   } catch (error) { showWorkspaceToast(error.message || '加载事项失败', { tone: 'danger' }); }
 }
 function openAgendaEntry(event) {
-  if (event.action_ref && !event.link_missing) return openActionDetail(event.action_ref, event);
   if (event.kind === 'course') return onScheduleCardClick({...event, raw: event.course, courseIndex: event.course_index}, event.date);
   openScheduleItemModal(event.kind.replace('_', '-'), event, {date: event.date});
 }
@@ -379,13 +342,13 @@ function isCoursePast(event) {
 }
 
 function agendaEventButton(event) {
-  const isDone = Boolean(event.done || event.occurrence_done || isCoursePast(event));
+  const isDone = isCoursePast(event);
   const button = wNode('button', `period-event period-event--${event.kind} ${isDone ? 'is-done' : ''}`);
   button.type = 'button';
-  const time = event.kind === 'deadline' ? `${event.deadline_time || '全天'} 截止` : event.kind === 'planned' ? '计划推进 · 未定时间' : `${event.start_time}–${event.end_time}`;
+  const time = `${event.start_time}–${event.end_time}`;
   const timeEl = wNode('span', 'period-event-time', time);
   button.append(timeEl, wNode('strong', 'period-event-title', event.title));
-  const meta = [event.location, event.link_missing ? '原事项已移除' : '', event.occurrence_done ? '本次已完成' : ''].filter(Boolean).join(' · ');
+  const meta = event.location;
   if (meta) button.append(wNode('small', '', meta));
   const tooltip = [event.title, time, meta].filter(Boolean).join('\n');
   button.title = tooltip;
@@ -426,14 +389,13 @@ async function renderPeriodSchedule(data) {
       button.onclick = () => selectScheduleDay(day);
       header.append(button);
     });
-    const bands = [{name: '全天', key: 'all', time: '09:00'}, {name: '上午', key: 'am', time: '09:00'}, {name: '下午', key: 'pm', time: '14:00'}, {name: '晚上', key: 'eve', time: '19:00'}];
+    const bands = [{name: '上午', key: 'am', time: '09:00'}, {name: '下午', key: 'pm', time: '14:00'}, {name: '晚上', key: 'eve', time: '19:00'}];
     bands.forEach(band => {
       grid.append(wNode('div', 'period-label', band.name));
       agenda.days.forEach((day, i) => {
         const cell = dayMark(wNode('div', 'period-cell'), day.date);
         cell.dataset.period = band.key;
-        let entries = band.key === 'all' ? [...day.deadlines, ...day.planned.filter(p => !day.deadlines.some(d => d.ref === p.ref))]
-          : day.timed.filter(e => (e.start_time < '12:00' ? 'am' : e.start_time < '18:00' ? 'pm' : 'eve') === band.key);
+          const entries = day.timed.filter(e => (e.start_time < '12:00' ? 'am' : e.start_time < '18:00' ? 'pm' : 'eve') === band.key);
         const list = wNode('div', 'period-cell-events');
         entries.forEach(event => list.append(agendaEventButton(event)));
         cell.append(list);
@@ -441,12 +403,10 @@ async function renderPeriodSchedule(data) {
         const more = wNode('button', 'period-more'); more.type = 'button'; more.hidden = true;
         more.onclick = () => openPeriodEntries(day.date, band.name, entries);
         controls.append(more);
-        if (band.key !== 'all') {
-          const add = wNode('button', 'period-add', '+'); add.type = 'button';
-          add.setAttribute('aria-label', `${day.date} ${band.name}添加安排`);
-          add.onclick = () => openScheduleItemModal('one-off', null, {date: day.date, weekday: i, start_time: band.time});
-          controls.append(add);
-        } else if (!entries.length) list.append(wNode('span', 'period-empty', '—'));
+        const add = wNode('button', 'period-add', '+'); add.type = 'button';
+        add.setAttribute('aria-label', `${day.date} ${band.name}添加安排`);
+        add.onclick = () => openScheduleItemModal('one-off', null, {date: day.date, weekday: i, start_time: band.time});
+        controls.append(add);
         cell.append(controls);
         grid.append(cell);
       });
@@ -602,40 +562,20 @@ function renderForwardAgenda() {
   const group = wNode('section', 'forward-day');
   group.append(wNode('h3', '', workspaceDateLabel(todayDay.date)));
 
-  timed.forEach(event => {
-    const btn = agendaEventButton(event);
-    // Keep completed time blocks shown quietly, actual task remains pending until task completion.
-    if (event.completed || event.done || event.occurrence_done) {
-      btn.classList.add('is-done');
-      btn.style.opacity = '0.65';
-    }
-    group.append(btn);
-  });
+  timed.forEach(event => group.append(agendaEventButton(event)));
 
   container.append(group);
 }
 
 let workspaceSearchOpener = null;
-let workspaceSearchSelectCallback = null;
 let workspaceSearchRequest = 0;
 
-async function openActionSearch(options = {}) {
+async function openActionSearch() {
   const dialog = document.getElementById('action-search-dialog');
   if (!dialog) return;
   workspaceSearchOpener = document.activeElement;
-  workspaceSearchSelectCallback = typeof options === 'function' ? options : options?.onSelect || null;
-  const isSelectMode = Boolean(workspaceSearchSelectCallback);
-  const titleEl = document.getElementById('action-search-title');
-  const subtitleEl = document.getElementById('action-search-subtitle');
   const input = document.getElementById('action-search-input');
-  if (titleEl) titleEl.textContent = isSelectMode ? '选择要安排的事项' : '查找事项';
-  if (subtitleEl) {
-    subtitleEl.textContent = isSelectMode
-      ? '选择一项未完成待办或项目任务关联到此日程'
-      : '可检索未完成待办、项目行动与已排程日程';
-  }
   if (input) {
-    input.placeholder = isSelectMode ? '输入关键词筛选未完成待办或项目…' : '输入关键词查找待办、项目或日程…';
     input.value = '';
     input.removeAttribute('aria-activedescendant');
   }
@@ -651,15 +591,14 @@ async function openActionSearch(options = {}) {
   try {
     const [actionsRes, scheduleRes] = await Promise.all([
       workspaceRequest('/api/actions?status=all'),
-      isSelectMode ? Promise.resolve(null) : workspaceRequest('/api/schedule').catch(() => null),
+      workspaceRequest('/api/schedule').catch(() => null),
     ]);
     if (reqId !== workspaceSearchRequest || !dialog.open) return;
-    const rawActions = actionsRes.actions || [];
-    const actions = isSelectMode ? rawActions.filter((a) => !a.done && a.active !== false) : rawActions;
+    const actions = actionsRes.actions || [];
     let scheduleItems = [];
-    if (!isSelectMode && scheduleRes) {
-      const oneOff = (scheduleRes.items?.one_off || []).map(item => ({...item, kind: 'one-off', isSchedule: true}));
-      const recurring = (scheduleRes.items?.recurring || []).map(item => ({...item, kind: 'recurring', isSchedule: true}));
+    if (scheduleRes) {
+      const oneOff = (scheduleRes.items?.one_off || []).map(item => ({...item, kind: 'one-off'}));
+      const recurring = (scheduleRes.items?.recurring || []).map(item => ({...item, kind: 'recurring'}));
       scheduleItems = [...oneOff, ...recurring];
     }
 
@@ -690,10 +629,7 @@ async function openActionSearch(options = {}) {
       renderedButtons = [];
       const q = input.value.trim().toLocaleLowerCase();
       const matchedActions = actions.filter(a => [a.title, a.details, a.project_name, a.course].filter(Boolean).join(' ').toLocaleLowerCase().includes(q));
-      let matchedSchedules = [];
-      if (!isSelectMode) {
-        matchedSchedules = scheduleItems.filter(s => [s.title, s.details, s.location].filter(Boolean).join(' ').toLocaleLowerCase().includes(q));
-      }
+      const matchedSchedules = scheduleItems.filter(s => [s.title, s.details, s.location].filter(Boolean).join(' ').toLocaleLowerCase().includes(q));
       let optionCounter = 0;
       matchedActions.forEach(a => {
         const b = wNode('button', 'action-pool-item');
@@ -707,52 +643,42 @@ async function openActionSearch(options = {}) {
           doneTag.style.cssText = 'font-size: 11px; margin-left: 6px; font-weight: normal; opacity: 0.7;';
           titleLine.append(doneTag);
         }
-        b.append(titleLine, wNode('small', '', [a.project_name || a.course, a.planned_on ? `计划 ${a.planned_on}` : '', a.due_date ? `截止 ${a.due_date}` : ''].filter(Boolean).join(' · ')));
+        b.append(titleLine, wNode('small', '', [a.project_name || a.course, a.due_date ? `截止 ${a.due_date}` : ''].filter(Boolean).join(' · ')));
         b.onclick = () => {
-          if (workspaceSearchSelectCallback) {
-            const cb = workspaceSearchSelectCallback;
-            closeActionSearch();
-            cb(a);
-          } else {
-            closeActionDetailIfNeeded();
-            closeActionSearch();
-            openActionDetail(a.ref);
+          closeActionDetailIfNeeded();
+          closeActionSearch();
+          openActionDetail(a.ref);
+        };
+        renderedButtons.push(b);
+        list.append(b);
+      });
+      matchedSchedules.forEach(s => {
+        const b = wNode('button', 'action-pool-item');
+        b.type = 'button';
+        b.id = `action-search-opt-${optionCounter++}`;
+        b.setAttribute('role', 'option');
+        b.setAttribute('aria-selected', 'false');
+        const titleLine = wNode('strong', '', s.title);
+        const badge = wNode('span', 'ui-badge', s.kind === 'recurring' ? '每周日程' : '独立日程');
+        badge.style.cssText = 'font-size: 11px; margin-left: 6px; font-weight: normal; color: var(--accent); background: var(--color-action-soft);';
+        titleLine.append(badge);
+        const metaText = s.kind === 'recurring'
+          ? `每周重复 · ${s.start_time || ''}-${s.end_time || ''}`
+          : `${s.date || ''} · ${s.start_time || ''}-${s.end_time || ''}`;
+        b.append(titleLine, wNode('small', '', [metaText, s.location].filter(Boolean).join(' · ')));
+        b.onclick = () => {
+          closeActionSearch();
+          if (typeof openScheduleItemModal === 'function') {
+            openScheduleItemModal(s.kind, s);
           }
         };
         renderedButtons.push(b);
         list.append(b);
       });
-      if (!isSelectMode) {
-        matchedSchedules.forEach(s => {
-          const b = wNode('button', 'action-pool-item');
-          b.type = 'button';
-          b.id = `action-search-opt-${optionCounter++}`;
-          b.setAttribute('role', 'option');
-          b.setAttribute('aria-selected', 'false');
-          const titleLine = wNode('strong', '', s.title);
-          const badge = wNode('span', 'ui-badge', s.kind === 'recurring' ? '每周日程' : '独立日程');
-          badge.style.cssText = 'font-size: 11px; margin-left: 6px; font-weight: normal; color: var(--accent); background: var(--color-action-soft);';
-          titleLine.append(badge);
-          const metaText = s.kind === 'recurring'
-            ? `每周重复 · ${s.start_time || ''}-${s.end_time || ''}`
-            : `${s.date || ''} · ${s.start_time || ''}-${s.end_time || ''}`;
-          b.append(titleLine, wNode('small', '', [metaText, s.location].filter(Boolean).join(' · ')));
-          b.onclick = () => {
-            closeActionSearch();
-            if (typeof openScheduleItemModal === 'function') {
-              openScheduleItemModal(s.kind, s);
-            }
-          };
-          renderedButtons.push(b);
-          list.append(b);
-        });
-      }
       if (!renderedButtons.length) {
         selectedIndex = -1;
         input?.removeAttribute('aria-activedescendant');
-        const emptyText = isSelectMode
-          ? (q ? '未找到匹配的未完成事项' : '暂无可关联的未完成待办或项目行动')
-          : (q ? '未找到匹配的事项或日程' : '暂无可查找的事项或日程');
+        const emptyText = q ? '未找到匹配的事项或日程' : '暂无可查找的事项或日程';
         const emptyEl = wNode('p', 'muted', emptyText);
         emptyEl.style.cssText = 'text-align: center; padding: 20px 0;';
         list.append(emptyEl);
@@ -792,7 +718,6 @@ function closeActionSearch() {
   } else if (dialog?.open) {
     dialog.close();
   }
-  workspaceSearchSelectCallback = null;
   if (!window.uiDialog?.close && workspaceSearchOpener?.isConnected) {
     workspaceSearchOpener.focus();
   }
@@ -847,12 +772,9 @@ document.addEventListener('DOMContentLoaded', () => {
   const searchDialog = document.getElementById('action-search-dialog');
   if (searchDialog) {
     if (window.uiDialog?.bindDialog) {
-      window.uiDialog.bindDialog(searchDialog, {
-        onClose: () => { workspaceSearchSelectCallback = null; },
-      });
+      window.uiDialog.bindDialog(searchDialog);
     } else {
       searchDialog.addEventListener('close', () => {
-        workspaceSearchSelectCallback = null;
         if (workspaceSearchOpener?.isConnected) workspaceSearchOpener.focus();
       });
     }

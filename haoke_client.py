@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 BASE_URL = settings.HAOKE_BASE_URL
 TENANT_ID = settings.HAOKE_TENANT_ID  # Tongji University tenant ID
 CST = timezone(timedelta(hours=8))
-_state_store = PlatformStateStore(lambda username: user_dir(username) / "haoke_state.json", int)
+_state_store = PlatformStateStore(lambda username: user_dir(username) / "haoke_state.json", int, cache_filename="haoke_cache.json")
 
 TASK_TYPE_MAP = {
     10: "签到", 20: "资料", 25: "链接", 30: "作业",
@@ -591,7 +591,6 @@ def delete_expired_hidden(username: str, expired_ids: list) -> dict:
     return _state_store.delete_expired_hidden(username, expired_ids)
 
 
-delete_expired_completed = _state_store.delete_expired_completed
 
 
 def update_state(username: str, action: str, item_id: int) -> dict:

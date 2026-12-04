@@ -4,10 +4,10 @@ from datetime import date, datetime, timezone, timedelta
 
 from storage import locked_json_update, read_json_file
 import user_paths
-from action_contract import ActionValidationError, check_version, fingerprint, replay
+from action_contract import ActionValidationError, check_version, fingerprint, migrate_plan, replay
 
 
-VERSION = 2
+VERSION = 3
 PROJECT_STATUSES = {"active", "completed", "archived"}
 
 
@@ -22,7 +22,6 @@ def _now():
 def _empty_state():
     return {
         "version": VERSION,
-        "main_project_id": None,
         "last_viewed_project_id": None,
         "projects": [],
     }
@@ -48,6 +47,7 @@ def _normalize_group(group, fallback_id, fallback_order):
 
 
 def _normalize_task(task, fallback_id, fallback_order, valid_group_ids, legacy=False):
+    task = migrate_plan(dict(task))
     now = _now()
     name = task.get("name")
     if legacy:
@@ -63,8 +63,7 @@ def _normalize_task(task, fallback_id, fallback_order, valid_group_ids, legacy=F
         "deleted_at": task.get("deleted_at"),
         "materials_saved_at": task.get("materials_saved_at"),
         "details": str(task.get("details") or ""),
-        "commitment": task.get("commitment") if task.get("commitment") in {"growth", "obligation"} else "legacy",
-        "planned_on": task.get("planned_on") or None,
+        "subtasks": copy.deepcopy(task.get("subtasks") or []),
         "estimate_minutes": task.get("estimate_minutes"),
         "request_id": task.get("request_id"),
         "request_fingerprint": task.get("request_fingerprint"),
@@ -72,33 +71,11 @@ def _normalize_task(task, fallback_id, fallback_order, valid_group_ids, legacy=F
         "due_date": task.get("due_date") or None,
         "done": done,
         "highlighted": bool(task.get("highlighted", False)),
-        "is_next_action": bool(task.get("is_next_action", False)) and not done and not task.get("deleted_at"),
         "sort_order": _int(task.get("sort_order"), fallback_order),
         "created_at": task.get("created_at") or now,
         "updated_at": task.get("updated_at") or task.get("created_at") or now,
         "completed_at": (task.get("completed_at") or now) if done else None,
     }
-
-
-def _pick_default_next_task(groups, tasks, exclude_task_id=None):
-    group_order = {group["id"]: (group["sort_order"], group["id"]) for group in groups}
-    candidates = [
-        task for task in tasks
-        if not task.get("done")
-        and not task.get("deleted_at")
-        and (exclude_task_id is None or task.get("id") != exclude_task_id)
-    ]
-    if not candidates:
-        return None
-
-    def sort_key(task):
-        gid = task.get("group_id")
-        planned = task.get("planned_on") or "9999-12-31"
-        if gid is not None and gid in group_order:
-            return (planned, 0, group_order[gid], task.get("sort_order", 0), task.get("id", 0))
-        return (planned, 1, (0, 0), task.get("sort_order", 0), task.get("id", 0))
-
-    return min(candidates, key=sort_key)
 
 
 def _normalize_project(project, fallback_id, fallback_order):
@@ -120,7 +97,6 @@ def _normalize_project(project, fallback_id, fallback_order):
         source_tasks = project.get("goals") or []
     tasks = []
     used_task_ids = set()
-    next_action_seen = False
     for index, raw_task in enumerate(source_tasks):
         if not isinstance(raw_task, dict):
             continue
@@ -130,16 +106,7 @@ def _normalize_project(project, fallback_id, fallback_order):
         if task["id"] in used_task_ids:
             task["id"] = max(used_task_ids, default=0) + 1
         used_task_ids.add(task["id"])
-        if task["is_next_action"]:
-            if next_action_seen:
-                task["is_next_action"] = False
-            next_action_seen = True
         tasks.append(task)
-
-    if not next_action_seen:
-        default_next = _pick_default_next_task(groups, tasks)
-        if default_next is not None:
-            default_next["is_next_action"] = True
 
     status = project.get("status")
     if status not in PROJECT_STATUSES:
@@ -201,17 +168,12 @@ def _normalize_state(raw):
             project["id"] = max(used_ids, default=0) + 1
         used_ids.add(project["id"])
         projects.append(project)
-    active_ids = {project["id"] for project in projects if project["status"] == "active" and not project.get("deleted_at")}
     all_ids = {project["id"] for project in projects if not project.get("deleted_at")}
-    main_project_id = raw.get("main_project_id")
-    if main_project_id not in active_ids:
-        main_project_id = None
     last_viewed_project_id = raw.get("last_viewed_project_id")
     if last_viewed_project_id not in all_ids:
         last_viewed_project_id = None
     return {
         "version": VERSION,
-        "main_project_id": main_project_id,
         "last_viewed_project_id": last_viewed_project_id,
         "projects": projects,
         "next_project_id": max(_int(raw.get("next_project_id"), 1), _next_id(projects)),
@@ -249,10 +211,6 @@ def _project_view(project, today=None, include_deleted=False):
         value["tasks"] = [task for task in value["tasks"] if not task.get("deleted_at")]
     value["groups"].sort(key=lambda group: (group["sort_order"], group["id"]))
     value["tasks"].sort(key=lambda task: (task["sort_order"], task["id"]))
-    if not any(task.get("is_next_action") for task in value["tasks"] if not task["done"] and not task.get("deleted_at")):
-        default_next = _pick_default_next_task(value["groups"], value["tasks"])
-        if default_next is not None:
-            default_next["is_next_action"] = True
     value["completed_count"] = sum(1 for task in value["tasks"] if task["done"])
     value["pending_count"] = sum(1 for task in value["tasks"] if not task["done"])
     value["due_state"], value["due_days"] = _due_state(value.get("due_date"), today)
@@ -261,12 +219,10 @@ def _project_view(project, today=None, include_deleted=False):
 
 def _ordered_projects(state):
     status_rank = {"active": 0, "completed": 1, "archived": 2}
-    main_id = state["main_project_id"]
     return sorted(
         state["projects"],
         key=lambda project: (
             status_rank[project["status"]],
-            0 if project["id"] == main_id else 1,
             project["sort_order"],
             project["id"],
         ),
@@ -350,27 +306,6 @@ def update_project(username, project_id, changes):
     return _project_view(project) if result.get("found") else None
 
 
-def set_main_project(username, project_id):
-    def mutation(state, result):
-        project = _find_project(state, project_id)
-        if project is None or project["status"] != "active":
-            return
-        state["main_project_id"] = project_id
-        result["found"] = True
-
-    state, result = _mutate(username, mutation)
-    return state["main_project_id"] if result.get("found") else None
-
-
-def unset_main_project(username):
-    def mutation(state, result):
-        state["main_project_id"] = None
-        result["found"] = True
-
-    state, result = _mutate(username, mutation)
-    return True
-
-
 def _set_project_status(username, project_id, status):
     def mutation(state, result):
         project = _find_project(state, project_id)
@@ -385,8 +320,6 @@ def _set_project_status(username, project_id, status):
         project["updated_at"] = now
         project["completed_at"] = now if status == "completed" else None
         project["archived_at"] = now if status == "archived" else None
-        if status != "active" and state["main_project_id"] == project_id:
-            state["main_project_id"] = None
         if status == "active":
             active_orders = [
                 item["sort_order"]
@@ -398,7 +331,7 @@ def _set_project_status(username, project_id, status):
 
     state, result = _mutate(username, mutation)
     project = _find_project(state, project_id)
-    return (_project_view(project), state["main_project_id"]) if result.get("found") else (None, state["main_project_id"])
+    return _project_view(project) if result.get("found") else None
 
 
 def complete_project(username, project_id):
@@ -545,7 +478,7 @@ def create_task(username, project_id, payload):
             "id": project["next_task_id"],
             "name": payload["name"],
             "details": payload.get("details", ""),
-            "commitment": payload.get("commitment", "growth"),
+            "subtasks": payload.get("subtasks") or [],
             "planned_on": payload.get("planned_on"),
             "estimate_minutes": payload.get("estimate_minutes"),
             "request_id": payload.get("request_id"),
@@ -554,7 +487,6 @@ def create_task(username, project_id, payload):
             "due_date": payload.get("due_date"),
             "done": False,
             "highlighted": bool(payload.get("highlighted", False)),
-            "is_next_action": bool(payload.get("is_next_action", False)),
             "sort_order": max(
                 (item["sort_order"] for item in project["tasks"] if item["group_id"] == group_id),
                 default=-1,
@@ -563,9 +495,6 @@ def create_task(username, project_id, payload):
             "updated_at": now,
             "completed_at": None,
         }
-        if task["is_next_action"]:
-            for item in project["tasks"]:
-                item["is_next_action"] = False
         project["tasks"].append(task)
         project["next_task_id"] += 1
         project["updated_at"] = now
@@ -589,9 +518,6 @@ def update_task(username, project_id, task_id, changes):
             task.setdefault("original_name", task["name"])
             if not task.get("original_name"):
                 task["original_name"] = task["name"]
-        if changes.get("is_next_action") and task["done"]:
-            result["invalid_next"] = True
-            return
         if "group_id" in changes:
             group_id = changes["group_id"]
             if group_id is not None and _find_group(project, group_id) is None:
@@ -603,26 +529,12 @@ def update_task(username, project_id, task_id, changes):
                     (item["sort_order"] for item in project["tasks"] if item["id"] != task_id and item["group_id"] == group_id),
                     default=-1,
                 ) + 1
-        for field in ("name", "due_date", "highlighted", "details", "commitment", "planned_on", "estimate_minutes"):
+        for field in ("name", "due_date", "highlighted", "details", "planned_on", "estimate_minutes", "subtasks"):
             if field in changes:
                 task[field] = changes[field]
         if "done" in changes:
             task["done"] = changes["done"]
             task["completed_at"] = _now() if changes["done"] else None
-            if changes["done"]:
-                task["is_next_action"] = False
-        if changes.get("is_next_action"):
-            for item in project["tasks"]:
-                item["is_next_action"] = item["id"] == task_id
-        elif "is_next_action" in changes:
-            was_next = bool(task.get("is_next_action"))
-            task["is_next_action"] = False
-            if was_next and not task["done"]:
-                replacement = _pick_default_next_task(project["groups"], project["tasks"], exclude_task_id=task_id)
-                if replacement is not None:
-                    replacement["is_next_action"] = True
-                else:
-                    task["is_next_action"] = True
         task["updated_at"] = _now()
         project["updated_at"] = _now()
         result["found"] = True
@@ -630,10 +542,6 @@ def update_task(username, project_id, task_id, changes):
     state, result = _mutate(username, mutation)
     project = _find_project(state, project_id)
     return copy.deepcopy(_find_task(project, task_id)) if result.get("found") else None
-
-
-def set_next_task(username, project_id, task_id):
-    return update_task(username, project_id, task_id, {"is_next_action": True})
 
 
 def manage_record(username, project_id, operation, changes=None, task_id=None):
@@ -659,8 +567,6 @@ def manage_record(username, project_id, operation, changes=None, task_id=None):
             else:
                 deleted_view = _project_view(project)
                 state["projects"] = [p for p in state["projects"] if p["id"] != project_id]
-                if state.get("main_project_id") == project_id:
-                    state["main_project_id"] = None
                 if state.get("last_viewed_project_id") == project_id:
                     state["last_viewed_project_id"] = None
                 state["updated_at"] = now
@@ -719,76 +625,40 @@ def reorder_tasks(username, project_id, placements):
 
 
 def overview(username, today=None):
-    state = load_state(username)
-    active = [project for project in state["projects"] if project["status"] == "active" and not project.get("deleted_at")]
-    main_id = state.get("main_project_id")
+    target = today or datetime.now(timezone(timedelta(hours=8))).date()
+    date_text = target.isoformat()
+    active = []
+    for project in load_projects(username):
+        if project["status"] != "active":
+            continue
+        pending = [task for task in project["tasks"] if not task["done"]]
+        pending_dates = [task["due_date"] for task in pending if task["due_date"]]
+        if project["due_date"]:
+            pending_dates.append(project["due_date"])
+        group_order = {group["id"]: index for index, group in enumerate(project["groups"])}
 
-    def build_project_entry(proj, limit=5):
-        value = _project_view(proj, today=today)
-        group_names = {group["id"]: group["name"] for group in value["groups"]}
-        pending = [task for task in value["tasks"] if not task["done"]]
-        next_action = next((task for task in pending if task["is_next_action"]), None)
-        remaining = [task for task in pending if next_action is None or task["id"] != next_action["id"]]
+        def task_order(task):
+            due_state, _ = _due_state(task["due_date"], target)
+            return (due_state is None, task["due_date"] if due_state else "",
+                    group_order.get(task["group_id"], len(group_order)), task["sort_order"], task["id"])
 
-        def upcoming_key(task):
-            due = task.get("due_date")
-            if due:
-                try:
-                    due_day = date.fromisoformat(due)
-                except ValueError:
-                    due_day = date.max
-                is_overdue = due_day < (today or date.today())
-                return (0 if is_overdue else 1, due_day, task["sort_order"], task["id"])
-            return (2, date.max, task["sort_order"], task["id"])
-
-        def task_view(task):
-            task = copy.deepcopy(task)
-            task["group_name"] = group_names.get(task["group_id"])
-            task["due_state"], task["due_days"] = _due_state(task.get("due_date"), today)
-            return task
-
-        upcoming = sorted(remaining, key=upcoming_key)
-        parts = [p.strip() for p in value["name"].split("|", 1)]
-        value["project_category"] = parts[0] if len(parts) > 1 and parts[0] else "项目"
-        value["is_main"] = (proj["id"] == main_id)
-        value["next_action"] = task_view(next_action) if next_action else None
-        target = (today or datetime.now(timezone(timedelta(hours=8))).date()).isoformat()
-        value["missed_plan_count"] = sum(bool(t.get("planned_on") and t["planned_on"] < target) for t in pending)
-        value["due_today_count"] = sum(t.get("due_date") == target for t in pending) + int(value.get("due_date") == target)
-        value["overdue_count"] = sum(bool(t.get("due_date") and t["due_date"] < target) for t in pending) + int(bool(value.get("due_date") and value["due_date"] < target))
-        value["upcoming_tasks"] = [task_view(task) for task in upcoming[:limit]]
-        value["hidden_task_count"] = max(0, len(upcoming) - limit)
-        value.pop("groups", None)
-        value.pop("tasks", None)
-        value.pop("material_entries", None)
-        value.pop("materials", None)
-        return value
-
-    active_projects = [build_project_entry(p, limit=2) for p in active]
-    main = _find_project(state, main_id) if main_id is not None else None
-    if main is None:
-        main_entry = None
-    else:
-        main_entry = build_project_entry(main, limit=2)
-        main_entry["is_main"] = True
-
-    return {
-        "main_project": main_entry,
-        "active_projects": active_projects,
-        "active_project_count": len(active),
-    }
+        recent_task = min(pending, key=task_order, default=None)
+        active.append({
+            **{key: project[key] for key in ("id", "name", "objective", "due_date", "completed_count", "pending_count")},
+            "recent_task": {key: recent_task[key] for key in ("id", "name", "due_date")} if recent_task else None,
+            "due_today_count": pending_dates.count(date_text),
+            "overdue_count": sum(day < date_text for day in pending_dates),
+        })
+    return {"active_projects": active, "active_project_count": len(active)}
 
 
-def _project_items(username):
-    """All pending project records, independent of a view's visibility window."""
+def _project_items(username, *, include_completed=False):
+    """Project deadlines and tasks independently of homepage visibility."""
     items = []
-    state = load_state(username)
-    main_id = state.get("main_project_id")
     for project in load_projects(username):
         if project["status"] != "active":
             continue
         project_name = project["name"]
-        is_main = (project["id"] == main_id)
         parts = [p.strip() for p in project_name.split("|", 1)]
         category = parts[0] if len(parts) > 1 and parts[0] else "项目"
         group_names = {group["id"]: group["name"] for group in project.get("groups", [])}
@@ -804,15 +674,13 @@ def _project_items(username):
                 "calendar_title": f"项目截止 · {project_name}",
                 "project_name": project_name,
                 "project_category": category,
-                "is_main": is_main,
-                "is_next_action": False,
                 "due_date": project["due_date"],
                 "done": False,
                 "flagged": bool(project.get("due_highlighted")),
                 "uid": f"project-due-{project['id']}@canvas-dashboard",
             })
         for task in project["tasks"]:
-            if task["done"]:
+            if task["done"] and not include_completed:
                 continue
             items.append({
                 "source": "Project",
@@ -822,47 +690,35 @@ def _project_items(username):
                 "task_id": task["id"],
                 "title": task["name"],
                 "details": task.get("details", ""),
-                "commitment": task.get("commitment", "legacy"),
-                "planned_on": task.get("planned_on"),
                 "estimate_minutes": task.get("estimate_minutes"),
                 "action_ref": f"project:{project['id']}:{task['id']}",
                 "calendar_title": f"{task['name']} · {project_name}",
                 "project_name": project_name,
                 "project_category": category,
-                "is_main": is_main,
-                "is_next_action": bool(task.get("is_next_action")),
                 "group_id": task.get("group_id"),
                 "group_name": group_names.get(task.get("group_id")),
                 "due_date": task["due_date"],
-                "done": False,
-                "flagged": bool(task.get("highlighted")),
+                "done": task["done"],
+                "flagged": task["highlighted"],
+                "subtasks": task["subtasks"],
+                "updated_at": task["updated_at"],
                 "uid": f"project-task-{project['id']}-{task['id']}@canvas-dashboard",
             })
     return items
 
 
-def todo_items(username, today=None, scheduled_refs=None):
-    target = (today or datetime.now(timezone(timedelta(hours=8))).date()).isoformat()
-    scheduled_refs = set(scheduled_refs or ())
+def todo_items(username, today=None, *, include_completed=False):
+    target = today or datetime.now(timezone(timedelta(hours=8))).date()
+    horizon = (target + timedelta(days=3)).isoformat()
     result = []
-    for item in _project_items(username):
-        ref = item.get("action_ref") or f"project_due:{item['project_id']}"
-        due, planned = item.get("due_date"), item.get("planned_on")
-        missed = bool(planned and planned < target)
-        is_today = bool((planned and planned <= target) or due == target or ref in scheduled_refs)
-        if item["kind"] == "project_due" or is_today or (due and due < target):
-            result.append({**item, "ref": ref, "action_ref": ref,
-                           "is_today": is_today, "missed_plan": missed})
+    for item in _project_items(username, include_completed=include_completed):
+        due = item["due_date"]
+        if item["done"] or item["flagged"] or (due and due <= horizon):
+            ref = item.get("action_ref") or f"project_due:{item['project_id']}"
+            result.append({**item, "ref": ref, "action_ref": ref, "is_today": bool(item["flagged"])})
     return result
 
 
 def calendar_items(username):
-    """Calendar dates never depend on today's todo eligibility; UIDs stay stable."""
-    items = []
-    for item in _project_items(username):
-        day = item.get("due_date") or item.get("planned_on")
-        if day:
-            if not item.get("due_date"):
-                item["calendar_title"] = "计划 · " + item["calendar_title"]
-            items.append({**item, "due_date": day})
-    return items
+    """Publish actual deadlines with stable UIDs."""
+    return [item for item in _project_items(username) if item["due_date"]]

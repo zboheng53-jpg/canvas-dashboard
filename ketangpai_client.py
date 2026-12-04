@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 BASE_URL = settings.KETANGPAI_BASE_URL
 WEB_URL = settings.KETANGPAI_WEB_URL
 CST = timezone(timedelta(hours=8))
-_state_store = PlatformStateStore(lambda username: user_dir(username) / "ketangpai_state.json", str)
+_state_store = PlatformStateStore(lambda username: user_dir(username) / "ketangpai_state.json", str, cache_filename="ketangpai_cache.json")
 
 KEY_FILE = DATA_DIR / ".encryption_key"
 
@@ -592,7 +592,6 @@ def delete_expired_hidden(username: str, expired_ids: list) -> dict:
     return _state_store.delete_expired_hidden(username, expired_ids)
 
 
-delete_expired_completed = _state_store.delete_expired_completed
 
 
 def update_state(username: str, action: str, item_id: str) -> dict:

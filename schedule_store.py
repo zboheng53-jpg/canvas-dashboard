@@ -1,7 +1,7 @@
 """Per-user course cache and simple schedule-item storage."""
 from datetime import date, datetime, timezone
 
-from storage import locked_json_update, read_json_file, write_json_file
+from storage import locked_json_update, read_json_file
 import user_paths
 from action_contract import check_version, fingerprint, replay
 
@@ -54,7 +54,18 @@ def delete_course(username, course_identifier):
 
 
 def load_items(username):
-    return read_json_file(_items_file(username), {"recurring": [], "one_off": []})
+    stored = read_json_file(_items_file(username), {"recurring": [], "one_off": []})
+    return {kind: [_item_view(item) for item in stored.get(kind, [])]
+            for kind in ("recurring", "one_off")}
+
+
+def _item_view(item):
+    # Existing titles and exceptions belong to the time block. Keep old
+    # reference and check-in records on disk for history and rollback.
+    view = {key: value for key, value in item.items()
+            if key not in {"action_ref", "occurrence_done", "completed_dates"}}
+    view["title"] = view.get("title") or "日程"
+    return view
 
 
 def _next_id(items):
@@ -66,7 +77,9 @@ def create_item(username, kind, item):
     created = {}
     def update(data):
         data.setdefault("recurring", []); data.setdefault("one_off", [])
-        existing = replay(data[key], item)
+        # Match idempotency keys issued by the old standalone schedule API.
+        request_payload = {"action_ref": None, **item}
+        existing = replay(data[key], request_payload)
         if existing:
             created.update(existing)
             return data
@@ -74,12 +87,12 @@ def create_item(username, kind, item):
         entry["id"] = max(data.get(f"next_{key}_id", 1), _next_id(data[key]))
         data[f"next_{key}_id"] = entry["id"] + 1
         entry["updated_at"] = datetime.now(timezone.utc).isoformat()
-        entry["request_fingerprint"] = fingerprint(item)
+        entry["request_fingerprint"] = fingerprint(request_payload)
         data[key].append(entry)
         created.update(entry)
         return data
     locked_json_update(_items_file(username), {"recurring": [], "one_off": []}, update)
-    return created
+    return _item_view(created)
 
 
 def update_item(username, kind, item_id, changes):
@@ -94,7 +107,7 @@ def update_item(username, kind, item_id, changes):
                 break
         return data
     locked_json_update(_items_file(username), {"recurring": [], "one_off": []}, update)
-    return updated or None
+    return _item_view(updated) if updated else None
 
 
 def delete_item(username, kind, item_id):
@@ -104,68 +117,6 @@ def delete_item(username, kind, item_id):
         found["value"] = len(original) != len(data[key]); return data
     locked_json_update(_items_file(username), {"recurring": [], "one_off": []}, update)
     return found["value"]
-
-
-def complete_occurrence(username, kind, item_id, day, done):
-    updated = {}
-    def update(data):
-        for item in data.get(kind, []):
-            if item.get("id") != item_id:
-                continue
-            if kind == "recurring":
-                if (not item.get("enabled", True) or item.get("weekday") != date.fromisoformat(day).weekday()
-                        or day in item.get("skipped_dates", [])
-                        or (item.get("start_date") and day < item["start_date"])
-                        or (item.get("end_date") and day > item["end_date"])):
-                    return data
-                dates = set(item.get("completed_dates", []))
-                dates.add(day) if done else dates.discard(day)
-                item["completed_dates"] = sorted(dates)
-            elif item.get("date") == day:
-                item["occurrence_done"] = done
-            else:
-                return data
-            item["updated_at"] = datetime.now(timezone.utc).isoformat()
-            updated.update(item)
-            break
-        return data
-    locked_json_update(_items_file(username), {"recurring": [], "one_off": []}, update)
-    return updated or None
-
-
-def replace_occurrence(username, item_id, day, payload, expected_updated_at=None):
-    """Skip the original and create its exception in a single file transaction."""
-    result = {}
-    def update(data):
-        if payload:
-            existing = replay(data.get("one_off", []), payload)
-            if existing:
-                result.update(existing)
-                return data
-        item = next((i for i in data.get("recurring", []) if i.get("id") == item_id), None)
-        if not item:
-            return data
-        check_version(item, {"expected_updated_at": expected_updated_at})
-        if (item.get("weekday") != date.fromisoformat(day).weekday()
-                or day in item.get("skipped_dates", [])
-                or (item.get("start_date") and day < item["start_date"])
-                or (item.get("end_date") and day > item["end_date"])):
-            return data
-        item["skipped_dates"] = sorted(set(item.get("skipped_dates", [])) | {day})
-        item["updated_at"] = datetime.now(timezone.utc).isoformat()
-        if payload:
-            one_off = data.setdefault("one_off", [])
-            new_id = max(data.get("next_one_off_id", 1), _next_id(one_off))
-            entry = {**payload, "id": new_id, "updated_at": item["updated_at"], "request_fingerprint": fingerprint(payload),
-                     "occurrence_done": day in item.get("completed_dates", [])}
-            one_off.append(entry)
-            data["next_one_off_id"] = new_id + 1
-            result.update(entry)
-        else:
-            result.update(item)
-        return data
-    locked_json_update(_items_file(username), {"recurring": [], "one_off": []}, update)
-    return result or None
 
 
 def today_entries(username, today, semester_start, cache=None, items=None):
@@ -186,9 +137,9 @@ def today_entries(username, today, semester_start, cache=None, items=None):
         today_iso = today.isoformat()
         in_range = (not item.get("start_date") or item["start_date"] <= today_iso) and (not item.get("end_date") or today_iso <= item["end_date"])
         if item.get("enabled", True) and in_range and item.get("weekday") == today.weekday() and today_iso not in item.get("skipped_dates", []):
-            timed.append({**item, "kind": "recurring", "uid": f"recurring-{item['id']}", "occurrence_done": today_iso in item.get("completed_dates", [])})
+            timed.append({**item, "kind": "recurring", "uid": f"recurring-{item['id']}"})
     for item in items.get("one_off", []):
         if item.get("date") == today.isoformat():
-            timed.append({**item, "kind": "one_off", "uid": f"one_off-{item['id']}", "occurrence_done": bool(item.get("occurrence_done"))})
+            timed.append({**item, "kind": "one_off", "uid": f"one_off-{item['id']}"})
     timed.sort(key=lambda item: (item["start_time"], item["end_time"], item["title"]))
     return {"timed": timed, "deadlines": deadlines, "term": cache.get("term", ""), "updated_at": cache.get("updated_at")}

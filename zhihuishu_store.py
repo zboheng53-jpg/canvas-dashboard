@@ -46,8 +46,7 @@ def _state_file(username: str) -> Path:
     return _user_dir(username) / "zhihuishu_state.json"
 
 
-_state_store = PlatformStateStore(_state_file, str)
-delete_expired_completed = _state_store.delete_expired_completed
+_state_store = PlatformStateStore(_state_file, str, cache_filename="zhihuishu_cache.json")
 
 
 def load_status(username: str) -> dict:

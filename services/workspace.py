@@ -5,11 +5,12 @@ import re
 import recurring_todo_store
 import schedule_store
 import workspace_agenda
+from platform_state import include_completed_items
 import zhihuishu_store
-from action_contract import ActionValidationError, action_fields, check_version, fingerprint, replay, short_title
+from action_contract import ActionValidationError, action_fields, check_version, fingerprint, replay, short_title, migrate_plan
 from canvas_auth import cached_items as canvas_cached_items, has_feed_url, load_state, resolve_item_id as resolve_canvas_item_id, update_state
 from datetime import date, datetime, timedelta
-from flask import abort, jsonify, request, session
+from flask import jsonify, request, session
 from haoke_client import (
     has_credentials as has_haoke_credentials,
     load_state as load_haoke_state,
@@ -46,6 +47,7 @@ def _todo_timestamp():
 
 def _normalize_todos(todos):
     for todo in todos:
+        migrate_plan(todo)
         if "labels" not in todo:
             todo["labels"] = []
         if "subtasks" not in todo:
@@ -64,23 +66,6 @@ def _load_todos(username):
 
 def _save_todos(username, todos):
     write_json_file(_todos_file(username), todos)
-
-
-def _remove_expired_completed_todos(username, today):
-    def remove_expired(todos):
-        remaining = []
-        for todo in _normalize_todos(todos):
-            if todo.get("done") and todo.get("due_date"):
-                try:
-                    due = datetime.fromisoformat(todo["due_date"]).date()
-                except (ValueError, TypeError):
-                    due = None
-                if due and due < today:
-                    continue
-            remaining.append(todo)
-        return remaining
-
-    return locked_json_update(_todos_file(username), [], remove_expired)
 
 
 def _parse_calendar_due(value):
@@ -366,24 +351,7 @@ def _calendar_items(username, category=None):
 
     if cat_key in ("all", "schedule"):
         sched_items = schedule_store.load_items(username)
-        linked_actions = {a["ref"]: a for a in _workspace_actions(username)}
-        for kind in ("one_off", "recurring"):
-            visible = []
-            for item in sched_items.get(kind, []):
-                ref = item.get("action_ref")
-                action = linked_actions.get(ref)
-                if not action and ref and ref.startswith("recurring:"):
-                    action = recurring_todo_store.get_occurrence_by_ref(username, ref)
-                if ref and (not action or not action.get("active") or action.get("done")):
-                    continue
-                sched_details = item.get("details") or ""
-                act_details = action.get("details", "") if action else ""
-                comb_details = sched_details or act_details
-                visible.append({**item, **({"title": action["title"], "details": comb_details, "schedule_details": sched_details, "action_details": act_details} if action else {})})
-            sched_items[kind] = visible
         for item in sched_items.get("one_off", []):
-            if item.get("occurrence_done"):
-                continue
             i_date = item.get("date")
             s_time = item.get("start_time")
             e_time = item.get("end_time")
@@ -411,7 +379,6 @@ def _calendar_items(username, category=None):
             start_limit = item.get("start_date") or (now - timedelta(days=14)).date().isoformat()
             end_limit = item.get("end_date") or (now + timedelta(days=120)).date().isoformat()
             skipped = set(item.get("skipped_dates") or [])
-            completed = set(item.get("completed_dates") or [])
             try:
                 curr_d = date.fromisoformat(start_limit)
                 end_d = date.fromisoformat(end_limit)
@@ -419,7 +386,7 @@ def _calendar_items(username, category=None):
                     curr_d += timedelta(days=1)
                 while curr_d <= end_d:
                     day_iso = curr_d.isoformat()
-                    if day_iso not in skipped and day_iso not in completed:
+                    if day_iso not in skipped:
                         uid = f"schedule-recurring-{item.get('id')}-{day_iso}@canvas-dashboard"
                         items.append({
                             "source": "Schedule",
@@ -509,12 +476,9 @@ def _recurring_occurrence_update_response(username, series_id, date_str):
 def _schedule_item_payload(data, kind, existing=None):
     if data is None:
         return None
-    ref = data.get("action_ref") or None
-    username = getattr(request, "agent_username", None) or session.get("username")
-    linked = _get_workspace_action(username, ref) if ref else None
-    if ref and (linked is None or linked.get("done") or not linked.get("active", True)):
-        raise ActionValidationError("关联事项不存在、已完成或已归档，请重新查询事项")
-    title = linked["title"] if linked else (existing["title"] if existing and data.get("title") == existing.get("title") else short_title(data.get("title")))
+    if data.get("action_ref"):
+        raise ActionValidationError("日程已独立管理，请直接填写名称")
+    title = existing["title"] if existing and data.get("title") == existing.get("title") else short_title(data.get("title"))
     if not all(isinstance(data.get(key, ""), str) for key in ("start_time", "end_time", "location")):
         return None
     start_time = (data.get("start_time") or "").strip()
@@ -522,7 +486,6 @@ def _schedule_item_payload(data, kind, existing=None):
     if not title or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", start_time) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", end_time) or start_time >= end_time:
         return None
     payload = {
-        "action_ref": ref,
         "title": title,
         "start_time": start_time,
         "end_time": end_time,
@@ -542,6 +505,8 @@ def _schedule_item_payload(data, kind, existing=None):
                     payload[field] = date.fromisoformat(value).isoformat()
                 except ValueError:
                     return None
+            elif field in data:
+                payload[field] = None
         if payload.get("end_date") and payload.get("start_date") and payload["end_date"] < payload["start_date"]:
             return None
         if "skipped_dates" in data:
@@ -640,13 +605,11 @@ def _project_task_payload(data, partial=False):
         if group_id is not None and (not isinstance(group_id, int) or isinstance(group_id, bool) or group_id < 1):
             return None
         payload["group_id"] = group_id
-    for field in ("done", "highlighted", "is_next_action"):
+    for field in ("done", "highlighted"):
         if field in data:
             if not isinstance(data[field], bool):
                 return None
             payload[field] = data[field]
-    if payload.get("done") and payload.get("is_next_action"):
-        return None
     payload.update(action_fields(data))
     return payload
 
@@ -659,18 +622,17 @@ def _project_group_name(data):
 
 
 def _project_status_response(project_id, operation):
-    project, main_project_id = operation(session["username"], project_id)
+    project = operation(session["username"], project_id)
     if project is None:
         return api_error("project_not_found", "项目不存在", 404)
     return jsonify({
         "ok": True,
         "project": project,
-        "main_project_id": main_project_id,
     })
 
 
 def _custom_action_ref(todo):
-    # A creation token prevents old schedule links binding to reused legacy IDs.
+    # A creation token prevents stale clients binding to reused legacy IDs.
     token = fingerprint({"created_at": todo.get("created_at")})[:12]
     return f"custom:{todo['id']}:{token}"
 
@@ -696,8 +658,6 @@ def _create_custom_action(username, data):
         if header_key and header_key.strip():
             data = dict(data, request_id=header_key.strip())
     fields = action_fields(data)
-    if fields.get("commitment", "obligation") != "obligation":
-        raise ActionValidationError("成长练习请使用项目行动工具；待办用于必须履行的责任")
     payload = {"text": short_title(data.get("text")), **fields}
     payload["labels"] = data.get("labels", []) if isinstance(data.get("labels", []), list) else []
     created = {}
@@ -711,11 +671,11 @@ def _create_custom_action(username, data):
         now = _todo_timestamp()
         todo = {"id": _next_todo_id(username, current),
                 "done": False, "created_at": now, "updated_at": now,
-                "due_date": None, "planned_on": None, "details": "", "commitment": "obligation",
+                "due_date": None, "details": "",
                 "highlighted": False, "subtasks": [], **payload,
                 "request_fingerprint": fingerprint(payload)}
         current.append(todo)
-        created.update(todo)
+        created.update(migrate_plan(todo))
         return current
 
     locked_json_update(_todos_file(username), [], add)
@@ -727,19 +687,19 @@ def _workspace_actions(username, range_bounds=None):
     actions = []
     for todo in _load_todos(username):
         actions.append({**todo, "ref": _custom_action_ref(todo), "title": todo.get("text", ""),
-                        "source": "custom", "commitment": "obligation", "active": True,
+                        "source": "custom", "active": True,
                         "editable": True, "details": todo.get("details", "")})
         for index, subtask in enumerate(todo.get("subtasks") or [], 1):
             if isinstance(subtask, dict):
                 actions.append({**subtask, "ref": f"{_custom_action_ref(todo)}:subtask:{subtask.get('id', index)}",
                                 "parent_ref": _custom_action_ref(todo), "title": subtask.get("text", ""), "course": todo.get("text", ""),
-                                "source": "custom_subtask", "commitment": "obligation", "active": not todo.get("done"),
+                                "source": "custom_subtask", "active": not todo.get("done"),
                                 "done": bool(todo.get("done") or subtask.get("done")), "editable": False})
     if range_bounds:
         start_d, end_d = range_bounds
         r_items = recurring_todo_store.get_range_occurrences(username, start_d, end_d)
     else:
-        r_items = recurring_todo_store.get_homepage_items(username)
+        r_items = recurring_todo_store.get_homepage_items(username, include_completed=True)
     for r_item in r_items:
         actions.append({
             **r_item,
@@ -747,7 +707,6 @@ def _workspace_actions(username, range_bounds=None):
             "title": r_item["title"],
             "source": "recurring",
             "course": f"重复待办 · {r_item.get('repeat_label', '')}",
-            "commitment": "obligation",
             "active": r_item.get("active", True),
             "editable": True,
             "details": r_item.get("details", ""),
@@ -758,7 +717,7 @@ def _workspace_actions(username, range_bounds=None):
         if project.get("due_date"):
             actions.append({**common, "ref": f"project_due:{project['id']}", "source": "project_due", "deleted_at": project.get("deleted_at"),
                             "title": f"完成项目：{project['name']}", "details": project.get("objective", ""),
-                            "due_date": project["due_date"], "commitment": "obligation", "done": not active,
+                            "due_date": project["due_date"], "done": not active,
                             "editable": False})
         for task in project["tasks"]:
             actions.append({**task, **common, "ref": f"project:{project['id']}:{task['id']}",
@@ -770,7 +729,7 @@ def _workspace_actions(username, range_bounds=None):
         if todo["source"] in {"custom", "custom_subtask", "project", "recurring"}:
             continue
         due = _parse_calendar_due(todo.get("due_date"))
-        actions.append({**todo, "ref": f"{todo['source']}:{todo['id']}", "commitment": "obligation",
+        actions.append({**todo, "ref": f"{todo['source']}:{todo['id']}",
                         "due_date": due.date().isoformat() if due else None,
                         "deadline_time": due.strftime("%H:%M") if due else None,
                         "details": todo.get("original_title") or todo["title"], "editable": False, "active": True})
@@ -793,9 +752,7 @@ def _workspace_agenda(username, start, end):
 
 def _project_focus_data(username):
     today = datetime.now(CST).date()
-    actions = _workspace_actions(username)
-    agenda = _workspace_agenda(username, today, today + timedelta(days=13))
-    return workspace_agenda.focus(actions, agenda, today, schedule_store.load_items(username))
+    return workspace_agenda.focus(_workspace_actions(username), today)
 
 
 def _workspace_day(username, day):
@@ -809,38 +766,6 @@ def _workspace_day(username, day):
             result["deadlines"].remove(item)
     result["timed"].sort(key=lambda item: (item["start_time"], item["title"]))
     return {**result, "term": agenda["term"], "updated_at": agenda["updated_at"]}
-
-
-def _complete_schedule_occurrence(username, kind, item_id):
-    if kind not in {"recurring", "one-off"}:
-        abort(404)
-    data = read_json_request() or {}
-    day = action_fields({"planned_on": data.get("date")}).get("planned_on")
-    if not day or type(data.get("done")) is not bool:
-        return invalid_request_response()
-    item = schedule_store.complete_occurrence(username, kind.replace("-", "_"), item_id, day, data["done"])
-    if item is None:
-        return api_error("occurrence_not_found", "这一天没有该时间安排", 404)
-    return jsonify({"ok": True, "item": item})
-
-
-def _schedule_exception_response(username, item_id):
-    data = read_json_request() or {}
-    day = action_fields({"planned_on": data.get("date")}).get("planned_on")
-    if not day:
-        return invalid_request_response()
-    changes = None
-    if not data.get("cancel"):
-        target_day = action_fields({"planned_on": data["changes"].get("date") or day}).get("planned_on")
-        if not target_day:
-            return invalid_request_response()
-        changes = _schedule_item_payload({**data["changes"], "date": target_day}, "one_off")
-        if changes is None:
-            return invalid_request_response()
-    item = schedule_store.replace_occurrence(username, item_id, day, changes, data.get("expected_updated_at"))
-    if item is None:
-        return api_error("occurrence_not_found", "这一天没有该重复安排，请刷新后重试", 404)
-    return jsonify({"ok": True, "item": item})
 
 
 def _workspace_agenda_response(username):
@@ -888,13 +813,12 @@ def _workspace_action_response(username, ref):
                 if type(data["done"]) is not bool:
                     return invalid_request_response()
                 changes["done"] = data["done"]
-            if changes.get("commitment", "obligation") != "obligation":
-                raise ActionValidationError("成长行动请在长期项目中创建")
             def update(current):
                 for todo in _normalize_todos(current):
                     if _custom_action_ref(todo) == ref:
                         check_version(todo, changes)
                         todo.update({k: v for k, v in changes.items() if k not in ("expected_updated_at", "request_id")})
+                        migrate_plan(todo)
                         todo["updated_at"] = _todo_timestamp()
                         if "done" in changes:
                             todo["completed_at"] = _todo_timestamp() if changes["done"] else None
@@ -936,27 +860,15 @@ def _workspace_action_response(username, ref):
         else:
             raise ActionValidationError("此事项请从原始入口编辑")
         action = _get_workspace_action(username, ref)
-    schedules = schedule_store.load_items(username)
-    linked = [{**item, "kind": kind} for kind in ("recurring", "one_off")
-              for item in schedules.get(kind, []) if item.get("action_ref") == ref]
-    return jsonify({"ok": True, "action": action, "schedules": linked})
+    return jsonify({"ok": True, "action": action, "schedules": []})
 
 
-def _project_todo_items(username):
+def _project_todo_items(username, *, include_completed=False):
     today = datetime.now(CST).date()
-    courses = schedule_store.load_courses(username)
-    semester_start = courses.get("semester_start") or get_term_info()[2]
-    day = schedule_store.today_entries(username, today, semester_start, courses, schedule_store.load_items(username))
-    by_ref = {}
-    for event in day["timed"]:
-        if event.get("action_ref"):
-            by_ref.setdefault(event["action_ref"], []).append(event)
-    pending_refs = {ref for ref, events in by_ref.items() if any(not e.get("occurrence_done") for e in events)}
-    return [{**item, "occurrences": by_ref.get(item["ref"], [])}
-            for item in project_store.todo_items(username, today=today, scheduled_refs=pending_refs)]
+    return project_store.todo_items(username, today=today, include_completed=include_completed)
 
 
-def _aggregate_agent_todos(username: str, source: str = "all", status: str = "pending", _include_focus: bool = True) -> list[dict]:
+def _aggregate_agent_todos(username: str, source: str = "all", status: str = "pending", _include_focus: bool = True, *, include_ignored=False) -> list[dict]:
     all_todos = []
 
     # 1. Custom todos
@@ -967,8 +879,6 @@ def _aggregate_agent_todos(username: str, source: str = "all", status: str = "pe
             "title": t.get("text", ""),
             "ref": _custom_action_ref(t),
             "details": t.get("details", ""),
-            "planned_on": t.get("planned_on"),
-            "commitment": "obligation",
             "course": None,
             "due_date": t.get("due_date"),
             "source": "custom",
@@ -987,8 +897,6 @@ def _aggregate_agent_todos(username: str, source: str = "all", status: str = "pe
                     "parent_id": str(t.get("id")),
                     "course": t.get("text", ""),
                     "details": "",
-                    "planned_on": subtask.get("planned_on"),
-                    "commitment": "obligation",
                     "due_date": subtask.get("due_date"),
                     "source": "custom_subtask",
                     "done": bool(parent_done or subtask.get("done")),
@@ -999,14 +907,12 @@ def _aggregate_agent_todos(username: str, source: str = "all", status: str = "pe
     # 1.5 Recurring todos
     if source in ("all", "custom", "recurring"):
         today = datetime.now(CST).date()
-        for r in recurring_todo_store.get_homepage_items(username, today=today):
+        for r in recurring_todo_store.get_homepage_items(username, today=today, include_completed=status != "pending"):
             all_todos.append({
                 "id": r["id"],
                 "title": r["title"],
                 "ref": r["action_ref"],
                 "details": r.get("details", ""),
-                "planned_on": None,
-                "commitment": "obligation",
                 "course": "重复待办",
                 "due_date": r["due_date"],
                 "source": "custom",
@@ -1032,11 +938,10 @@ def _aggregate_agent_todos(username: str, source: str = "all", status: str = "pe
         deleted_set = set(state.get("deleted", []))
         overrides = state.get("overrides", {})
 
-        for item in items:
+        for item in include_completed_items(items, state):
             item_id = item.get("id")
             if (
-                item_id in hidden_set
-                or str(item_id) in hidden_set
+                (not include_ignored and (item_id in hidden_set or str(item_id) in hidden_set))
                 or item_id in deleted_set
                 or str(item_id) in deleted_set
             ):
@@ -1053,6 +958,9 @@ def _aggregate_agent_todos(username: str, source: str = "all", status: str = "pe
                 "id": str(item_id),
                 "title": title,
                 "original_title": item.get("title", ""),
+                "description": item.get("description") or item.get("content") or "",
+                "ignored": item_id in hidden_set or str(item_id) in hidden_set,
+                "note": state.get("notes", {}).get(str(item_id), ""),
                 "course": item.get("course"),
                 "due_date": due_ts,
                 "source": platform_name,
@@ -1071,19 +979,16 @@ def _aggregate_agent_todos(username: str, source: str = "all", status: str = "pe
     # 3. Project tasks
     # _workspace_actions calls this with _include_focus=False only for platforms.
     # Keep project visibility out of that base collection to avoid recursion.
-    for item in (_project_todo_items(username) if _include_focus and source in ("all", "project") else []):
+    for item in (_project_todo_items(username, include_completed=status != "pending") if _include_focus and source in ("all", "project") else []):
         ref = item["ref"]
         all_todos.append({
             "id": str(item["id"]),
             "title": item["title"],
             "ref": ref,
-            "commitment": item.get("commitment", "obligation"),
             "course": item["project_name"],
             "due_date": item.get("due_date"),
-            "planned_on": item.get("planned_on"),
-            "missed_plan": item.get("missed_plan", False),
             "is_today": item.get("is_today", False),
-            "occurrences": item.get("occurrences", []),
+            "subtasks": item.get("subtasks", []),
             "source": "project",
             "done": bool(item.get("done")),
             "labels": [],

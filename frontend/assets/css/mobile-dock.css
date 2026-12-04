@@ -663,10 +663,6 @@
     margin-bottom: 8px;
   }
 
-  .schedule-timetable-grid.period-grid .period-cell[data-period="all"][data-selected="true"]::before {
-    content: "全天事项";
-  }
-
   .schedule-timetable-grid.period-grid .period-cell[data-period="am"][data-selected="true"]::before {
     content: "上午时段";
   }

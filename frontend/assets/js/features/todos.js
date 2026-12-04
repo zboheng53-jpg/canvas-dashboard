@@ -352,9 +352,8 @@
         custom: '自定义',
       };
       // 计数只反映真正进入清单的事项：未被选为今日行动的项目步骤不占待办，也不计入统计。
-      const listed = items.filter((item) => !item.is_scheduled_action || item.isTodayAction);
-      const counts = { all: listed.length, canvas: 0, haoke: 0, zhixuemeng: 0, zhihuishu: 0, ketangpai: 0, tongjioj: 0, project: 0, custom: 0 };
-      listed.forEach((item) => {
+      const counts = { all: items.length, canvas: 0, haoke: 0, zhixuemeng: 0, zhihuishu: 0, ketangpai: 0, tongjioj: 0, project: 0, custom: 0 };
+      items.forEach((item) => {
         if (counts[item.source] !== undefined) counts[item.source] += 1;
       });
       const displayedSources = new Set(
@@ -450,7 +449,6 @@
 
       items.forEach((item) => {
         if (item.done) { groups.completed.push(item); return; }
-        if (item.is_scheduled_action && !item.isTodayAction) return;
 
         // Determine if genuinely overdue:
         // True timestamp deadline before now => overdue; date-only due_date is end-of-day.
@@ -464,26 +462,11 @@
           return;
         }
 
-        // Missed plan stays TODAY every day, label '原计划 YYYY-MM-DD', never fake overdue or rewrite due.
-        const planDate = (item.plannedOn || item.planned_on || '').slice(0, 10);
-        const isMissedPlan = Boolean(item.missed_plan || item.missedPlan || (planDate && planDate < todayStr));
-        if (isMissedPlan) {
-          item.missedPlan = true;
+        if (datePart === todayStr || item.manualHighlighted) {
           groups.today.push(item);
           return;
         }
-
-        // Today items:
-        // - Genuine deadline is today
-        // - Pure ordinary planned today
-        // - Scheduled today / isTodayAction / is_today
-        if (datePart === todayStr || planDate === todayStr || item.isTodayAction || item.is_today) {
-          groups.today.push(item);
-          return;
-        }
-
-        // Target comparison date (deadline takes priority, otherwise planned date)
-        const targetDate = datePart || planDate;
+        const targetDate = datePart;
         if (!targetDate) {
           groups.nodate.push(item);
           return;
@@ -502,7 +485,7 @@
         groups.nodate.push(item);
       });
 
-      const dueKey = (item) => item.due_ts || (item.plannedOn ? `${item.plannedOn}T00:00:00` : '9999-12-31T23:59:59');
+      const dueKey = (item) => item.due_ts || '9999-12-31T23:59:59';
       const sortGroup = (arr) => arr.sort((a, b) =>
         (a.done ? 1 : 0) - (b.done ? 1 : 0) ||
         (b.manualHighlighted ? 1 : 0) - (a.manualHighlighted ? 1 : 0) ||
@@ -516,12 +499,8 @@
     }
 
     function compactTodoDateLabel(item, today) {
-      if ((item.missedPlan || item.missed_plan) && !item.isGenuinelyOverdue) {
-        const pDate = item.plannedOn || item.planned_on || '';
-        if (pDate) return `原计划 ${pDate}`;
-      }
       const hasDeadline = Boolean(item.due_ts || (item.due_str && !['—', '--'].includes(item.due_str.trim())));
-      let day = (hasDeadline ? item.due_str : item.plannedOn) || '';
+      let day = item.due_str || '';
       let time = '';
       if (hasDeadline && item.due_ts) {
         const timestamp = new Date(item.due_ts);
@@ -531,8 +510,6 @@
             time = new Intl.DateTimeFormat('en-GB', {timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'}).format(timestamp);
           }
         }
-      } else if (!hasDeadline && item.occurrences?.length) {
-        time = item.occurrences[0].start_time || '';
       }
       if (!day) return '未设截止';
       const match = day.match(/^(\d{4})-(\d{2})-(\d{2})/);
@@ -617,17 +594,7 @@
 
       // Build unified items
       let unified = [];
-
-      // LINK-05: collect today scheduled action references
       const today = getTodayDateString();
-      const todayScheduledRefs = new Set();
-      if (workspaceTodayData?.days?.[0]?.timed) {
-        for (const e of workspaceTodayData.days[0].timed) {
-          if (e.action_ref && !e.occurrence_done && !e.done) {
-            todayScheduledRefs.add(e.action_ref);
-          }
-        }
-      }
 
       canvasItems.forEach(item => {
         if (canvasDeletedIds.includes(item.id)) return;
@@ -649,7 +616,6 @@
           manualHighlighted: isHighlighted,
           subtasks: item.subtasks || [],
           disconnected: platformSyncs.canvas?.connection_state === 'disconnected',
-          isTodayAction: todayScheduledRefs.has(`canvas:${item.id}`),
         });
       });
 
@@ -673,7 +639,6 @@
           manualHighlighted: isHighlighted,
           subtasks: item.subtasks || [],
           disconnected: platformSyncs.haoke?.connection_state === 'disconnected',
-          isTodayAction: todayScheduledRefs.has(`haoke:${item.id}`),
         });
       });
 
@@ -697,7 +662,6 @@
           manualHighlighted: isHighlighted,
           subtasks: item.subtasks || [],
           disconnected: platformSyncs.zhixuemeng?.connection_state === 'disconnected',
-          isTodayAction: todayScheduledRefs.has(`zhixuemeng:${item.id}`),
         });
       });
 
@@ -721,7 +685,6 @@
           manualHighlighted: isHighlighted,
           subtasks: item.subtasks || [],
           disconnected: platformSyncs.zhihuishu?.connection_state === 'disconnected',
-          isTodayAction: todayScheduledRefs.has(`zhihuishu:${item.id}`),
         });
       });
 
@@ -745,7 +708,6 @@
           manualHighlighted: isHighlighted,
           subtasks: item.subtasks || [],
           disconnected: platformSyncs.ketangpai?.connection_state === 'disconnected',
-          isTodayAction: todayScheduledRefs.has(`ketangpai:${item.id}`),
         });
       });
 
@@ -769,7 +731,6 @@
           manualHighlighted: isHighlighted,
           subtasks: item.subtasks || [],
           disconnected: platformSyncs.tongjioj?.connection_state === 'disconnected',
-          isTodayAction: todayScheduledRefs.has(`tongjioj:${item.id}`),
         });
       });
 
@@ -781,14 +742,13 @@
           title: item.title,
           course: item.project_name,
           category: category,
-          isNextAction: Boolean(item.is_next_action),
-          isMainProject: Boolean(item.is_main),
           groupName: item.group_name || '',
           due_str: item.due_date || '',
           due_ts: item.due_date ? `${item.due_date}T23:59:59+08:00` : null,
           type: category,
           url: '',
-          done: false,
+          done: Boolean(item.done),
+          subtasks: item.subtasks || [],
           hidden: false,
           highlighted: Boolean(item.flagged),
           rawId: item.id,
@@ -797,9 +757,6 @@
           taskId: item.task_id,
           projectKind: item.kind,
           isTodayAction: Boolean(item.is_today),
-          missedPlan: Boolean(item.missed_plan),
-          plannedOn: item.planned_on || '',
-          occurrences: item.occurrences || [],
           ref: item.ref || item.action_ref || `project:${item.project_id}:${item.task_id || item.id}`,
         });
       });
@@ -807,7 +764,7 @@
       customItems.forEach(item => {
         const isOverdue = item.due_date && item.due_date < today && !item.done;
         const displayHighlighted = (item.highlighted || isOverdue) && !item.done;
-        const isTodayAction = Boolean(item.isTodayAction || (item.ref && todayScheduledRefs.has(item.ref)));
+        const isTodayAction = Boolean(item.isTodayAction);
         unified.push({
           id: `x${item.id}`,
           source: 'custom',
@@ -830,7 +787,6 @@
           repeat_label: item.repeat_label,
           ref: item.ref,
           isTodayAction: isTodayAction,
-          plannedOn: item.planned_on || '',
         });
       });
 
@@ -856,7 +812,7 @@
       // Render compact deadline list on Today overview
 
       // 侧栏 nav-count 数字：今日总览的未完成待办数
-      const overviewCount = unified.filter((it) => !it.done && !it.hidden && (!it.is_scheduled_action || it.isTodayAction)).length;
+      const overviewCount = unified.filter((it) => !it.done && !it.hidden).length;
       const overviewEl = document.querySelector('[data-nav-count="overview"]');
       if (overviewEl) {
         if (overviewCount > 0) { overviewEl.textContent = overviewCount; overviewEl.hidden = false; }
@@ -925,18 +881,17 @@
         }
 
         if (todoDeadlineState(item).overdue) urgencyClass = 'urgent is-overdue';
-        else if (item.missedPlan) urgencyClass = 'remote is-missed-plan';
         const todoActionSvg = (paths, extraClass = '') =>
           `<svg class="todo-action-icon${extraClass ? ` ${extraClass}` : ''}" viewBox="0 0 24 24" aria-hidden="true">${paths}</svg>`;
         const completeIconHtml = todoActionSvg('<path d="M5 12.5 9.5 17 19 7.5"></path>');
         const undoIconHtml = todoActionSvg('<path d="M9 14 4 9l5-5"></path><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"></path>');
         const flagIcon = manualFlag
-          ? todoActionSvg('<path d="M5 20V5"></path><path class="todo-action-icon__fill" d="M5 5h11l-2.5 4.5L16 14H5Z"></path>')
-          : todoActionSvg('<path d="M5 20V5"></path><path d="M5 5h11l-2.5 4.5L16 14H5"></path>');
+          ? todoActionSvg('<path class="todo-action-icon__fill" d="m12 3 2.7 5.6 6.2.9-4.5 4.4 1.1 6.1L12 17l-5.5 3 1-6.1-4.4-4.4 6.2-.9z"></path>')
+          : todoActionSvg('<path d="m12 3 2.7 5.6 6.2.9-4.5 4.4 1.1 6.1L12 17l-5.5 3 1-6.1-4.4-4.4 6.2-.9z"></path>');
         const skipIconHtml = todoActionSvg('<path d="M6 6.5 14 12l-8 5.5V6.5Z"></path><path d="M18 6v12"></path>');
         const trashIconHtml = todoActionSvg('<path d="M4 7h16"></path><path d="M9.5 7V5a1.5 1.5 0 0 1 1.5-1.5h2A1.5 1.5 0 0 1 14.5 5v2"></path><path d="M6.5 7l1 12a1.5 1.5 0 0 0 1.5 1.5h6a1.5 1.5 0 0 0 1.5-1.5l1-12"></path><path d="M10 11.5v5"></path><path d="M14 11.5v5"></path>');
         const dismissIconHtml = item.done ? undoIconHtml : completeIconHtml;
-        const flagTitle = manualFlag ? '取消标红' : '置顶标红';
+        const flagTitle = manualFlag ? '取消星标' : '加星标';
         const flagClass = manualFlag ? 'btn-flag active' : 'btn-flag';
         const dismissTitle = isDismissed ? '取消完成' : '标记完成';
         const dismissAriaLabel = isDismissed ? '取消完成' : '完成';
@@ -966,7 +921,7 @@
         } else if (item.source === 'custom') {
           if (item.is_recurring) {
             dismissBtnHtml = `<button type="button" class="btn-dismiss" onclick="toggleRecurringCheck(${item.series_id}, '${escapeHtml(item.original_due_date)}', ${item.done})" title="${dismissTitle}" aria-label="${dismissAriaLabel}">${dismissIconHtml}</button>`;
-            skipBtnHtml = `<button type="button" class="todo-action-button btn-action-skip" onclick="skipRecurringOccurrence(${item.series_id}, '${escapeHtml(item.original_due_date)}')" title="跳过本次" aria-label="跳过本次">${skipIconHtml}</button>`;
+            if (!item.done) skipBtnHtml = `<button type="button" class="todo-action-button btn-action-skip" onclick="skipRecurringOccurrence(${item.series_id}, '${escapeHtml(item.original_due_date)}')" title="跳过本次" aria-label="跳过本次">${skipIconHtml}</button>`;
             deleteBtnHtml = `<button type="button" class="btn-delete" onclick="deleteRecurringSeries(${item.series_id})" title="删除系列" aria-label="永久删除重复待办系列">${trashIconHtml}</button>`;
           } else {
             const isDeleting = deletingCustomIds.has(item.rawId);
@@ -994,7 +949,7 @@
         } else if (item.source === 'project') {
           const taskArg = item.taskId === null ? 'null' : item.taskId;
           flagBtnHtml = `<button type="button" class="todo-action-button ${flagClass}" onclick="toggleOverviewProjectFlag(${item.projectId}, ${taskArg}, '${item.projectKind}', ${manualFlag})" title="${flagTitle}" aria-label="${flagTitle}" aria-pressed="${manualFlag}">${flagIcon}</button>`;
-          dismissBtnHtml = `<button type="button" class="btn-dismiss" onclick="completeOverviewProjectTodo(${item.projectId}, ${taskArg}, '${item.projectKind}')" title="标记完成" aria-label="完成">${completeIconHtml}</button>`;
+          dismissBtnHtml = `<button type="button" class="btn-dismiss" onclick="completeOverviewProjectTodo(${item.projectId}, ${taskArg}, '${item.projectKind}', ${item.done})" title="${dismissTitle}" aria-label="${dismissAriaLabel}">${dismissIconHtml}</button>`;
           deleteBtnHtml = `<button type="button" class="btn-delete" onclick="deleteProjectTodo(${item.projectId}, ${taskArg}, '${item.projectKind}')" title="${item.projectKind === 'project_due' ? '清除项目截止日期' : '永久删除'}" aria-label="${item.projectKind === 'project_due' ? '清除项目截止日期' : '删除'}">${trashIconHtml}</button>`;
         }
 
@@ -1010,11 +965,11 @@
             : (item.source === 'project'
               ? `<button type="button" class="ui-button ui-button--text ui-list-item__title item-title action-title-button" onclick="openActionDetail('${item.taskId === null ? 'project_due:' + item.projectId : 'project:' + item.projectId + ':' + item.taskId}')">${escapeHtml(item.title)}</button>`
               : (safeUrl ? `<a class="ui-list-item__title item-title" href="${safeUrl}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</a>` : `<span class="ui-list-item__title item-title item-title-plain">${escapeHtml(item.title)}</span>`)));
-        const dueLabel = `<span class="todo-date-desktop">${escapeHtml(item.due_str || (item.source === 'project' ? item.plannedOn : '') || '')}</span><span class="todo-date-mobile">${escapeHtml(compactTodoDateLabel(item, todayStr))}</span>`;
+        const dueLabel = `<span class="todo-date-desktop">${escapeHtml(item.due_str || '')}</span><span class="todo-date-mobile">${escapeHtml(compactTodoDateLabel(item, todayStr))}</span>`;
         const dueHtml = (item.source === 'custom' && !item.is_recurring)
           ? `<span class="ui-list-item__meta item-due editable-due" data-id="${item.rawId}" data-field="due_date" data-value="${escapeHtml(item.due_str || '')}" tabindex="0" role="button" aria-label="修改截止日期：${escapeHtml(item.due_str || '未设截止')}" title="点击或按回车修改截止日期">${dueLabel}</span>`
           : item.source === 'project'
-            ? `<button type="button" class="ui-button ui-button--text ui-list-item__meta item-due project-due-editable" data-project-id="${item.projectId}" data-task-id="${item.taskId === null ? '' : item.taskId}" data-project-kind="${item.projectKind}" data-date-field="${(item.missedPlan && !item.isGenuinelyOverdue) || (!item.due_str && item.isTodayAction) ? 'planned_on' : 'due_date'}" data-date-value="${item.missedPlan && !item.isGenuinelyOverdue ? item.plannedOn : (item.due_str || item.plannedOn)}" aria-label="${(item.missedPlan && !item.isGenuinelyOverdue) || (!item.due_str && item.isTodayAction) ? '修改计划日期' : '修改截止日期'}" title="${(item.missedPlan && !item.isGenuinelyOverdue) || (!item.due_str && item.isTodayAction) ? '计划推进：' + (item.plannedOn || '') + '（点击修改）' : '截止日期：' + (item.due_str || item.plannedOn || '') + '（点击修改）'}">${dueLabel}</button>`
+            ? `<button type="button" class="ui-button ui-button--text ui-list-item__meta item-due project-due-editable" data-project-id="${item.projectId}" data-task-id="${item.taskId === null ? '' : item.taskId}" data-project-kind="${item.projectKind}" data-date-field="due_date" data-date-value="${escapeHtml(item.due_str || '')}" aria-label="修改截止日期" title="修改截止日期">${dueLabel}</button>`
             : `<span class="ui-list-item__meta item-due">${dueLabel}</span>`;
 
         const srcLabels = { canvas: 'Canvas', haoke: '好课', zhixuemeng: '智学盟', zhihuishu: '智慧树', ketangpai: '课堂派', tongjioj: '同济OJ', project: '项目', custom: '自定义' };
@@ -1051,19 +1006,16 @@
             : escapeHtml(item.course));
         }
         if (item.groupName) metaParts.push(escapeHtml(item.groupName));
-        if (item.plannedOn && item.due_str) metaParts.push(`计划 ${escapeHtml(item.plannedOn)}`);
-        if (item.occurrences?.length) metaParts.push(item.occurrences.map(e => `${escapeHtml(e.start_time)}–${escapeHtml(e.end_time)}`).join('、'));
         if (item.type && !item.course && item.type !== tagLabel && item.source !== 'custom') metaParts.push(escapeHtml(item.type));
         if (!item.course && item.labels && item.labels.length) metaParts.push(escapeHtml(item.labels[0]));
         const metaText = metaParts.join(' · ');
         const metaHtml = (tagHtml || metaText) ? `<div class="biz-todo__meta">${tagHtml}${metaText ? `<span class="biz-todo__meta-text">${metaText}</span>` : ''}</div>` : '';
 
-        const projectMainClass = item.isMainProject ? ' is-project-main' : '';
         const flipKey = escapeHtml(item.ref || `${item.source}:${item.rawId}`);
         const rowFlipAttr = supportsSubtasks ? '' : ` data-flip-key="${flipKey}"`;
 
         const rowHtml = `
-          <div class="ui-list-item ui-list-item--interactive todo-row${uiListStateClass}${uiListMutedClass}${projectMainClass} ${urgencyClass} ${manualFlag ? 'manual-flagged' : ''} ${isDismissed ? 'dismissed' : ''}"${rowFlipAttr} data-todo-id="${escapeHtml(item.id)}" data-source="${escapeHtml(item.source)}">
+          <div class="ui-list-item ui-list-item--interactive todo-row${uiListStateClass}${uiListMutedClass} ${urgencyClass} ${manualFlag ? 'manual-flagged' : ''} ${isDismissed ? 'dismissed' : ''}"${rowFlipAttr} data-todo-id="${escapeHtml(item.id)}" data-source="${escapeHtml(item.source)}">
             <div class="biz-todo__body">
               <div class="biz-todo__title">${titleHtml}</div>
               ${metaHtml}
@@ -1162,7 +1114,7 @@
     }
 
     function updateStatsBar(unified) {
-      const activeItems = unified.filter(item => !item.done && !item.hidden && (!item.is_scheduled_action || item.isTodayAction));
+      const activeItems = unified.filter(item => !item.done && !item.hidden);
       const pending = activeItems.length;
       const completedCount = unified.filter(item => item.done && !item.hidden).length;
 
@@ -1174,8 +1126,6 @@
       let todayCount = 0;
       activeItems.forEach(item => {
         const deadline = todoDeadlineState(item);
-        const planDate = (item.plannedOn || item.planned_on || '').slice(0, 10);
-        const isMissedPlan = Boolean(item.missed_plan || item.missedPlan || (planDate && planDate < todayStr));
         if (deadline.overdue) {
           overdue++;
           due72h++;
@@ -1185,7 +1135,7 @@
             const hoursLeft = (dueTime - now) / 3600000;
             if (hoursLeft <= 72) due72h++;
           }
-          if (isMissedPlan || deadline.day === todayStr || planDate === todayStr || item.isTodayAction || item.is_today) {
+          if (deadline.day === todayStr || item.manualHighlighted) {
             todayCount++;
           }
         }
@@ -1341,10 +1291,10 @@
         todoId = source;
         source = 'custom';
       }
-      const sourceArg = JSON.stringify(source);
-      const todoIdArg = JSON.stringify(String(todoId));
+      const sourceArg = escapeHtml(JSON.stringify(source));
+      const todoIdArg = escapeHtml(JSON.stringify(String(todoId)));
       const rowsHtml = (subtasks || []).map((subtask, idx) => {
-        const sid = subtask.id != null ? subtask.id : idx;
+        const sid = escapeHtml(JSON.stringify(subtask.id != null ? subtask.id : idx));
         const dueDateVal = subtask.due_date || '';
         const subFlipKey = `sub:${source}:${todoId}:${sid}`;
         return `
@@ -1373,6 +1323,11 @@
       const key = todoKey(source, todoId);
       const wrap = document.querySelector(`#todo-list .todo-row-wrap[data-todo-key="${CSS.escape(key)}"]`);
       const todo = findTodo(source, todoId);
+      if (source === 'project' && todo) {
+        const panel = document.getElementById('project-action-subtasks');
+        if (panel) panel.innerHTML = renderSubtaskPanel(source, todoId, todo.subtasks);
+        return;
+      }
       if (!wrap || !todo) {
         renderUnifiedListNow();
         return;
@@ -1517,9 +1472,9 @@
       }
     }
 
-    async function completeOverviewProjectTodo(projectId, taskId, kind) {
+    async function completeOverviewProjectTodo(projectId, taskId, kind, done) {
       if (kind === 'project_due') {
-        if (typeof completeProjectTodo === 'function') return completeProjectTodo(projectId, taskId, kind);
+        if (typeof completeProjectTodo === 'function') return completeProjectTodo(projectId, taskId, kind, !done);
         return;
       }
       const lockKey = `project:${projectId}:${taskId}`;
@@ -1576,6 +1531,10 @@
         source = 'custom';
       }
       const idStr = String(todoId);
+      if (source === 'project') {
+        const action = workspaceDetail?.action;
+        return action?.ref === idStr ? action : null;
+      }
       if (source === 'custom') {
         return customItems.find(item => String(item.id) === idStr);
       } else if (source === 'canvas') {
@@ -1706,7 +1665,14 @@
         flipSubtasks(source, todoId, () => renderSubtaskPanelInPlace(source, todoId));
       }
       try {
-        if (source === 'custom') {
+        if (source === 'project') {
+          const data = await workspaceWrite('/api/actions/' + encodeURIComponent(todoId), {
+            subtasks, expected_updated_at: todo.updated_at,
+          });
+          const current = findTodo(source, todoId);
+          if (current) Object.assign(current, data.action);
+          void fetchProjectTodos();
+        } else if (source === 'custom') {
           const payload = { subtasks };
           if (todo && todo.updated_at) payload.updated_at = todo.updated_at;
           const resp = await fetch(`/api/custom/todos/${todoId}`, {

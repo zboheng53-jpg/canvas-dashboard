@@ -1,7 +1,6 @@
 /* Long-term projects V2: overview, project workspace, and todo linkage. */
 let projectRecords = [];
 let selectedProjectId = null;
-let mainProjectId = null;
 let lastViewedProjectId = null;
 let projectModalOpener = null;
 let activeProjectModal = null;
@@ -9,9 +8,7 @@ let projectConfirmAction = null;
 let projectDragId = null;
 let projectGroupDragId = null;
 let projectTaskDragId = null;
-let newlyCreatedProjectId = null;
 let lastProjectProgress = {};
-let pendingStepEnterProjectId = null;
 const inFlightProjectTasks = new Set();
 
 function getProjectsTodayISO() {
@@ -168,7 +165,7 @@ function populateProjectGroupOptions(select, project, selectedGroupId) {
   select.value = selectedGroupId === null || selectedGroupId === undefined ? "" : String(selectedGroupId);
 }
 
-function openProjectTaskModal(projectId, taskId = null, groupId = null, forceNext = false) {
+function openProjectTaskModal(projectId, taskId = null, groupId = null) {
   const project = projectById(projectId);
   if (!project) return;
   const task = taskId === null ? null : project.tasks.find((item) => item.id === Number(taskId));
@@ -178,25 +175,14 @@ function openProjectTaskModal(projectId, taskId = null, groupId = null, forceNex
   form.task_id.value = task?.id || "";
   form.name.value = task?.name || "";
   form.details.value = task?.details || "";
-  if (form.show_in_todos) {
-    form.show_in_todos.checked = task?.commitment === "obligation" || (task?.commitment === "legacy" && Boolean(task?.due_date));
-    form.dataset.originalShowInTodos = String(form.show_in_todos.checked);
-  }
-  form.dataset.originalCommitment = task?.commitment || "growth";
-  form.dataset.originalDueDate = task?.due_date || "";
-  form.planned_on.value = task?.planned_on || "";
   form.estimate_minutes.value = task?.estimate_minutes || "";
   form.dataset.updatedAt = task?.updated_at || "";
   form.dataset.originalName = task?.name || "";
   form.dataset.requestId = crypto.randomUUID();
-  const pendingTasks = project.tasks.filter((item) => !item.done);
-  const isOnlyNextCandidate = task
-    ? (!task.done && pendingTasks.length === 1 && pendingTasks[0].id === task.id)
-    : pendingTasks.length === 0;
   form.due_date.value = task?.due_date || "";
-  form.is_next_action.checked = forceNext || isOnlyNextCandidate || Boolean(task?.is_next_action);
+  form.highlighted.checked = Boolean(task?.highlighted);
   populateProjectGroupOptions(form.group_id, project, task ? task.group_id : groupId);
-  document.getElementById("project-task-title").textContent = task ? "编辑任务" : (forceNext ? "添加当前下一步" : "添加任务");
+  document.getElementById("project-task-title").textContent = task ? "编辑任务" : "添加任务";
   document.getElementById("project-task-error").textContent = "";
   const deleteBtn = document.getElementById("project-task-delete-btn");
   if (deleteBtn) {
@@ -239,26 +225,6 @@ function openProjectGroupModal(projectId, groupId = null) {
 
 function closeProjectGroupModal() {
   closeTrackedModal("project-group-modal");
-}
-
-function openProjectChoiceModal(projectId) {
-  const project = projectById(projectId);
-  const list = document.getElementById("project-choice-list");
-  if (!project || !list) return;
-  const tasks = project.tasks.filter((task) => !task.done);
-  list.innerHTML = tasks.length
-    ? tasks.map((task) => `
-        <button type="button" class="project-choice-row" onclick="chooseProjectNextTask(${project.id}, ${task.id})">
-          <strong>${pEscape(task.name)}</strong>
-          <small>${pEscape(taskMeta(project, task) || "未设置分组和日期")}</small>
-        </button>
-      `).join("")
-    : `<div class="ui-empty project-detail-empty"><span class="ui-empty__art" aria-hidden="true"></span><strong>暂无可选择的任务</strong><p>请先添加一条任务。</p></div>`;
-  openTrackedModal("project-choice-modal", ".project-choice-row, .project-modal-close");
-}
-
-function closeProjectChoiceModal() {
-  closeTrackedModal("project-choice-modal");
 }
 
 function showProjectConfirm(title, copy, label, action) {
@@ -304,7 +270,7 @@ function syncProjectTabsUI(activeTabName) {
 
 function selectProjectIdFromContext(preferredId = null) {
   const urlId = Number(new URLSearchParams(window.location.search).get("project"));
-  const candidates = [preferredId, urlId, selectedProjectId, mainProjectId, lastViewedProjectId]
+  const candidates = [preferredId, urlId, selectedProjectId, lastViewedProjectId]
     .map(Number)
     .filter(Number.isInteger);
   for (const id of candidates) {
@@ -320,7 +286,6 @@ async function loadProjects(preferredId = null, { silentStatus = false } = {}) {
   try {
     const data = await projectRequest("/api/projects");
     projectRecords = data.projects || [];
-    mainProjectId = data.main_project_id;
     lastViewedProjectId = data.last_viewed_project_id;
     selectedProjectId = selectProjectIdFromContext(preferredId);
     if (preferredId && projectById(preferredId)) {
@@ -383,7 +348,6 @@ function renderProjectList(containerId, values, history) {
     return;
   }
   container.innerHTML = values.map((project) => {
-    const isMain = project.id === mainProjectId;
     const isSelected = project.id === selectedProjectId;
     const historyDate = project.status === "completed"
       ? `完成于 ${projectTimestamp(project.completed_at)}`
@@ -393,24 +357,17 @@ function renderProjectList(containerId, values, history) {
 
     const totalTasks = (project.completed_count || 0) + (project.pending_count || 0);
     const progressRatio = totalTasks > 0 ? Math.min(1, Math.max(0, (project.completed_count || 0) / totalTasks)) : 0;
-    const nextTask = project.tasks.find((t) => t.is_next_action && !t.done) || project.tasks.find((t) => !t.done);
-    const nextTaskText = nextTask ? `下一步：${nextTask.name}` : "暂无细分任务";
-    const pinBadge = isMain
-      ? '<em class="ui-tag project-pin-tag" title="已置顶"><svg width="9" height="9" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><path d="M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2l-2-2z"/></svg>置顶</em>'
-      : "";
-
     return `
       <button type="button"
         class="ui-nav-item project-browser-item${isSelected ? " is-selected" : ""}"
         data-project-id="${project.id}"
         ${isSelected ? 'aria-current="true"' : ""}
-        draggable="${!history && !isMain}"
+        draggable="${!history}"
         onclick="selectProject(${project.id})"
         ondragstart="startProjectDrag(event, ${project.id})"
         ondragover="allowProjectDrop(event)"
         ondrop="dropProjectBefore(event, ${project.id})">
-        <span class="project-list-name">${pEscape(project.name)}${pinBadge}</span>
-        <small class="project-list-next-task">${pEscape(nextTaskText)}</small>
+        <span class="project-list-name">${pEscape(project.name)}</span>
         ${(historyDate || totalTasks > 0) ? `
           <span class="project-list-meta">
             <span class="project-list-date">${pEscape(historyDate || "无截止日期")}</span>
@@ -521,42 +478,10 @@ function renderProjectDetail() {
   const allDone = project.tasks.length > 0 && project.pending_count === 0;
   const statusLabel = project.status === "active" ? "进行中的项目" : project.status === "completed" ? "已完成的项目" : "暂放的项目";
 
-  // Find incomplete next action task (default to first incomplete task if needed)
-  const activeTasks = project.tasks.filter((t) => !t.done);
-  const nextActionTask = activeTasks.find((t) => t.is_next_action) || activeTasks[0] || null;
   const doneCount = project.completed_count || 0;
   const totalTasksCount = doneCount + (project.pending_count || 0);
   const progressRatio = totalTasksCount > 0 ? Math.min(1, Math.max(0, doneCount / totalTasksCount)) : 0;
   const prevProgress = lastProjectProgress[project.id];
-
-  const currentGroup = nextActionTask?.group_id ? project.groups.find((g) => g.id === nextActionTask.group_id) : null;
-  const currentStageName = currentGroup?.name || "未分组";
-
-  let nextActionHtml = "";
-  if (nextActionTask && active) {
-    nextActionHtml = `
-      <div class="project-current-step-card project-next-action-card ui-card" data-step-task-id="${nextActionTask.id}">
-        <div class="project-current-step-header">
-          <div class="project-current-step-meta-left">
-            <span class="ui-tag ui-tag--primary project-current-step-badge project-next-action-label">当前下一步</span>
-            <span class="muted project-current-step-group">${pEscape(currentStageName)}</span>
-          </div>
-          <div class="project-current-step-dates">
-            ${nextActionTask.planned_on ? `<span class="ui-tag">计划 ${pEscape(nextActionTask.planned_on)}</span>` : ""}
-            ${nextActionTask.due_date ? `<span class="ui-tag ui-tag--danger">截止 ${pEscape(nextActionTask.due_date)}</span>` : ""}
-          </div>
-        </div>
-        <h3 class="project-current-step-title project-next-action-text">${pEscape(nextActionTask.name)}</h3>
-        ${nextActionTask.details ? `<div class="project-current-step-details">${pEscape(nextActionTask.details)}</div>` : ""}
-        <div class="project-current-step-controls">
-          <button type="button" class="ui-button ui-button--primary project-next-action-btn-complete" onclick="toggleProjectTask(${project.id}, ${nextActionTask.id}, true)">完成步骤</button>
-          <button type="button" class="ui-button ui-button--secondary" onclick="openProjectTaskModal(${project.id}, ${nextActionTask.id})">编辑步骤</button>
-          <button type="button" class="ui-button ui-button--secondary" onclick="scheduleProjectStep(${project.id}, ${nextActionTask.id})">安排日程</button>
-          ${activeTasks.length > 1 ? `<button type="button" class="ui-button ui-button--secondary project-next-action-btn-choose" onclick="openProjectChoiceModal(${project.id})">更换下一步</button>` : ""}
-        </div>
-      </div>
-    `;
-  }
 
   const completeProjectBtnHtml = allDone
     ? `<button type="button" class="ui-button ui-button--primary project-button-primary" onclick="confirmCompleteProject(${project.id})">完成项目</button>`
@@ -573,15 +498,11 @@ function renderProjectDetail() {
           <p class="project-objective">${pEscape(project.objective || "尚未填写一句话目标")}</p>
           <div class="project-tags-row">
             <span class="ui-status ui-status--${project.status === "active" ? "success" : project.status === "completed" ? "info" : "neutral"} project-tag-pill status-tag">${project.status === "active" ? "进行中" : project.status === "completed" ? "已完成" : "暂放"}</span>
-            ${currentGroup ? `<span class="ui-tag project-tag-pill stage-tag">${pEscape(currentGroup.name)}</span>` : ""}
             ${project.due_date ? `<span class="ui-tag project-tag-pill due-tag">截止 ${project.due_date}</span>` : ""}
             <span class="ui-count-pill project-progress-pill">进度 <span class="project-progress-done">${doneCount}</span>/${totalTasksCount}</span>
-            ${project.id === mainProjectId ? '<span class="ui-tag is-selected project-tag-pill main-project-tag"><svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><path d="M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2l-2-2z"/></svg>已置顶</span>' : ""}
           </div>
         </div>
         <div class="project-detail-actions">
-          ${active && project.id !== mainProjectId ? `<button type="button" class="ui-button ui-button--secondary project-button-secondary" onclick="setMainProject(${project.id})"><svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><path d="M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2l-2-2z"/></svg>置顶项目</button>` : ""}
-          ${active && project.id === mainProjectId ? `<button type="button" class="ui-button ui-button--secondary project-button-secondary" onclick="unsetMainProject()"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>取消置顶</button>` : ""}
           ${active ? completeProjectBtnHtml : `<button type="button" class="ui-button ui-button--primary project-button-primary" onclick="reopenProject(${project.id})">重新开启</button>`}
           <details class="project-more-menu"${isMoreMenuOpen ? " open" : ""}>
             <summary aria-label="更多项目操作">•••</summary>
@@ -595,12 +516,6 @@ function renderProjectDetail() {
         </div>
       </div>
     </header>
-    ${newlyCreatedProjectId === project.id ? `
-      <div class="ui-feedback ui-feedback--success project-created-notice" role="status">
-        <span>项目已创建。是否将其置顶？</span>
-        <button type="button" onclick="setMainProject(${project.id})" class="ui-button ui-button--secondary">置顶项目</button>
-        <button type="button" onclick="dismissCreatedProjectNotice()" class="ui-button ui-button--secondary">暂不设置</button>
-      </div>` : ""}
     ${allDone && active ? `
       <div class="ui-alert ui-alert--success project-all-done" role="status">
         <div>
@@ -614,7 +529,6 @@ function renderProjectDetail() {
       </div>` : ""}
 
     <div data-progress-slot></div>
-    ${nextActionHtml}
 
     <hr class="project-detail-divider">
 
@@ -682,63 +596,12 @@ function renderProjectDetail() {
     window.uiMotion?.enhanceDisclosure?.(el);
   });
 
-  if (pendingStepEnterProjectId === project.id) {
-    pendingStepEnterProjectId = null;
-    const stepCard = detail.querySelector(".project-current-step-card");
-    if (stepCard) {
-      stepCard.classList.add("ui-step-enter");
-      stepCard.addEventListener(
-        "animationend",
-        () => stepCard.classList.remove("ui-step-enter"),
-        { once: true },
-      );
-    }
-  }
-
   if (isSameProject) {
     detail.scrollTop = prevScrollTop;
   } else {
     detail.scrollTop = 0;
   }
 }
-
-function scheduleProjectStep(projectId, taskId) {
-  const task = projectById(projectId)?.tasks.find((t) => t.id === taskId);
-  if (task) scheduleAction({ ...task, ref: `project:${projectId}:${taskId}`, title: task.name });
-}
-
-function renderRoadmapStep(project, task, active) {
-  const group = project.groups.find((g) => g.id === task.group_id);
-  const missed = task.planned_on && task.planned_on < getProjectsTodayISO();
-  return `<details class="project-roadmap-row" data-task-id="${task.id}" data-disclosure-id="roadmap-${task.id}">
-    <summary><span class="roadmap-task-title">${pEscape(task.name)}</span>
-      <span class="project-roadmap-meta">${task.planned_on ? `${missed ? "原计划" : "计划"} ${pEscape(task.planned_on)}` : ""}${task.due_date ? ` · 截止 ${pEscape(task.due_date)}` : ""}</span></summary>
-    <div class="project-roadmap-body">
-      ${group ? `<p class="muted">${pEscape(group.name)}</p>` : ""}
-      <div class="project-step-details">${pEscape(task.details || "")}</div>
-      ${active ? `<div class="project-current-step-controls">
-        <button type="button" class="ui-button ui-button--secondary" onclick="toggleProjectTask(${project.id},${task.id},true)">完成步骤</button>
-        <button type="button" class="ui-button ui-button--secondary" onclick="setProjectNextAction(${project.id},${task.id})">设为当前</button>
-        <button type="button" class="ui-button ui-button--text" onclick="openProjectTaskModal(${project.id},${task.id})">编辑步骤</button>
-        <button type="button" class="ui-button ui-button--text" onclick="scheduleProjectStep(${project.id},${task.id})">安排日程</button>
-        <button type="button" class="ui-button ui-button--text" onclick="confirmDeleteProjectTask(${project.id},${task.id})">删除步骤</button>
-      </div>` : ""}
-    </div></details>`;
-}
-
-async function setProjectNextAction(projectId, taskId) {
-  try {
-    await projectRequest(`/api/projects/${projectId}/tasks/${taskId}`, {
-      method: "PUT",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({is_next_action: true}),
-    });
-    await refreshProjectSurfaces();
-  } catch (error) {
-    setProjectStatus("更新当前下一步失败", true);
-  }
-}
-window.setProjectNextAction = setProjectNextAction;
 
 function renderProjectGroups(project) {
   const groups = [...project.groups].sort((a, b) => a.sort_order - b.sort_order);
@@ -816,7 +679,7 @@ function renderProjectTask(project, task, active) {
   const groupArg = task.group_id === null ? "null" : task.group_id;
   const dateText = task.due_date ? task.due_date.slice(5) : ""; // MM-DD
   return `
-    <article class="ui-list-item ui-list-item--interactive ui-list-item--contained project-task-item${task.done ? " ui-list-item--muted is-done" : ""}${task.is_next_action ? " is-next" : ""}"
+    <article class="ui-list-item ui-list-item--interactive ui-list-item--contained project-task-item${task.done ? " ui-list-item--muted is-done" : ""}"
       data-task-id="${task.id}"
       draggable="${active}"
       ondragstart="startProjectTaskDrag(event, ${task.id})"
@@ -826,7 +689,7 @@ function renderProjectTask(project, task, active) {
         aria-label="${task.done ? "取消完成" : "完成"}${pEscape(task.name)}"
         onchange="toggleProjectTask(${project.id}, ${task.id}, this.checked)" class="ui-checkbox">
       <button type="button" class="ui-button ui-button--text ui-button--start project-task-name-btn" onclick="openActionDetail('project:${project.id}:${task.id}')">
-        <span class="ui-list-item__title">${pEscape(task.name)}</span>${task.planned_on || task.details ? `<small class="action-task-caption">${[task.planned_on ? `计划 ${pEscape(task.planned_on)}` : "", task.details ? "有详情" : ""].filter(Boolean).join(" · ")}</small>` : ""}
+        <span class="ui-list-item__title">${pEscape(task.name)}</span>
       </button>
       ${dateText ? `<span class="ui-list-item__meta project-task-date">${pEscape(dateText)}</span>` : ""}
       ${active ? `
@@ -834,21 +697,13 @@ function renderProjectTask(project, task, active) {
           <button type="button" class="ui-icon-button project-task-action-btn" title="编辑" onclick="openProjectTaskModal(${project.id}, ${task.id})">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg>
           </button>
-          ${!task.done ? `
-            <button type="button" class="ui-icon-button project-task-action-btn${task.is_next_action ? " is-active-next" : ""}" title="设为当前下一步" aria-pressed="${task.is_next_action ? "true" : "false"}" onclick="chooseProjectNextTask(${project.id}, ${task.id})">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><circle cx="12" cy="12" r="6"></circle><circle cx="12" cy="12" r="2"></circle></svg>
-            </button>` : ""}
+          <button type="button" class="ui-icon-button project-task-action-btn${task.highlighted ? " is-active-next" : ""}" title="${task.highlighted ? "取消星标" : "加星标"}" aria-pressed="${Boolean(task.highlighted)}" onclick="toggleProjectTodoFlag(${project.id}, ${task.id}, 'project_task', ${Boolean(task.highlighted)})">★</button>
           <button type="button" class="ui-icon-button ui-icon-button--danger project-task-action-btn is-danger" title="删除任务" onclick="confirmDeleteProjectTask(${project.id}, ${task.id})">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
           </button>
         </div>` : ""}
     </article>
   `;
-}
-
-function dismissCreatedProjectNotice() {
-  newlyCreatedProjectId = null;
-  renderProjectDetail();
 }
 
 async function saveProjectEditor(event) {
@@ -870,7 +725,6 @@ async function saveProjectEditor(event) {
       body: JSON.stringify(payload),
     });
     selectedProjectId = data.project.id;
-    if (!id) newlyCreatedProjectId = data.project.id;
     markProjectModalClean("project-editor-modal");
     closeProjectModal();
     setProjectStatus(id ? "项目已更新" : "项目已创建");
@@ -891,15 +745,11 @@ async function saveProjectTaskEditor(event) {
   const payload = {
     name: form.name.value.trim(),
     details: form.details.value,
-    planned_on: form.planned_on.value || null,
     estimate_minutes: form.estimate_minutes.value ? Number(form.estimate_minutes.value) : null,
-    ...(form.show_in_todos
-      ? (form.dataset.originalCommitment !== 'legacy' || String(form.show_in_todos.checked) !== form.dataset.originalShowInTodos || form.due_date.value !== form.dataset.originalDueDate ? {commitment: form.show_in_todos.checked ? 'obligation' : 'growth'} : {})
-      : (form.dataset.originalCommitment ? {commitment: form.dataset.originalCommitment} : {})),
     ...(taskId ? {expected_updated_at: form.dataset.updatedAt} : {request_id: form.dataset.requestId}),
     group_id: form.group_id.value ? Number(form.group_id.value) : null,
     due_date: form.due_date.value || null,
-    is_next_action: form.is_next_action.checked,
+    highlighted: form.highlighted.checked,
   };
   if (taskId && payload.name === form.dataset.originalName) delete payload.name;
   submit.disabled = true;
@@ -948,43 +798,6 @@ async function saveProjectGroupEditor(event) {
     document.getElementById("project-group-error").textContent = `${error.message}，当前输入已保留。`;
   } finally {
     submit.disabled = false;
-  }
-}
-
-async function setMainProject(projectId) {
-  try {
-    await projectRequest(`/api/projects/${projectId}/set-main`, {method: "POST"});
-    newlyCreatedProjectId = null;
-    selectedProjectId = projectId;
-    setProjectStatus("项目已置顶");
-    await refreshProjectSurfaces();
-  } catch (error) {
-    setProjectStatus(error.message, true);
-  }
-}
-
-async function unsetMainProject() {
-  try {
-    await projectRequest("/api/projects/unset-main", {method: "POST"});
-    mainProjectId = null;
-    newlyCreatedProjectId = null;
-    setProjectStatus("已取消置顶");
-    await refreshProjectSurfaces();
-  } catch (error) {
-    setProjectStatus(error.message, true);
-  }
-}
-
-async function togglePinProject(event, projectId) {
-  if (event) {
-    event.stopPropagation();
-    event.preventDefault();
-  }
-  const isCurrentlyPinned = (mainProjectId === projectId);
-  if (isCurrentlyPinned) {
-    await unsetMainProject();
-  } else {
-    await setMainProject(projectId);
   }
 }
 
@@ -1055,7 +868,6 @@ async function toggleProjectTask(projectId, taskId, done, { silentUndo = false }
     if (!reducedMotion) heroCard.classList.add("ui-step-exit");
     const completeBtn = heroCard.querySelector(".project-next-action-btn-complete");
     if (completeBtn) completeBtn.disabled = true;
-    pendingStepEnterProjectId = projectId;
   }
 
   try {
@@ -1080,7 +892,6 @@ async function toggleProjectTask(projectId, taskId, done, { silentUndo = false }
       window.uiToast?.show(`已恢复「${task.name}」`, { tone: "info" });
     }
   } catch (error) {
-    pendingStepEnterProjectId = null;
     if (heroCard) {
       heroCard.classList.remove("ui-step-exit");
       const completeBtn = heroCard.querySelector(".project-next-action-btn-complete");
@@ -1095,16 +906,6 @@ async function toggleProjectTask(projectId, taskId, done, { silentUndo = false }
     await loadProjects(projectId, { silentStatus: true });
   } finally {
     inFlightProjectTasks.delete(key);
-  }
-}
-
-async function chooseProjectNextTask(projectId, taskId) {
-  try {
-    await projectRequest(`/api/projects/${projectId}/tasks/${taskId}/set-next`, {method: "POST"});
-    closeProjectChoiceModal();
-    await refreshProjectSurfaces();
-  } catch (error) {
-    setProjectStatus(error.message, true);
   }
 }
 
@@ -1330,40 +1131,9 @@ function renderProjectOverviewState(title, copy, actionLabel = "", action = "") 
     </div>`;
 }
 
-function overviewTaskRow(project, task, checkbox = false) {
-  return `
-    <div class="ui-list-item project-overview-task${task.is_next_action ? " is-next" : ""}">
-      ${checkbox ? `<input type="checkbox" aria-label="完成${pEscape(task.name)}" onchange="completeOverviewTask(${project.id}, ${task.id}, this)" class="ui-checkbox">` : '<span class="project-overview-task-mark" aria-hidden="true">·</span>'}
-      <button type="button" onclick="openProjectsView(${project.id})" class="ui-button ui-button--secondary">
-        <strong>${pEscape(task.name)}</strong>
-        ${task.group_name || task.due_date ? `<small>${pEscape([task.group_name, task.due_date].filter(Boolean).join(" · "))}</small>` : ""}
-      </button>
-    </div>`;
-}
-
-let cachedOverviewData = null;
-let overviewSelectedProjectId = null;
-
-function selectOverviewProject(projectId) {
-  overviewSelectedProjectId = projectId;
-  if (cachedOverviewData) {
-    renderProjectOverview(cachedOverviewData);
-  }
-}
-
-async function setMainProjectFromOverview(projectId) {
-  try {
-    await projectRequest(`/api/projects/${projectId}/set-main`, { method: "POST" });
-    await refreshProjectSurfaces();
-  } catch (error) {
-    setProjectStatus("置顶项目失败", true);
-  }
-}
-
 function renderProjectOverview(data) {
   const container = document.getElementById("project-overview-content");
   if (!container) return;
-  cachedOverviewData = data;
   const activeCount = Number(data.active_project_count || 0);
   document.querySelectorAll("#active-project-count").forEach((el) => { el.textContent = activeCount; });
   const railSub = document.getElementById("long-term-projects-sub");
@@ -1374,57 +1144,27 @@ function renderProjectOverview(data) {
     return;
   }
 
-  const activeProjects = (data.active_projects && data.active_projects.length)
-    ? data.active_projects
-    : (data.main_project ? [data.main_project] : []);
-
-  if (!activeProjects.length && !data.main_project) {
-    renderProjectOverviewState("暂无长期项目", "创建一个长期项目，开始组织接下来的行动。", "新建项目", "openProjectsView().then(() => openProjectModal())");
-    return;
-  }
-
-  // 置顶排序：已置顶的项目排在最前
-  const sortedProjects = [...activeProjects].sort((a, b) => (b.is_main ? 1 : 0) - (a.is_main ? 1 : 0));
-
-  // 全部概览模式：回退回原来的前端卡片布局，加入进度与延误/逾期提示
   container.innerHTML = `
     <div class="proj proj-overview-all">
       <div class="proj-overview-all-list">
-        ${sortedProjects.map((p) => {
+        ${(data.active_projects || []).map((p) => {
           const total = (p.completed_count || 0) + (p.pending_count || 0);
-          const signals = [
-            p.missed_plan_count ? `原计划未完成 ${p.missed_plan_count}` : '',
-            p.overdue_count ? `逾期 ${p.overdue_count}` : '',
-            p.due_today_count ? `今日截止 ${p.due_today_count}` : ''
-          ].filter(Boolean);
+          const titleId = `project-overview-name-${p.id}`;
+          const step = p.recent_task;
+          const stepId = `project-overview-step-${p.id}`;
           return `
-            <div class="proj-overview-all-card proj-summary-row${p.is_main ? " is-pinned" : ""}" role="button" tabindex="0" onclick="openProjectsView(${p.id})" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault(); openProjectsView(${p.id});}" style="cursor: pointer;">
-              <div class="proj-overview-all-header">
-                <div class="proj-overview-all-title">
-                  <span role="button" tabindex="0" class="proj-pin-btn${p.is_main ? " is-pinned" : ""}" onclick="event.stopPropagation(); togglePinProject(event, ${p.id})" onkeydown="if(event.key==='Enter'||event.key===' '){event.stopPropagation(); togglePinProject(event, ${p.id});}" title="${p.is_main ? "已置顶，点击取消置顶" : "置顶此项目"}" aria-label="${p.is_main ? "已置顶，点击取消置顶" : "置顶此项目"}">
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><path d="M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2l-2-2z"/></svg>
-                  </span>
-                  <button type="button" class="ui-button ui-button--text action-project-name" onclick="event.stopPropagation(); openProjectsView(${p.id})"><strong>${pEscape(p.name)}</strong></button>
-                </div>
+            <button type="button" class="proj-overview-all-card proj-summary-row"
+                    aria-labelledby="${titleId}" ${step ? `aria-describedby="${stepId}"` : ""}
+                    onclick="openProjectsView(${p.id})">
+              <span class="proj-overview-all-header">
+                <strong class="proj-overview-all-title" id="${titleId}">${pEscape(p.name)}</strong>
                 ${total ? `<span class="proj-overview-all-progress">${p.completed_count || 0}/${total}</span>` : ""}
-              </div>
-
-              ${p.next_action ? `
-                <div class="biz-project-item__next biz-project-item__next--compact">
-                  <b>下一步</b><span class="next-title">${pEscape(p.next_action.name)}</span>
-                </div>` : `
-                <div class="biz-project-item__next is-empty biz-project-item__next--compact">
-                  <b>下一步</b>暂无细分任务
-                </div>`}
-              ${(p.next_action?.planned_on || signals.length) ? `
-                <div class="proj-overview-meta">
-                  ${p.next_action?.planned_on ? `<span class="proj-next-plan">计划 ${pEscape(p.next_action.planned_on)}</span>` : "<span></span>"}
-                  ${signals.length ? `<span class="proj-overview-signals" style="display: inline-flex; gap: 4px; flex-wrap: wrap;">${signals.map(s => `<span class="ui-tag ${s.includes('逾期') ? 'ui-tag--danger' : 'ui-tag--warning'}" style="font-size: 11px; padding: 1px 6px;">${pEscape(s)}</span>`).join('')}</span>` : ""}
-                </div>` : ""}
-            </div>`;
+              </span>
+              ${step ? `<span class="proj-overview-step" id="${stepId}">${pEscape(step.name)}</span>` : ""}
+            </button>`;
         }).join("")}
       </div>
-      <div class="proj-links" style="margin-top: 10px; text-align: center;">
+      <div class="proj-links">
         <button type="button" onclick="openProjectsView()" class="ui-button ui-button--text">查看所有项目 →</button>
       </div>
     </div>`;
@@ -1435,32 +1175,11 @@ async function loadProjectOverview() {
   if (container) container.setAttribute("aria-busy", "true");
   try {
     const data = await projectRequest("/api/projects/overview");
-    if (data.main_project) {
-      mainProjectId = data.main_project.id;
-    } else if (data.active_projects && !data.active_projects.some((p) => p.is_main)) {
-      mainProjectId = null;
-    }
     renderProjectOverview(data);
   } catch (error) {
     renderProjectOverviewState("长期项目加载失败", "请稍后重试。");
   } finally {
     if (container) container.setAttribute("aria-busy", "false");
-  }
-}
-
-async function completeOverviewTask(projectId, taskId, checkbox) {
-  checkbox.disabled = true;
-  try {
-    await projectRequest(`/api/projects/${projectId}/tasks/${taskId}`, {
-      method: "PUT",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({done: true}),
-    });
-    await refreshProjectSurfaces({ silentStatus: true });
-  } catch (error) {
-    checkbox.checked = false;
-    checkbox.disabled = false;
-    window.uiToast?.show("任务同步失败，仍保持未完成，请稍后重试。", { tone: "danger" });
   }
 }
 
@@ -1470,24 +1189,7 @@ async function fetchProjectTodos() {
   try {
     const data = await projectRequest("/api/projects/todos");
     if (requestId !== projectTodosRequest) return;
-    const todayStr = getProjectsTodayISO();
-    const items = (data.items || []).map((item) => {
-      const ref = item.ref || item.action_ref || (item.kind === 'project_due' ? `project_due:${item.project_id}` : `project:${item.project_id}:${item.task_id || item.id}`);
-      const isMissed = item.missed_plan !== undefined
-        ? Boolean(item.missed_plan)
-        : Boolean(item.planned_on && item.planned_on < todayStr && !item.done);
-      const isToday = item.is_today !== undefined
-        ? Boolean(item.is_today)
-        : Boolean(item.planned_on === todayStr || item.due_date === todayStr);
-      return {
-        ...item,
-        ref,
-        action_ref: ref,
-        is_today: isToday,
-        missed_plan: isMissed,
-        occurrences: item.occurrences || [],
-      };
-    });
+    const items = data.items || [];
     // Schedule refreshes also fetch project actions. Keep an open row/menu intact
     // when the underlying project entries have not changed.
     if (JSON.stringify(items) === JSON.stringify(projectItems)) return;
@@ -1519,7 +1221,7 @@ async function toggleProjectTodoFlag(projectId, taskId, kind, current) {
   }
 }
 
-async function completeProjectTodo(projectId, taskId, kind) {
+async function completeProjectTodo(projectId, taskId, kind, done = true) {
   if (kind === "project_due") {
     if (!projectById(projectId)) await loadProjects(projectId);
     confirmCompleteProject(projectId);
@@ -1529,7 +1231,7 @@ async function completeProjectTodo(projectId, taskId, kind) {
     await projectRequest(`/api/projects/${projectId}/tasks/${taskId}`, {
       method: "PUT",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({done: true}),
+      body: JSON.stringify({done}),
     });
     await refreshProjectSurfaces();
   } catch (error) {
@@ -1569,7 +1271,7 @@ function startProjectTodoDueEdit(button) {
   const projectId = Number(button.dataset.projectId);
   const taskId = Number(button.dataset.taskId) || null;
   const kind = button.dataset.projectKind;
-  const field = button.dataset.dateField === 'planned_on' ? 'planned_on' : 'due_date';
+  const field = 'due_date';
   const input = document.createElement("input");
   input.type = "date";
   input.className = "inline-edit-date-input";

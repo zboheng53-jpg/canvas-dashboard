@@ -55,6 +55,7 @@ def _normalize_tokens_data(data: dict | list, username: str) -> dict:
 
     return {
         "tokens": tokens,
+        "v2_cutover": bool(data.get("v2_cutover")),
         # Preserve top-level fields for backward compatibility if active tokens exist
         "token_hash": tokens[0]["token_hash"] if tokens and not tokens[0].get("revoked") else None,
         "account_id": tokens[0].get("account_id") if tokens else None,
@@ -134,16 +135,18 @@ def create_token(
     name: str = "",
     scopes: list[str] | None = None,
     expires_in_days: int | None = None,
+    *,
+    protocol: int = 1,
 ) -> str:
     """Generate a new high-entropy Agent API token with specific scopes and optional expiration."""
     with auth.account_operation(username):
         account = auth.account_metadata(username)
         if not account or account.get("status") != "active":
             raise ValueError("account is not active")
-        return _create_token(username, name, scopes, expires_in_days)
+        return _create_token(username, name, scopes, expires_in_days, protocol)
 
 
-def _create_token(username, name, scopes, expires_in_days):
+def _create_token(username, name, scopes, expires_in_days, protocol):
     raw_token = f"{TOKEN_PREFIX}{secrets.token_urlsafe(32)}"
     thash = _token_hash(raw_token)
     now = datetime.now(CST)
@@ -177,16 +180,26 @@ def _create_token(username, name, scopes, expires_in_days):
         "account_id": account_id,
         "created_at": now_iso,
         "expires_at": expires_at,
-        "scopes": valid_scopes,
+        "scopes": ["read"] if protocol == 2 else valid_scopes,
+        **({"protocol": 2, "verified_at": None} if protocol == 2 else {}),
         "last_used_at": None,
         "revoked": False,
     }
 
+    superseded = []
+
     def add_token(data):
         normalized = _normalize_tokens_data(data, username)
         tokens = normalized.get("tokens", [])
-        if sum(not t.get('revoked') and (not t.get('expires_at') or str(t['expires_at']) > now_iso) for t in tokens) >= 20:
-            raise ValueError('有效 Agent Token 最多 20 个，请先撤销不用的凭据')
+        if protocol == 1 and normalized["v2_cutover"]:
+            raise ValueError("该账户已切换到 Agent v2")
+        if protocol == 2:
+            for item in tokens:
+                if item.get("protocol") == 2 and not item.get("verified_at") and not item.get("revoked"):
+                    item["revoked"] = True
+                    superseded.append(item["token_hash"])
+        elif sum(not t.get("revoked") and (not t.get("expires_at") or str(t["expires_at"]) > now_iso) for t in tokens) >= 20:
+            raise ValueError("有效 Agent Token 最多 20 个，请先撤销不用的凭据")
         tokens.insert(0, token_entry)
         tokens = [t for t in tokens if not t.get('revoked')] + [t for t in tokens if t.get('revoked')][:100]
         normalized["tokens"] = tokens
@@ -197,8 +210,39 @@ def _create_token(username, name, scopes, expires_in_days):
         return normalized
 
     locked_json_update(_token_file(username), {}, add_token)
+    _update_index_remove(superseded)
     _update_index_add(thash, username, token_id, account_id)
     return raw_token
+
+
+def verify_v2_token(username, token_id):
+    """Commit the cutover after the client successfully calls a read tool."""
+    removed = []
+    verified = False
+
+    def verify(data):
+        nonlocal verified
+        normalized = _normalize_tokens_data(data, username)
+        tokens = normalized["tokens"]
+        candidate = next((item for item in tokens if item["id"] == token_id
+                          and item.get("protocol") == 2 and not item.get("revoked")), None)
+        if candidate is None:
+            return normalized
+        verified = True
+        if candidate.get("verified_at"):
+            return normalized
+        candidate["verified_at"] = datetime.now(CST).isoformat()
+        normalized["v2_cutover"] = True
+        for item in tokens:
+            if item is not candidate and not item.get("revoked"):
+                item["revoked"] = True
+                removed.append(item["token_hash"])
+        return _normalize_tokens_data(normalized, username)
+
+    with auth.account_operation(username):
+        locked_json_update(_token_file(username), {}, verify)
+        _update_index_remove(removed)
+    return verified
 
 
 def revoke_token(username: str, token_id: str | None = None) -> bool:
@@ -256,6 +300,8 @@ def get_token_info(username: str) -> dict:
         tokens_list.append({
             "id": t.get("id"),
             "name": t.get("name", "Agent Token"),
+            "protocol": t.get("protocol", 1),
+            "verified_at": t.get("verified_at"),
             "created_at": t.get("created_at"),
             "expires_at": t.get("expires_at"),
             "is_expired": is_expired,
@@ -267,6 +313,7 @@ def get_token_info(username: str) -> dict:
     first_active = next((t for t in tokens_list if not t["is_expired"]), None)
     return {
         "has_token": has_active,
+        "v2_cutover": normalized["v2_cutover"],
         "created_at": first_active["created_at"] if first_active else None,
         "last_used_at": first_active["last_used_at"] if first_active else None,
         "tokens": tokens_list,
@@ -380,6 +427,8 @@ def resolve_token(token: str) -> dict | None:
     return {
         "username": username,
         "token_id": matched_tok.get("id", token_id),
+        "protocol": matched_tok.get("protocol", 1),
+        "verified_at": matched_tok.get("verified_at"),
         "account_identity": (account["account_id"], account["session_version"]),
         "name": matched_tok.get("name", "Agent Token"),
         "scopes": list(matched_tok.get("scopes", ["read"])),

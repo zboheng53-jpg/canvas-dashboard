@@ -51,7 +51,7 @@ def load_config() -> Dict[str, str]:
 
 
 class CanvasDashboard:
-    """Python interface to Canvas Dashboard Agent v1 REST API."""
+    """Python interface to the Canvas Dashboard Agent APIs."""
 
     def __init__(self, base_url: Optional[str] = None, token: Optional[str] = None):
         cfg = load_config()
@@ -82,6 +82,9 @@ class CanvasDashboard:
                 raise RuntimeError(f"HTTP {exc.code}: {err_body}") from exc
         except urllib.error.URLError as exc:
             raise RuntimeError(f"Failed to connect to Canvas Dashboard ({url}): {exc.reason}") from exc
+
+    def call_v2(self, tool: str, **arguments) -> dict:
+        return self._req(f"/api/agent/v2/tools/{urllib.parse.quote(tool, safe='')}", method="POST", data=arguments)
 
     def get_today_schedule(self) -> dict:
         return self._req("/api/agent/v1/schedule/today")
@@ -178,6 +181,10 @@ def main():
     parser.add_argument("--token", help="Canvas Dashboard Agent Token")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    p_v2 = subparsers.add_parser("v2", help="Call a tool using an Agent v2 connection")
+    p_v2.add_argument("tool", choices=("get_overview", "list_changes", "list_tasks", "get_timetable", "get_task", "update_assignment"))
+    p_v2.add_argument("--arguments", default="{}", help="Tool arguments as a JSON object")
+
     subparsers.add_parser("focus", help="Get today project focus and optional next actions")
     subparsers.add_parser("trash", help="Read recoverable project records")
 
@@ -236,7 +243,12 @@ def main():
     client = CanvasDashboard(base_url=args.server, token=args.token)
 
     try:
-        if args.command == "focus":
+        if args.command == "v2":
+            arguments = json.loads(args.arguments)
+            if not isinstance(arguments, dict):
+                raise ValueError("Tool arguments must be a JSON object")
+            result = client.call_v2(args.tool, **arguments)
+        elif args.command == "focus":
             result = client.get_project_focus()
         elif args.command == "trash":
             result = client.get_project_trash()

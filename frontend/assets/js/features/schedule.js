@@ -125,7 +125,6 @@
     let scheduleHasRendered = false;
     let scheduleEditingKind = null;
     let scheduleEditingItem = null;
-    let scheduleEditingOccurrenceDate = null;
     let scheduleNowTimer = null;
     let scheduleResizeFrame = null;
 
@@ -577,38 +576,6 @@
       return minutesToTime(Math.max(8 * 60, Math.min(20 * 60, rounded)));
     }
 
-    function openScheduleActionPicker() {
-      if (typeof openActionSearch === 'function') {
-        openActionSearch({
-          onSelect: (action) => {
-            linkScheduleAction(action);
-          }
-        });
-      }
-    }
-
-    function linkScheduleAction(action) {
-      if (!action) return;
-      document.getElementById('schedule-form-title').value = action.title;
-      document.getElementById('schedule-form-action-ref').value = action.ref;
-      document.getElementById('schedule-form-title').readOnly = true;
-      const hint = document.getElementById('schedule-link-hint');
-      if (hint) hint.textContent = `已关联事项「${action.title}」，标题与完成状态保持同步。`;
-      document.getElementById('schedule-btn-pick-action')?.classList.add('hidden');
-      document.getElementById('schedule-btn-unlink-action')?.classList.remove('hidden');
-      document.getElementById('field-schedule-create-todo-wrap')?.classList.add('hidden');
-    }
-
-    function unlinkScheduleAction() {
-      document.getElementById('schedule-form-action-ref').value = '';
-      document.getElementById('schedule-form-title').readOnly = false;
-      const hint = document.getElementById('schedule-link-hint');
-      if (hint) hint.textContent = '当前为独立日程，仅在日程中显示，不加入待办清单。';
-      document.getElementById('schedule-btn-pick-action')?.classList.remove('hidden');
-      document.getElementById('schedule-btn-unlink-action')?.classList.add('hidden');
-      document.getElementById('field-schedule-create-todo-wrap')?.classList.remove('hidden');
-    }
-
     function openScheduleItemModal(defaultKind = 'one-off', item = null, presets = {}) {
       const modal = document.getElementById('schedule-item-modal');
       const form = document.getElementById('schedule-modal-form');
@@ -618,10 +585,9 @@
       scheduleEditingKind = item ? (defaultKind === 'recurring' || item.kind === 'recurring' ? 'recurring' : 'one-off') : null;
       scheduleEditingItem = item;
       const todayISO = scheduleTodayISO();
-      scheduleEditingOccurrenceDate = presets.date || item?.date || todayISO;
       const kind = scheduleEditingKind || defaultKind || 'one-off';
       document.getElementById('schedule-form-id').value = item?.id || '';
-      document.getElementById('schedule-modal-title').textContent = item ? '编辑排程事项' : '添加排程事项';
+      document.getElementById('schedule-modal-title').textContent = item ? (kind === 'recurring' ? '编辑每周日程' : '编辑日程') : '添加日程';
       document.getElementById('field-schedule-kind')?.classList.toggle('hidden', Boolean(item));
       for (const radio of form.elements.kind) {
         radio.checked = radio.value === kind;
@@ -632,31 +598,8 @@
       const startMin = timeToMinutes(startTime);
       const endMin = timeToMinutes(endTime);
       scheduleFormDurationMinutes = endMin > startMin ? endMin - startMin : 60;
-      const hasActionRef = Boolean(item?.action_ref || presets.action_ref);
       document.getElementById('schedule-form-title').value = item?.title || presets.title || '';
-      document.getElementById('schedule-form-action-ref').value = item?.action_ref || presets.action_ref || '';
-      document.getElementById('schedule-form-title').readOnly = hasActionRef;
       document.getElementById('schedule-form-details').value = item?.details || '';
-
-      const linkHint = document.getElementById('schedule-link-hint');
-      const pickBtn = document.getElementById('schedule-btn-pick-action');
-      const unlinkBtn = document.getElementById('schedule-btn-unlink-action');
-      const createWrap = document.getElementById('field-schedule-create-todo-wrap');
-      const createCheck = document.getElementById('schedule-form-create-todo');
-      if (createCheck) createCheck.checked = false;
-
-      if (hasActionRef) {
-        if (linkHint) linkHint.textContent = '已关联事项；这里调整时间，事项标题与完成状态保持同步。';
-        pickBtn?.classList.add('hidden');
-        unlinkBtn?.classList.remove('hidden');
-        createWrap?.classList.add('hidden');
-      } else {
-        if (linkHint) linkHint.textContent = '当前为独立日程，仅在日程中显示，不加入待办清单。';
-        pickBtn?.classList.remove('hidden');
-        unlinkBtn?.classList.add('hidden');
-        createWrap?.classList.toggle('hidden', Boolean(item));
-      }
-
       document.getElementById('schedule-form-start').value = startTime;
       document.getElementById('schedule-form-end').value = endTime;
       document.getElementById('schedule-form-location').value = item?.location || '';
@@ -665,15 +608,9 @@
       document.getElementById('schedule-form-weekday').value = item?.weekday ?? presets.weekday ?? currentWeekday;
       document.getElementById('schedule-form-repeat-start').value = item?.start_date || presets.date || todayISO;
       document.getElementById('schedule-form-repeat-end').value = item?.end_date || '';
-      document.getElementById('schedule-edit-scope').classList.toggle('hidden', !(item && kind === 'recurring'));
-      const hasOccurrence = Boolean(presets.date);
-      form.elements.scope.value = hasOccurrence ? 'occurrence' : 'series';
-      form.querySelector('[name=scope][value=occurrence]').disabled = !hasOccurrence;
-      document.querySelector('#schedule-edit-scope legend').textContent = hasOccurrence ? `修改范围 · ${presets.date}` : '修改范围（从周排程选择某一天可仅调整本次）';
       document.getElementById('schedule-item-delete').classList.toggle('hidden', !item);
       toggleScheduleKindFields();
-      const focusSelector = item?.action_ref || presets.action_ref ? '#schedule-form-start' : '#schedule-form-title';
-      openScheduleModalBackdrop('schedule-item-modal', focusSelector);
+      openScheduleModalBackdrop('schedule-item-modal', '#schedule-form-title');
     }
 
     function closeScheduleItemModal() {
@@ -710,7 +647,6 @@
 
       const payload = {
         title: formData.get('title'),
-        action_ref: formData.get('action_ref') || null,
         details: formData.get('details'),
         start_time: startTime,
         end_time: endTime,
@@ -722,57 +658,14 @@
         payload.start_date = formData.get('start_date');
         payload.end_date = formData.get('end_date') || null;
         payload.enabled = scheduleEditingItem?.enabled ?? true;
-        payload.skipped_dates = scheduleEditingItem?.skipped_dates || [];
       } else {
         payload.date = formData.get('date');
       }
 
+      if (scheduleEditingItem) payload.expected_updated_at = scheduleEditingItem.updated_at;
       const submitBtn = form.querySelector('button[type="submit"]');
       const runSave = async () => {
-        if (!payload.action_ref && formData.get('create_todo')) {
-          const todoResp = await fetch('/api/custom/todos', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({
-              text: payload.title,
-              due_date: payload.date || null,
-              details: payload.details || '',
-            }),
-          });
-          const todoData = await todoResp.json();
-          if (!todoResp.ok || !todoData.ok) {
-            throw new Error(todoData.error || '创建关联待办失败');
-          }
-          payload.action_ref = todoData.todo?.ref;
-          if (typeof fetchCustomTodos === 'function') fetchCustomTodos();
-        }
-
-        if (scheduleEditingKind === 'recurring' && formData.get('scope') === 'occurrence') {
-          const exceptionUrl = `/api/schedule/recurring/${scheduleEditingItem.id}/exception`;
-          const exceptionBody = {
-            date: scheduleEditingOccurrenceDate,
-            expected_updated_at: scheduleEditingItem.updated_at,
-            changes: {
-              ...payload,
-              date: payload.date || scheduleEditingOccurrenceDate,
-            }
-          };
-          const response = await fetch(exceptionUrl, {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify(exceptionBody),
-          });
-          const data = await response.json();
-          if (!response.ok || !data.ok) {
-            throw new Error(data.error || '单次排程修改失败');
-          }
-          setScheduleStatus(data.overlap ? '已保存；该事项与其他日程时间重叠' : '已保存');
-          await loadScheduleManager({ silentStatus: true });
-          await loadTodaySchedule();
-          pulseScheduleEventArrival(payload.title, payload.start_time);
-        } else {
-          await saveScheduleItem(kind, scheduleEditingItem?.id || null, payload);
-        }
+        await saveScheduleItem(kind, scheduleEditingItem?.id || null, payload);
         if (typeof notifyCrossTabChange === 'function') notifyCrossTabChange('schedule');
         closeScheduleItemModal();
       };
@@ -790,56 +683,19 @@
 
     async function deleteScheduleItemFromModal() {
       if (!scheduleEditingItem) return;
-      const form = document.getElementById('schedule-modal-form');
-      const scope = form ? new FormData(form).get('scope') : 'series';
-      const isOccurrence = scheduleEditingKind === 'recurring' && scope === 'occurrence';
-      const confirmOptions = scheduleEditingKind === 'recurring'
-        ? (isOccurrence
-          ? {
-              title: '取消本次安排',
-              message: `仅取消 ${scheduleEditingOccurrenceDate} 这一次「${scheduleEditingItem.title}」的安排？其他周次将保留。`,
-              confirmLabel: '仅取消本次',
-              cancelLabel: '保留',
-              tone: 'danger',
-            }
-          : {
-              title: '删除每周重复事项',
-              message: `永久删除整个每周重复事项「${scheduleEditingItem.title}」？后续所有重复安排都将移除。`,
-              confirmLabel: '永久删除',
-              cancelLabel: '取消',
-              tone: 'danger',
-            })
-        : {
-            title: '删除日程',
-            message: `确定删除日程「${scheduleEditingItem.title}」吗？`,
-            confirmLabel: '删除',
-            cancelLabel: '取消',
-            tone: 'danger',
-          };
-      const confirmed = await confirmScheduleAction(confirmOptions);
+      const weekly = scheduleEditingKind === 'recurring';
+      const confirmed = await confirmScheduleAction({
+        title: weekly ? '删除每周日程' : '删除日程',
+        message: weekly ? `确定删除整个每周日程「${scheduleEditingItem.title}」吗？` : `确定删除日程「${scheduleEditingItem.title}」吗？`,
+        confirmLabel: '删除',
+        cancelLabel: '取消',
+        tone: 'danger',
+      });
       if (!confirmed) return;
 
       const deleteBtn = document.getElementById('schedule-item-delete');
       const runDelete = async () => {
-        if (isOccurrence) {
-          const exceptionUrl = `/api/schedule/recurring/${scheduleEditingItem.id}/exception`;
-          const response = await fetch(exceptionUrl, {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({
-              date: scheduleEditingOccurrenceDate,
-              cancel: true,
-              expected_updated_at: scheduleEditingItem.updated_at,
-            }),
-          });
-          const data = await response.json();
-          if (!response.ok || !data.ok) throw new Error(data.error || '删除本次安排失败');
-          setScheduleStatus(`已取消 ${scheduleEditingOccurrenceDate} 这一次安排`);
-          await loadScheduleManager({ silentStatus: true });
-          await loadTodaySchedule();
-        } else {
-          await deleteScheduleItem(scheduleEditingKind, scheduleEditingItem.id);
-        }
+        await deleteScheduleItem(scheduleEditingKind, scheduleEditingItem.id);
         if (typeof notifyCrossTabChange === 'function') notifyCrossTabChange('schedule');
         closeScheduleItemModal();
       };
@@ -1149,7 +1005,6 @@
       resetState: () => {
         scheduleEditingKind = null;
         scheduleEditingItem = null;
-        scheduleEditingOccurrenceDate = null;
       },
     },
     {

@@ -8,7 +8,6 @@ from services.academic import get_term_info
 from services.workspace import (
     _aggregate_agent_todos,
     _complete_agent_todo,
-    _complete_schedule_occurrence,
     _create_custom_action,
     _manage_project_record,
     _project_focus,
@@ -24,7 +23,6 @@ from services.workspace import (
     _recurring_todo_stop_response,
     _recurring_todo_update_response,
     _recurring_todos_list_response,
-    _schedule_exception_response,
     _schedule_item_payload,
     _schedule_update_payload,
     _workspace_action_response,
@@ -40,13 +38,13 @@ bp = Blueprint("agent", __name__)
 @bp.route("/api/agent/v1/schedule/recurring/<int:item_id>/exception", methods=["POST"])
 @require_agent_auth
 def api_agent_schedule_exception(item_id):
-    return _schedule_exception_response(request.agent_username, item_id)
+    return api_error("schedule_exception_retired", "请编辑整个重复安排", 410)
 
 
 @bp.route("/api/agent/v1/schedule/<kind>/<int:item_id>/occurrence", methods=["PUT"])
 @require_agent_auth
 def api_agent_schedule_occurrence(kind, item_id):
-    return _complete_schedule_occurrence(request.agent_username, kind, item_id)
+    return api_error("schedule_completion_retired", "日程只记录时间，请在原待办标记完成", 410)
 
 
 @bp.route("/api/agent/v1/agenda")

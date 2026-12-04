@@ -48,7 +48,7 @@
               <span class="guide-concept__label">长期项目</span>
             </div>
             <h3>目标</h3>
-            <p>放的是要持续几周的目标。它不管哪天做，只管推进到哪一步、下一步是什么。</p>
+            <p>把围绕同一目标的任务放在一个项目里，按分组整理并查看完成进度。</p>
           </div>
           <div class="guide-concept">
             <div class="guide-concept__head">
@@ -59,7 +59,7 @@
             <p>回答什么时候做。给一件事留出时间段，课程表也在这一层。</p>
           </div>
         </div>
-        <p>同一件事可以同时出现在三处：作为待办，它记录完成；作为项目的一步，它服务于一个目标；安排时间后，它占住一段时间。三者指向同一条记录，标题不会各写各的。</p>
+        <p>待办记录完成状态，项目组织任务，日程记录课程和个人时间。</p>
 
         <h3>入口速查</h3>
         <dl class="guide-definitions guide-entries">
@@ -155,7 +155,7 @@
             <li>写标题就能存，日期可以不填；有明确要求时再填真实截止日期。</li>
             <li>展开任意一条可以加子任务，子任务能单独勾选、改期，作业本身不动。</li>
             <li>每周、隔周重复的事：第一次的截止日期决定星期几；这次不做可以跳过，不影响下一次。</li>
-            <li>完成且未到截止的事项沉底；完成且过截止的事项自动删除，不能恢复。未完成逾期和今天截止标红，3 天内截止标黄；只有日期时按当天结束计算。</li>
+            <li>完成项进入「已完成」，可撤销完成。逾期事项优先显示，三天内截止会有提醒。只填日期时以当天结束为截止。</li>
           </ul>
           <button type="button" class="ui-button ui-button--secondary" data-open-view="overview">打开今日总览</button>
         </div>
@@ -186,11 +186,11 @@
       <section id="guide-projects" class="guide-section guide-block" aria-labelledby="guide-projects-title">
         <div class="guide-block__copy">
           <h2 id="guide-projects-title" tabindex="-1">4 · 长期项目</h2>
-          <p class="guide-block__lead">持续几周的目标放在这里：需要做的事、参考资料和现在推进到哪一步。</p>
+          <p class="guide-block__lead">在一个项目里查看目标、任务分组、完成进度和总截止。</p>
           <ul class="guide-points">
-            <li>建分组、加任务，标出下一步行动；这一步完成后自动顺延到其他未完成步骤，也可以手动切换。</li>
-            <li>选定下一步不等于今天就做：把计划日期或截止日期设到今天（或当天有时间安排），该步骤会自动进入今日清单。</li>
-            <li>远期方向和方法写进项目资料；项目和任务删除后没有回收站。</li>
+            <li>建分组、加任务，可为每项任务记录子步骤。</li>
+            <li>已逾期、三天内截止或手动加星的项目任务会出现在首页。</li>
+            <li>远期方向写在项目目标中，具体方法写在任务说明里。</li>
           </ul>
           <button type="button" class="ui-button ui-button--secondary" data-open-view="projects">打开长期项目</button>
         </div>
@@ -198,19 +198,19 @@
           <div class="guide-specimen" aria-hidden="true">
             <div class="guide-specimen__head">
               <span class="guide-specimen__title">英语六级准备</span>
-              <span class="guide-pill guide-pill--action">当前一步</span>
+              <span class="guide-pill guide-pill--action">已加星标</span>
             </div>
             <div class="guide-focus-box">
-              <span class="guide-focus-label">当前推进</span>
+              <span class="guide-focus-label">今日聚焦</span>
               <span class="guide-focus-text">练一段听力，整理错词</span>
             </div>
             <div class="guide-mock-row">
               <span class="guide-dot"></span>
-              <span class="guide-mock-name guide-mock-name--muted">真题与学习方法放进项目资料</span>
+              <span class="guide-mock-name guide-mock-name--muted">真题与学习方法写进任务说明</span>
             </div>
             <div class="guide-mock-row guide-mock-row--spread">
               <span class="guide-chip">已完成 3 / 7 步</span>
-              <span class="guide-mock-meta">下一步已选定</span>
+              <span class="guide-mock-meta">进行中</span>
             </div>
             <div class="guide-steps"><i class="is-done"></i><i class="is-done"></i><i class="is-done"></i><i></i><i></i><i></i><i></i></div>
           </div>
@@ -220,10 +220,10 @@
       <section id="guide-schedule" class="guide-section guide-block" aria-labelledby="guide-schedule-title">
         <div class="guide-block__copy">
           <h2 id="guide-schedule-title" tabindex="-1">5 · 日程与课表</h2>
-          <p class="guide-block__lead">一周的时间格子，按全天、上午、下午、晚上分段，课程和自己的安排同屏。</p>
+          <p class="guide-block__lead">按上午、下午和晚上查看课程和个人日程。</p>
           <ul class="guide-points">
-            <li>给待办或项目行动“安排时间”，标题跟随原事项，不用重复创建。</li>
-            <li>“完成本次”只结束这一段安排；真正完成整个任务，要回原事项勾选。</li>
+            <li>添加单次日程或每周固定日程，填写时间、地点和名称。</li>
+            <li>在待办清单勾选任务完成。编辑个人时间请进入日程。</li>
             <li>导入同济课表：点“统一身份认证登录”，扫码或短信认证完成后读取；失败会保留上一次成功的课表。</li>
           </ul>
           <button type="button" class="ui-button ui-button--secondary" data-open-view="schedule">打开日程与课表</button>
@@ -362,10 +362,10 @@
       <section id="guide-agent" class="guide-section guide-block" aria-labelledby="guide-agent-title">
         <div class="guide-block__copy">
           <h2 id="guide-agent-title" tabindex="-1">8 · Agent 接入（可选）</h2>
-          <p class="guide-block__lead">让 Claude、Cursor、Cline 这类 AI 助手直接查课表、加待办、推进项目。</p>
+          <p class="guide-block__lead">连接支持在线 MCP 的助手，查看课表、作业和同步变动。</p>
           <ul class="guide-points">
-            <li>生成专属 Token，然后二选一：Skill（一段提示词，最简单）或 MCP（通用协议，能接的工具更多）。</li>
-            <li>Token 能读写你的账户数据，等同于密码；不用了随时撤销，页面更新后按提示重新下载接入包。</li>
+            <li>保存提醒、免打扰和可见范围，再把在线地址与 Token 填进客户端。</li>
+            <li>默认只读。轻协作可以修改平台作业的本地状态和短备注。首次成功读取后，旧 Token 自动失效。</li>
           </ul>
           <button type="button" class="ui-button ui-button--secondary" data-open-view="agent">打开 Agent 接入</button>
         </div>

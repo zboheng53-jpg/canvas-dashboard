@@ -88,7 +88,7 @@ class CustomTodoSubtasksTest(unittest.TestCase):
 
         self.assertEqual(resp.status_code, 200)
         stored = self.read_stored_todos()
-        self.assertEqual(stored[0]["subtasks"], subtasks)
+        self.assertEqual(stored[0]["subtasks"], [{"due_date": None, **item} for item in subtasks])
         self.assertFalse(stored[0]["done"])
 
     def test_put_custom_todo_rejects_stale_subtask_version(self):
@@ -145,5 +145,5 @@ class CustomTodoSubtasksTest(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         payload = resp.get_json()
         self.assertTrue(payload["ok"])
-        self.assertEqual(payload["todo"]["subtasks"], subtasks)
+        self.assertEqual(payload["todo"]["subtasks"], [{"due_date": None, **item} for item in subtasks])
         self.assertNotEqual(payload["todo"]["updated_at"], "2026-07-09T08:00:00+08:00")

@@ -70,10 +70,15 @@ def main():
 
     logger.info("Canvas Dashboard starting on %s:%d (Waitress, %d threads)", HOST, PORT, settings.APP_THREADS)
     try:
+        import agent_refresh
         import runtime_metrics
         server = create_server(app, host=HOST, port=PORT, threads=settings.APP_THREADS)
         runtime_metrics.attach_dispatcher(server.task_dispatcher)
-        server.run()
+        refresh_stop = agent_refresh.start()
+        try:
+            server.run()
+        finally:
+            refresh_stop.set()
     except KeyboardInterrupt:
         logger.info("Server stopped (KeyboardInterrupt)")
         sys.exit(0)

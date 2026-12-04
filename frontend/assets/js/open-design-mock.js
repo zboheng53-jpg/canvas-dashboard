@@ -9,14 +9,14 @@
     completed_count: 1, pending_count: 2,
     groups: [{ id: 1, name: "设计与验证", sort_order: 0 }],
     tasks: [
-      { id: 11, name: "完成状态空间模型", group_id: 1, due_date: "2026-07-28", done: false, highlighted: true, is_next_action: true, sort_order: 0 },
-      { id: 12, name: "整理仿真结果与图表", group_id: 1, due_date: "2026-07-31", done: false, highlighted: false, is_next_action: false, sort_order: 1 },
-      { id: 13, name: "明确课题分工", group_id: null, due_date: "2026-07-24", done: true, highlighted: false, is_next_action: false, sort_order: 0 },
+      { id: 11, name: "完成状态空间模型", group_id: 1, due_date: "2026-07-28", done: false, highlighted: true, sort_order: 0 },
+      { id: 12, name: "整理仿真结果与图表", group_id: 1, due_date: "2026-07-31", done: false, highlighted: false, sort_order: 1 },
+      { id: 13, name: "明确课题分工", group_id: null, due_date: "2026-07-24", done: true, highlighted: false, sort_order: 0 },
     ],
   };
   const today = "2026-07-25";
   const platformResponse = (data) => ({ ok: true, cached: true, data, hidden: [], highlighted: [], deleted: [] });
-  const projectTodo = { id: 101, project_id: 1, task_id: 11, kind: "task", title: "完成状态空间模型", project_name: project.name, due_date: "2026-07-28", flagged: true };
+  const projectTodo = { id: 101, project_id: 1, task_id: 11, kind: "project_task", title: "完成状态空间模型", project_name: project.name, due_date: "2026-07-28", flagged: true };
   const payloads = {
     "/api/clock": { ok: true, iso: "2026-07-25T15:19:42+08:00", time: "15:19:42", date: "2026年7月25日", weekday: "星期五" },
     "/api/weather": { ok: true, weather_desc: "晴", weather_emoji: "☀️", temperature: 29, humidity: 62, wind_speed: 3 },
@@ -50,8 +50,8 @@
         subtasks: [],
       })),
     ] },
-    "/api/projects": { ok: true, projects: [project], main_project_id: 1, last_viewed_project_id: 1 },
-    "/api/projects/overview": { ok: true, active_project_count: 1, main_project: { ...project, upcoming_tasks: [project.tasks[1]], hidden_task_count: 0 } },
+    "/api/projects": { ok: true, projects: [project], last_viewed_project_id: 1 },
+    "/api/projects/overview": { ok: true, active_project_count: 1, active_projects: [{ ...project, recent_task: project.tasks[0] }] },
     "/api/projects/todos": { ok: true, items: [projectTodo] },
     "/api/schedule": { ok: true, courses: { term: "2025-2026 学年春季学期", semester_start: "2026-02-23", updated_at: "2026-07-24T09:00:00", courses: [{ name: "自动控制原理", location: "中法中心 C405", sessions: [{ weekday: 4, start_time: "10:00", end_time: "11:35", location: "中法中心 C405", weeks: [] }] }] }, items: { recurring: [{ id: 1, title: "课题组周会", weekday: 4, start_time: "14:00", end_time: "15:00", location: "嘉定校区", enabled: true, skipped_dates: [] }], one_off: [] } },
     "/api/schedule/today": { ok: true, date: today, timed: [{ kind: "course", title: "自动控制原理", location: "中法中心 C405", start_time: "10:00", end_time: "11:35" }, { kind: "recurring", title: "课题组周会", location: "嘉定校区", start_time: "14:00", end_time: "15:00" }], deadlines: [{ title: "《自动控制原理》第七章课后练习提交", course: "自动控制原理" }] },

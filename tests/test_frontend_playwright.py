@@ -344,10 +344,9 @@ def test_frontend_overview_rich_content_uses_internal_scroll_regions(live_app, b
               name: `项目任务 ${index}`,
               group_id: group.id,
               due_date: `2026-07-${String(9 + index).padStart(2, '0')}`,
-              is_next_action: index === 1
+              highlighted: index === 1
             });
           }
-          await json(`/api/projects/${project.id}/set-main`, 'POST');
           for (let index = 0; index < 14; index += 1) {
             const hour = String(8 + index).padStart(2, '0');
             await json('/api/schedule/one-off', 'POST', {
@@ -364,7 +363,7 @@ def test_frontend_overview_rich_content_uses_internal_scroll_regions(live_app, b
 
     expect(page.locator("#todo-list .todo-row").filter(has_text="设计验收待办")).to_have_count(10)
     expect(page.locator("#project-overview-content")).to_contain_text("毕业设计冲刺")
-    expect(page.locator("#project-overview-content")).to_contain_text("项目任务 1")
+    expect(page.locator("#project-overview-content .proj-overview-step")).to_have_text("项目任务 1")
     expect(page.locator("#project-overview-content .proj-summary-row")).to_have_count(1)
     expect(page.locator("#project-overview-content")).not_to_contain_text("项目任务 2")
     expect(page.locator("#dashboard-view-overview #todo-list")).to_be_visible()
@@ -682,8 +681,8 @@ def test_frontend_schedule_is_fixed_height_precise_and_editable(live_app, browse
     )
     page.wait_for_selector(".period-cell")
     expect(page.locator("#schedule-timetable-grid.period-grid")).to_be_visible()
-    expect(page.locator("#schedule-timetable-grid .period-cell")).to_have_count(28)
-    expect(page.locator("#schedule-timetable-grid .period-label")).to_have_count(4)
+    expect(page.locator("#schedule-timetable-grid .period-cell")).to_have_count(21)
+    expect(page.locator("#schedule-timetable-grid .period-label")).to_have_count(3)
 
     page.locator("#schedule-management-open").click()
     expect(page.locator("#schedule-management-modal")).to_be_visible()
@@ -713,7 +712,7 @@ def test_frontend_schedule_is_fixed_height_precise_and_editable(live_app, browse
     expect(card).to_contain_text("图书馆")
     expect(card).to_contain_text("19:15–20:05")
     card.click()
-    expect(page.locator("#schedule-modal-title")).to_have_text("编辑排程事项")
+    expect(page.locator("#schedule-modal-title")).to_have_text("编辑日程")
     expect(page.locator('#schedule-modal-form [name="location"]')).to_have_value("图书馆")
     expect(page.locator("#schedule-item-delete")).to_be_visible()
 
@@ -843,8 +842,8 @@ def test_frontend_projects_create_without_automatic_main_and_preserve_failed_edi
     page.fill('#project-editor-form [name="objective"]', "完成可演示的自动化系统")
     page.locator('#project-editor-form [type="submit"]').click()
     expect(page.locator("#project-manager-list")).to_contain_text("毕业设计")
-    expect(page.locator("#project-detail")).to_contain_text("项目已创建")
-    expect(page.locator("#project-detail")).to_contain_text("置顶")
+    expect(page.locator("#project-detail")).to_contain_text("完成可演示的自动化系统")
+    expect(page.locator("#project-detail")).not_to_contain_text("置顶")
     expect(page.locator("#project-manager-list")).not_to_contain_text("置顶")
 
     page.route(
@@ -883,27 +882,24 @@ def test_frontend_project_main_card_groups_tasks_and_todo_jump(live_app, browser
           name:'完成 NumPy 数组练习',
           group_id:group.id,
           due_date:'2026-07-10',
-          planned_on:'2026-07-09',
-          is_next_action:true,
-          commitment:'obligation'
+          highlighted:true
         })).task;
         await json(`/api/projects/${project.id}/tasks`, 'POST', {name:'复习 pandas', due_date:'2026-07-11', commitment:'obligation'});
         await json(`/api/projects/${project.id}/tasks`, 'POST', {name:'无日期任务'});
         await json(`/api/projects/${project.id}/tasks`, 'POST', {name:'另一项无日期任务'});
-        await json(`/api/projects/${project.id}/set-main`, 'POST');
         await Promise.all([loadProjectOverview(), fetchProjectTodos(), loadProjects(project.id)]);
         return {projectId: project.id, taskId: nextTask.id};
       }
     """)
 
     expect(page.locator("#project-overview-content")).to_contain_text("Python 学习")
-    expect(page.locator("#project-overview-content")).to_contain_text("完成 NumPy 数组练习")
+    expect(page.locator("#project-overview-content .proj-overview-step")).to_have_text("完成 NumPy 数组练习")
     # 总览页右栏只放纯粹概览，不展示展开的子任务打勾列表
     expect(page.locator("#project-overview-content .proj-tasks")).to_have_count(0)
 
     page.select_option("#todo-source-select", "project")
     expect(page.locator("#todo-list .todo-row")).to_have_count(2)
-    expect(page.locator("#todo-list .todo-row").filter(has_text="复习 pandas")).to_have_count(0)
+    expect(page.locator("#todo-list .todo-row").filter(has_text="复习 pandas")).to_have_count(1)
     project_task = page.locator("#todo-list .todo-row").filter(has_text="完成 NumPy 数组练习")
     expect(project_task).to_be_visible()
     expect(project_task.locator(".item-desktop-actions .btn-delete")).to_have_count(1)
@@ -912,7 +908,7 @@ def test_frontend_project_main_card_groups_tasks_and_todo_jump(live_app, browser
     expect(page.locator("#project-detail")).to_contain_text("Python 学习")
     expect(page.locator("#project-detail")).to_contain_text("数据处理")
 
-    page.locator('.project-current-step-card').get_by_role('button', name='完成步骤', exact=True).click()
+    page.locator('#project-detail').get_by_role('checkbox', name='完成完成 NumPy 数组练习', exact=True).check()
     history = page.locator('#project-detail .project-finished-groups')
     expect(history).to_contain_text('已完成')
     expect(history).not_to_have_attribute('open', '')
@@ -1474,100 +1470,51 @@ def test_account_deletion_confirmation_panel_stacks_on_mobile(live_app, browser)
     assert page.evaluate("document.documentElement.scrollWidth") <= 390
 
 
-def test_frontend_agent_integration_page(live_app, browser):
+def test_frontend_agent_v2_preferences_and_cutover_status(live_app, browser):
     page = browser.new_page(viewport={"width": 1440, "height": 1000})
     register_dashboard_user(page, live_app, "agentv2user")
-
-    # Navigate to Agent Integration view
     page.locator('[data-dashboard-view="agent"]').click()
-    expect(page.locator("#dashboard-view-agent")).to_be_visible()
-    expect(page.locator("#agent-manager-card")).to_be_visible()
-    expect(page.locator("#agent-manager-title")).to_have_text("Agent 接入 (MCP & Skill)")
-
-    # Check token creation (plaintext box and revoke actions start hidden)
-    token_input = page.locator("#agent-token-input")
+    expect(page.locator("#dashboard-view-agent").get_by_role("heading", name="Agent 接入")).to_be_visible()
+    expect(page.locator('#agent-v2-url')).to_have_value(live_app + "/mcp")
     expect(page.locator("#agent-token-plaintext-card")).to_be_hidden()
-    expect(token_input).to_be_hidden()
-    expect(token_input).to_have_attribute("placeholder", "尚未生成 Agent Token")
-    expect(page.locator("#agent-token-copy")).to_be_hidden()
-    expect(page.locator("#agent-token-revoke")).to_be_hidden()
-
-    # Create token
+    expect(page.locator("#agent-token-copy")).to_be_disabled()
+    form = page.locator("#agent-v2-preferences")
+    form.locator('[name="mode"]').select_option("collaborate")
+    form.locator('[name="include_personal"]').check()
+    form.get_by_role("button", name="保存约定").click()
+    expect(page.locator("#agent-preferences-feedback")).to_have_text("已保存")
     page.locator("#agent-token-create").click()
-    expect(page.locator("#agent-token-plaintext-card")).to_be_visible()
-    expect(token_input).to_have_value(re.compile(r"^cda_.+"))
-    expect(page.locator("#agent-token-copy")).to_be_enabled()
-    expect(page.locator("#agent-token-revoke")).to_be_visible()
-    expect(page.locator("#agent-token-revoke")).to_be_enabled()
-
-    # Switch to MCP tab and verify MCP code block has the token
-    page.locator("#agent-tab-btn-mcp").click()
-    mcp_code = page.locator("#agent-mcp-config-code")
-    expect(mcp_code).to_be_visible()
-    expect(mcp_code).to_contain_text("cda_")
-
-    # Revoke token via #ui-confirm-dialog
-    page.locator("#agent-token-revoke").click()
-    confirm_dialog = page.locator("#ui-confirm-dialog")
-    expect(confirm_dialog).to_be_visible()
-    accept_btn = confirm_dialog.locator("[data-ui-confirm-accept]")
-    expect(accept_btn).to_have_text("撤销全部")
-    accept_btn.click()
-    expect(confirm_dialog).not_to_be_visible()
-    expect(page.locator("#agent-token-status")).to_contain_text("Token 已成功撤销")
-
-
-def test_frontend_agent_multi_token_and_scopes(live_app, browser):
-    page = browser.new_page(viewport={"width": 1440, "height": 1000})
-    register_dashboard_user(page, live_app, "agentmultiuser")
-
-    # Navigate to Agent Integration view
+    token_input = page.locator("#agent-token-input")
+    expect(token_input).to_be_visible()
+    expect(token_input).to_have_value(re.compile(r"^cda_"))
+    token = token_input.input_value()
+    expect(page.locator("#agent-token-status")).to_contain_text("等待客户端首次成功读取")
+    response = page.request.post(live_app + "/api/agent/v2/tools/get_overview",
+                                 headers={"Authorization": f"Bearer {token}"}, data={})
+    assert response.ok and response.json()["preferences"]["include_personal"]
+    page.reload()
     page.locator('[data-dashboard-view="agent"]').click()
-    expect(page.locator("#dashboard-view-agent")).to_be_visible()
-
-    # Create first token: "Writer Bot" with write scope and 30-day expiry
-    page.fill("#agent-token-name-input", "Writer Bot")
-    page.click("#agent-scope-write")
-    page.select_option("#agent-token-expiry-select", "30")
-    page.click("#agent-token-create")
-
-    # Check token list contains Writer Bot with write badge
-    expect(page.locator("#agent-tokens-list")).to_be_visible()
-    expect(page.locator("#agent-tokens-list")).to_contain_text("Writer Bot")
-    expect(page.locator("#agent-tokens-list")).to_contain_text("读写")
-
-    # Create second token: "Reader Bot" with read scope
-    page.fill("#agent-token-name-input", "Reader Bot")
-    page.click("#agent-scope-read")
-    page.click("#agent-token-create")
-
-    expect(page.locator("#agent-tokens-list")).to_contain_text("Reader Bot")
-    expect(page.locator("#agent-tokens-list")).to_contain_text("只读")
-    expect(page.locator("#agent-tokens-list .agent-token-item")).to_have_count(2)
-
-    # Revoke single token (Writer Bot) via #ui-confirm-dialog
-    writer_item = page.locator("#agent-tokens-list .agent-token-item").filter(has_text="Writer Bot")
-    writer_item.locator("button").click()
-    confirm_dialog = page.locator("#ui-confirm-dialog")
-    expect(confirm_dialog).to_be_visible()
-    accept_btn = confirm_dialog.locator("[data-ui-confirm-accept]")
-    expect(accept_btn).to_have_text("确认撤销")
-    accept_btn.click()
-    expect(confirm_dialog).not_to_be_visible()
-    expect(page.locator("#agent-token-status")).to_contain_text("指定 Token 已成功撤销")
-    expect(page.locator("#agent-tokens-list .agent-token-item")).to_have_count(1)
-    expect(page.locator("#agent-tokens-list")).to_contain_text("Reader Bot")
-
-    # Revoke all tokens via #ui-confirm-dialog
-    page.locator("#agent-token-revoke").click()
-    expect(confirm_dialog).to_be_visible()
-    expect(accept_btn).to_have_text("撤销全部")
-    accept_btn.click()
-    expect(confirm_dialog).not_to_be_visible()
-    expect(page.locator("#agent-token-status")).to_contain_text("Token 已成功撤销")
-    expect(page.locator("#agent-tokens-list-container")).to_be_hidden()
+    expect(page.locator("#agent-token-status")).to_contain_text("新版连接已验证")
     expect(page.locator("#agent-token-plaintext-card")).to_be_hidden()
-    expect(page.locator("#agent-token-input")).to_have_attribute("placeholder", "尚未生成 Agent Token")
+    expect(form.locator('[name="mode"]')).to_have_value("collaborate")
+    page.close()
+
+
+def test_frontend_agent_v2_cancel_pending_token(live_app, browser):
+    page = browser.new_page(viewport={"width": 390, "height": 900})
+    register_dashboard_user(page, live_app, "agentrrotate")
+    page.evaluate("switchDashboardView('agent')")
+    expect(page.locator("#agent-v2-url")).to_have_value(live_app + "/mcp")
+    page.locator("#agent-token-create").click()
+    expect(page.locator("#agent-token-input")).to_have_value(re.compile(r"^cda_"))
+    token = page.locator("#agent-token-input").input_value()
+    page.get_by_role("button", name="撤销待验证口令").click()
+    expect(page.locator("#agent-token-plaintext-card")).to_be_hidden()
+    response = page.request.post(live_app + "/api/agent/v2/tools/get_overview",
+                                 headers={"Authorization": f"Bearer {token}"}, data={})
+    assert response.status == 401
+    assert page.evaluate('document.documentElement.scrollWidth') <= 390
+    page.close()
 
 
 def test_csrf_wrapper_preserves_request_method_headers_and_only_injects_same_origin(live_app, browser):
@@ -1735,7 +1682,7 @@ def test_frontend_today_and_overdue_visual_consistency(live_app, browser, width,
             headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrf},
             body: JSON.stringify({
                 name: '今日项目行动',
-                planned_on: todayStr,
+                due_date: todayStr,
                 commitment: 'growth'
             })
         });
@@ -1801,10 +1748,11 @@ def test_frontend_recurring_todo_creation_and_homepage_single_item(live_app, bro
     # 4. 点击完成按钮完成本次
     rec_row.locator(".item-desktop-actions .btn-dismiss").click()
 
-    # 完成后该次标记完成，下一个未完成周期自动推选上首页（若在7天内展示）
-    # 验证列表中仍至多有 1 项该系列条目，且更新为下一周期
-    expect(page.locator(".todo-row").filter(has_text="每周电工实验")).to_have_count(1)
-    next_rec_row = page.locator(".todo-row").filter(has_text="每周电工实验")
+    next_rec_row = page.locator(".todo-row:not(.dismissed)").filter(has_text="每周电工实验")
+    expect(next_rec_row).to_have_count(1)
+    completed = page.locator('[data-group-key="completed"]')
+    finished_occurrence = completed.locator(".todo-row").filter(has_text="每周电工实验")
+    expect(finished_occurrence).to_have_count(1)
     skip_btn = next_rec_row.locator(".item-desktop-actions .btn-action-skip")
     expect(skip_btn).to_be_visible()
     expect(skip_btn.locator("svg.todo-action-icon")).to_have_count(1)
@@ -1838,6 +1786,10 @@ def test_frontend_recurring_todo_creation_and_homepage_single_item(live_app, bro
     }""")
     for slot in ("dismiss", "secondary", "detail", "delete"):
         browser_env.assert_close(normal_cols[slot], recurring_cols[slot], 1, label=f"待办操作列对齐:{slot}")
+
+    completed.locator(".todo-group-heading").click()
+    finished_occurrence.get_by_role("button", name="取消完成", exact=True).click()
+    expect(finished_occurrence).to_have_count(0)
 
 
 def test_frontend_connections_status_badges_distinguish_connected_and_disconnected_in_light_mode(live_app, browser):

@@ -25,12 +25,12 @@
 
 ## 排程
 
-- 用 `action_ref` 引用已有事项，不复制同名事项。`schedule_action(kind="recurring")` 是重复时间安排，不能代替重复作业提醒；仅在用户明确给出重复节奏时使用，并传起止日期。
-- 排程期次完成只完成一次安排，`update_action(done=...)` 完成整个事项；取消排程不删除事项。
+- 填写日程名称和起止时间。`schedule_action(kind="recurring")` 用于每周固定时间，重复待办有独立接口。
+- 日程支持编辑单次时间块或整个重复系列。`update_action(done=...)` 管理待办完成状态。
 
 | 操作 | HTTP 接口／客户端方法 | 关键参数 |
 |---|---|---|
-| 单次／重复排程 | `POST /schedule/one-off`、`/schedule/recurring`；`schedule_action` | 单次：`action_ref`、`date`、`start_time`、`end_time`、`location`、`request_id`；重复：另传节奏及起止日期 |
+| 单次／重复排程 | `POST /schedule/one-off`、`/schedule/recurring`；`schedule_action` | 单次：`title`、`date`、`start_time`、`end_time`、`location`、`request_id`；重复：另传节奏及起止日期 |
 
 ## 项目、资料与纠错
 
@@ -41,7 +41,7 @@
 | 行动读写 | `GET/PUT /actions/<ref>`；`get_action`、`update_action` | 修改字段及 `expected_updated_at` |
 | 永久删除项目／任务 | `POST /projects/<project_id>/delete`、`/projects/<project_id>/tasks/<task_id>/delete`；`manage_project_record` | `expected_updated_at` |
 
-项目的已有下一步完成后，自动按最早 `planned_on` 推进已有未完成步骤，无日期最后；不会自动生成新步骤。有效手动指定继续保留。项目步骤仅在计划日已到、截止已到或今天有未完成时间块时进入待办；错过计划日的步骤持续显示为今天的原计划未完成，直到完成或明确改期。未来时间块和单次完成不消除这个状态，计划日不作为真实截止。
+项目的已有下一步完成后，自动按最早 `planned_on` 推进已有未完成步骤，无日期最后；不会自动生成新步骤。有效手动指定继续保留。项目步骤在计划日或截止已到时进入待办；错过计划日的步骤持续显示为今天的原计划未完成，直到完成或明确改期。日程独立于计划状态，计划日不作为真实截止。
 
 ### 纠错与整理
 

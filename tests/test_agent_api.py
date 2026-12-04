@@ -189,7 +189,7 @@ def test_mcp_homework_roundtrip_in_ordinary_todos(client_with_user):
     todos = api.request("/api/agent/v1/todos?source=custom&status=pending")["todos"]
     assert len(todos) == 3
     assert {(t["title"], t["due_date"], t["details"]) for t in todos} == set(homework)
-    assert all(t["source"] == "custom" and t["commitment"] == "obligation" for t in todos)
+    assert all(t["source"] == "custom" and "commitment" not in t for t in todos)
     visible = agent_mcp.handle_tool_call(api, "get_todos", {"source": "custom"})
     for title, due, _ in homework:
         assert title in visible and due in visible

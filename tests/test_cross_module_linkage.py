@@ -31,47 +31,6 @@ def linkage_env(tmp_path, monkeypatch, isolated_data):
     return client, headers
 
 
-def test_link_02_recurring_exception_supports_date_change_and_cancel(linkage_env):
-    """LINK-02: Recurring exception endpoint supports changing date and cancellation."""
-    c, h = linkage_env
-    item = schedule_store.create_item("alice", "recurring", {
-        "title": "每周研讨",
-        "weekday": 0,
-        "start_date": "2026-09-14",
-        "start_time": "14:00",
-        "end_time": "15:00",
-        "enabled": True,
-    })
-    # Mark occurrence done
-    schedule_store.complete_occurrence("alice", "recurring", item["id"], "2026-09-14", True)
-
-    # 1. Test changing occurrence date to a new date (2026-09-15)
-    url = f"/api/schedule/recurring/{item['id']}/exception"
-    res = c.post(url, headers=h, json={
-        "date": "2026-09-14",
-        "changes": {
-            "title": "调至周二研讨",
-            "date": "2026-09-15",
-            "start_time": "15:00",
-            "end_time": "16:00",
-        }
-    })
-    assert res.status_code == 200, res.get_json()
-    new_item = res.get_json()["item"]
-    assert new_item["date"] == "2026-09-15"
-    assert new_item["title"] == "调至周二研讨"
-    assert new_item["occurrence_done"] is True
-
-    # 2. Test cancel (cancellation skips the occurrence without creating one-off)
-    res_cancel = c.post(url, headers=h, json={
-        "date": "2026-09-21",
-        "cancel": True,
-    })
-    assert res_cancel.status_code == 200
-    updated_rec = schedule_store.load_items("alice")["recurring"][0]
-    assert "2026-09-21" in updated_rec.get("skipped_dates", [])
-
-
 def test_link_03_recurring_occurrence_by_ref_contract(linkage_env):
     """LINK-03: get_occurrence_by_ref returns ref, editable, and status flags."""
     client, headers = linkage_env
@@ -115,54 +74,28 @@ def test_link_03_platform_action_uncomplete(linkage_env):
     assert c.get(f"/api/actions/{ref}").get_json()["action"]["done"] is False
 
 
-def test_link_04_deleted_custom_todo_excluded_from_agenda(linkage_env):
-    """LINK-04: Deleted or completed custom todo is handled cleanly in agenda."""
+def test_deleting_a_task_keeps_its_legacy_time_block(linkage_env):
     c, h = linkage_env
-    # Create custom todo
-    res = c.post("/api/custom/todos", headers=h, json={"text": "写周报", "due_date": "2026-09-14"})
-    todo = res.get_json()["todo"]
-    ref = todo["ref"]
-
-    # Schedule it
-    sch_res = c.post("/api/schedule/one-off", headers=h, json={
-        "action_ref": ref,
-        "date": "2026-09-14",
-        "start_time": "10:00",
-        "end_time": "11:00",
+    todo = c.post("/api/custom/todos", headers=h, json={"text": "写周报", "due_date": "2026-09-14"}).get_json()["todo"]
+    block = schedule_store.create_item("alice", "one_off", {
+        "title": "写周报", "action_ref": todo["ref"], "date": "2026-09-14",
+        "start_time": "10:00", "end_time": "11:00",
     })
-    assert sch_res.status_code == 200
-
-    agenda_before = c.get("/api/agenda?start=2026-09-14&end=2026-09-14").get_json()
-    assert len(agenda_before["days"][0]["timed"]) == 1
-    assert agenda_before["days"][0]["timed"][0]["title"] == "写周报"
-
-    # Delete the custom todo
     c.delete(f"/api/custom/todos/{todo['id']}", headers=h)
-
-    # Agenda should no longer show the deleted item as active timed schedule
-    agenda_after = c.get("/api/agenda?start=2026-09-14&end=2026-09-14").get_json()
-    assert len(agenda_after["days"][0]["timed"]) == 0
+    day = c.get("/api/agenda?start=2026-09-14&end=2026-09-14").get_json()["days"][0]
+    assert day["timed"][0]["id"] == block["id"] and not day["deadlines"]
 
 
-def test_link_05_past_schedule_in_focus_previous(linkage_env):
-    """LINK-05: Past schedule item on project action appears in focus.previous."""
+def test_past_time_block_does_not_change_project_focus(linkage_env):
     c, h = linkage_env
-    p = c.post("/api/projects", json={"name": "毕业设计"}, headers=h).get_json()["project"]
-    task = project_store.create_task("alice", p["id"], {"name": "开题报告大纲", "commitment": "growth"})
-    ref = f"project:{p['id']}:{task['id']}"
-
-    # Schedule on a past day
-    c.post("/api/schedule/one-off", headers=h, json={
-        "action_ref": ref,
-        "date": "2026-09-10",
-        "start_time": "09:00",
-        "end_time": "10:00",
+    project = c.post("/api/projects", json={"name": "毕业设计"}, headers=h).get_json()["project"]
+    task = project_store.create_task("alice", project["id"], {"name": "开题报告大纲"})
+    before = c.get("/api/actions/focus").get_json()
+    schedule_store.create_item("alice", "one_off", {
+        "title": task["name"], "action_ref": f"project:{project['id']}:{task['id']}",
+        "date": "2026-09-10", "start_time": "09:00", "end_time": "10:00",
     })
-
-    # Today is after the schedule date
-    focus = c.get("/api/actions/focus").get_json()
-    prev_titles = [item["title"] for item in focus.get("previous", [])]
-    assert "开题报告大纲" in prev_titles
+    assert c.get("/api/actions/focus").get_json() == before
 
 
 def test_link_06_agent_todos_aligns_with_focus_today(linkage_env):
@@ -176,7 +109,7 @@ def test_link_06_agent_todos_aligns_with_focus_today(linkage_env):
     task = c.post(f"/api/projects/{p['id']}/tasks", headers=h, json={
         "name": "背诵考研单词",
         "commitment": "growth",
-        "planned_on": today_iso,
+        "highlighted": True,
     }).get_json()["task"]
 
     agent_todos = c.get("/api/agent/v1/todos", headers=bearer).get_json()["todos"]
@@ -184,25 +117,15 @@ def test_link_06_agent_todos_aligns_with_focus_today(linkage_env):
     assert "背诵考研单词" in titles
 
 
-def test_link_08_schedule_details_and_action_details_decoupled(linkage_env):
-    """LINK-08: Schedule details and action details are preserved separately."""
+def test_schedule_and_task_keep_their_own_notes(linkage_env):
     c, h = linkage_env
-    p = c.post("/api/projects", json={"name": "竞赛"}, headers=h).get_json()["project"]
-    task = project_store.create_task("alice", p["id"], {
-        "name": "撰写文档",
-        "details": "请参考比赛官网模版要求编写。"
+    project = c.post("/api/projects", json={"name": "竞赛"}, headers=h).get_json()["project"]
+    task = project_store.create_task("alice", project["id"], {"name": "撰写文档", "details": "参考比赛官网模板"})
+    ref = f"project:{project['id']}:{task['id']}"
+    block = schedule_store.create_item("alice", "one_off", {
+        "title": task["name"], "action_ref": ref, "date": "2026-09-14",
+        "start_time": "14:00", "end_time": "15:00", "details": "图书馆研讨室二楼",
     })
-    ref = f"project:{p['id']}:{task['id']}"
-
-    c.post("/api/schedule/one-off", headers=h, json={
-        "action_ref": ref,
-        "date": "2026-09-14",
-        "start_time": "14:00",
-        "end_time": "15:00",
-        "details": "地点：图书馆研讨室二楼",
-    })
-
-    agenda = c.get("/api/agenda?start=2026-09-14&end=2026-09-14").get_json()
-    timed_item = agenda["days"][0]["timed"][0]
-    assert timed_item["schedule_details"] == "地点：图书馆研讨室二楼"
-    assert timed_item["action_details"] == "请参考比赛官网模版要求编写。"
+    day = c.get("/api/agenda?start=2026-09-14&end=2026-09-14").get_json()["days"][0]
+    assert day["timed"][0]["details"] == block["details"]
+    assert c.get(f"/api/actions/{ref}").get_json()["action"]["details"] == task["details"]

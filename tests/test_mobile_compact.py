@@ -32,19 +32,18 @@ def test_mobile_overview_has_aligned_readable_content(live_app, browser, test_no
     create_todo(page, live_app, '没有截止日期的资料整理', None)
     project = project_store.create_project(username, {'name': '手机项目'})
     project_store.create_task(username, project['id'], {
-        'name': '项目今天的计划', 'planned_on': test_now.date().isoformat(),
-        'is_next_action': True,
+        'name': '项目今天的计划', 'highlighted': True,
     })
     page.reload()
     page.evaluate("switchDashboardView('settings')")
     page.locator(f'[data-appearance-theme="{theme}"]').click()
     page.evaluate("switchDashboardView('overview')")
     expect(page.locator('#project-overview-content .proj-summary-row')).to_have_count(1)
-    expect(page.locator('#project-overview-content')).to_contain_text('项目今天的计划')
+    expect(page.locator('#project-overview-content')).to_contain_text('手机项目')
     expect(page.locator('#project-overview-content .project-task-item')).to_have_count(0)
     expect(page.locator('.todo-row', has_text=long_title)).to_be_visible()
     expect(page.locator('.todo-row', has_text='项目今天的计划')).to_be_visible()
-    expect(page.locator('.todo-row', has_text='项目今天的计划').locator('.todo-date-mobile')).to_have_text('计划 今天')
+    expect(page.locator('.todo-row', has_text='项目今天的计划').locator('.todo-date-mobile')).to_have_text('未设截止')
     expect(page.locator('.todo-row', has_text='没有截止日期的资料整理').locator('.todo-date-mobile')).to_have_text('未设截止')
     # 主题切换与后台刷新都会重排列表，等布局稳定后再测量同一帧。
     browser_env.wait_for_layout_settled(page)
@@ -54,7 +53,7 @@ def test_mobile_overview_has_aligned_readable_content(live_app, browser, test_no
     # and of scrollWidth vs clientWidth, not a layout drift.
     page.wait_for_function("""() => {
       const rows = [...document.querySelectorAll('.todo-row')].filter(e => e.checkVisibility());
-      return rows.length >= 4 && rows.every(row => {
+      return rows.length >= 3 && rows.every(row => {
         const source = row.querySelector('.item-source-badge').getBoundingClientRect();
         const due = row.querySelector('.item-due').getBoundingClientRect();
         const title = row.querySelector('.item-title');
@@ -90,32 +89,25 @@ def test_mobile_project_tasks_keep_title_space_and_working_actions(live_app, bro
     project = project_store.create_project(username, {'name': '手机项目入口'})
     title = '完成听力诊断与核心词复习，并记录需要再次练习的内容'
     task = project_store.create_task(username, project['id'], {
-        'name': title, 'planned_on': test_now.date().isoformat(),
-        'details': '保留完整项目资料', 'is_next_action': True,
+        'name': title, 'highlighted': True,
+        'details': '保留完整项目资料',
     })
     page.reload()
     page.locator('[data-mobile-tab="projects"]').click()
-    current = page.locator('.project-current-step-card')
+    current = page.locator(f'.project-task-item[data-task-id="{task["id"]}"]')
     expect(current).to_be_visible()
-    expect(current.locator('.project-current-step-details')).to_have_text('保留完整项目资料')
     current.scroll_into_view_if_needed()
     browser_env.wait_for_layout_settled(page)
-    assert current.evaluate("""e => {
-      const title = e.querySelector('.project-current-step-title');
-      const actions = e.querySelector('.project-current-step-controls').getBoundingClientRect();
-      const rect = title.getBoundingClientRect();
-      return rect.width > 160 && title.scrollWidth <= title.clientWidth + 1
-        && actions.top >= rect.bottom && actions.right <= innerWidth
-        && document.documentElement.scrollWidth <= innerWidth;
-    }""")
-    current.get_by_role('button', name='安排日程', exact=True).click()
-    expect(page.locator('#schedule-item-modal')).to_be_visible()
-    page.evaluate('closeScheduleItemModal()')
-    current.get_by_role('button', name='编辑步骤', exact=True).click()
+    assert page.evaluate('document.documentElement.scrollWidth') <= width
+    current.get_by_role("button", name=title, exact=True).click()
+    modal = page.locator("#action-detail-dialog")
+    expect(modal).to_contain_text("保留完整项目资料")
+    modal.get_by_role("button", name="关闭事项详情").click()
+    current.get_by_role('button', name='编辑', exact=True).click()
     expect(page.locator('#project-task-modal')).to_be_visible()
     assert page.locator('#project-task-modal .project-modal-card').bounding_box()['width'] <= width
     page.locator('#project-task-modal .project-modal-close').click()
-    current.get_by_role('button', name='完成步骤', exact=True).click()
+    current.get_by_role("checkbox").check()
     history = page.locator('#project-detail .project-finished-groups')
     expect(history).to_contain_text('已完成')
     expect(history).not_to_have_attribute('open', '')
@@ -123,7 +115,7 @@ def test_mobile_project_tasks_keep_title_space_and_working_actions(live_app, bro
     assert project_store.load_projects(username)[0]['tasks'][0]['done'] is True
     page.locator('[data-mobile-tab="schedule"]').click()
     expect(page.locator('.period-day')).to_have_count(7)
-    expect(page.locator('.period-cell:visible')).to_have_count(4)
+    expect(page.locator('.period-cell:visible')).to_have_count(3)
     # 切换到周视图会重建整周网格（列宽有过渡），等布局稳定后再判断是否横向溢出，
     # 否则会读到过渡起始帧里更宽的日期列。
     browser_env.wait_for_layout_settled(page)
@@ -133,7 +125,7 @@ def test_mobile_project_tasks_keep_title_space_and_working_actions(live_app, bro
     first_day = page.locator('.period-day').first
     first_day.click()
     expect(first_day).to_have_attribute('aria-pressed', 'true')
-    expect(page.locator('.period-cell:visible')).to_have_count(4)
+    expect(page.locator('.period-cell:visible')).to_have_count(3)
     page.close()
 
 
