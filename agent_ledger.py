@@ -1,4 +1,4 @@
-"""Per-account change cursor over successful snapshots and connection transitions."""
+"""Per-account change cursor over platform snapshots, local state transitions, and preferences."""
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -13,7 +13,15 @@ def _path(username):
 
 
 def _empty():
-    return {"epoch": None, "sequence": 0, "events": [], "snapshots": {}, "health": {}, "stamps": {}}
+    return {
+        "epoch": None,
+        "sequence": 0,
+        "preferences_version": 0,
+        "events": [],
+        "snapshots": {},
+        "health": {},
+        "stamps": {},
+    }
 
 
 def assignment_id(source, raw_id):
@@ -44,6 +52,16 @@ def _health(status):
     return "connected"
 
 
+def _ensure_state(state):
+    defaults = _empty()
+    if not isinstance(state, dict):
+        return defaults
+    for key, val in defaults.items():
+        if key not in state or state[key] is None and key in {"events", "snapshots", "health", "stamps"}:
+            state[key] = val
+    return state
+
+
 def record(username, source, status, *, successful=False, attempt=False):
     # Snapshot before taking the ledger lock. The status stamp rejects out-of-order attempts.
     snapshot = _snapshot(username, source) if successful else None
@@ -52,7 +70,8 @@ def record(username, source, status, *, successful=False, attempt=False):
     )), default="")
     health = _health(status)
 
-    def apply(state):
+    def apply(raw_state):
+        state = _ensure_state(raw_state)
         if stamp and stamp < state["stamps"].get(source, ""):
             return state
         if attempt and stamp == state["stamps"].get(source):
@@ -90,7 +109,7 @@ def record(username, source, status, *, successful=False, attempt=False):
                         if previous_item["due_ts"] != item["due_ts"]:
                             emit("deadline_changed", id=item_id, old_due_at=previous_item["due_ts"], due_at=item["due_ts"], **event_item)
                         if any(previous_item[key] != item[key] for key in ("title", "course", "description", "url")):
-                            emit("assignment_changed", id=item_id, **event_item)
+                            emit("assignment_changed", id=item_id, due_at=item["due_ts"], **event_item)
                     previous[item_id] = item
                     missing.pop(item_id, None)
                 # An empty feed is ambiguous, even when the transport reports success.
@@ -109,12 +128,80 @@ def record(username, source, status, *, successful=False, attempt=False):
     locked_json_update(_path(username), _empty(), apply)
 
 
+def record_local_state(username, source, raw_id, *, action=None, note=None, item_meta=None):
+    """Record user or Agent local status/note updates so polling PAs stay in sync."""
+    action_to_event = {
+        "complete": "assignment_completed",
+        "uncomplete": "assignment_reopened",
+        "hide": "assignment_ignored",
+        "unhide": "assignment_reopened",
+        "delete": "assignment_removed",
+    }
+    event_kind = action_to_event.get(action)
+    if not event_kind and note is None:
+        return
+    item_id = assignment_id(source, raw_id)
+    meta = item_meta if isinstance(item_meta, dict) else {}
+
+    def apply(raw_state):
+        state = _ensure_state(raw_state)
+        state["epoch"] = state["epoch"] or uuid4().hex
+        snap_item = (state["snapshots"].get(source) or {}).get("items", {}).get(item_id, {})
+        base = {
+            "id": item_id,
+            "title": meta.get("title") or snap_item.get("title"),
+            "course": meta.get("course") or snap_item.get("course"),
+            "due_at": meta.get("due_ts") if "due_ts" in meta else meta.get("due_at", snap_item.get("due_ts")),
+            "url": meta.get("url") or snap_item.get("url"),
+        }
+
+        def emit(kind, **extra):
+            state["sequence"] += 1
+            state["events"].append({
+                "seq": state["sequence"], "type": kind, "source": source,
+                "at": datetime.now(timezone.utc).isoformat(), **base, **extra,
+            })
+
+        if event_kind:
+            emit(event_kind, **({"note": note} if note is not None else {}))
+        elif note is not None:
+            emit("assignment_note_updated", note=note)
+        state["events"] = state["events"][-MAX_EVENTS:]
+        return state
+
+    locked_json_update(_path(username), _empty(), apply)
+
+
+def record_preferences_updated(username, changed_fields=None):
+    """Bump preferences version and emit a change event so polling PAs reload rules."""
+    fields = sorted(str(f) for f in (changed_fields or ()))
+
+    def apply(raw_state):
+        state = _ensure_state(raw_state)
+        state["epoch"] = state["epoch"] or uuid4().hex
+        state["preferences_version"] = int(state.get("preferences_version", 0)) + 1
+        state["sequence"] += 1
+        state["events"].append({
+            "seq": state["sequence"],
+            "type": "preferences_updated",
+            "source": "system",
+            "at": datetime.now(timezone.utc).isoformat(),
+            "preferences_version": state["preferences_version"],
+            "changed_fields": fields,
+        })
+        state["events"] = state["events"][-MAX_EVENTS:]
+        return state
+
+    return locked_json_update(_path(username), _empty(), apply)["preferences_version"]
+
+
 def clear_platform(username, source):
     path = _path(username)
     if not path.exists():
         return
 
-    def remove(state):
+    def remove(raw_state):
+        state = _ensure_state(raw_state)
         for field in ("snapshots", "health", "stamps"):
             state[field].pop(source, None)
         state["events"] = [event for event in state["events"] if event["source"] != source]
@@ -124,22 +211,26 @@ def clear_platform(username, source):
 
 
 def changes(username, cursor=None, limit=100):
-    state = read_json_file(_path(username), _empty())
+    state = _ensure_state(read_json_file(_path(username), _empty()))
     epoch = state["epoch"] or "initial"
     latest = state["sequence"]
+    prefs_ver = int(state.get("preferences_version", 0))
     current = f"{epoch}:{latest}"
     if cursor is None:
-        return {"cursor": current, "has_changes": False, "events": []}
+        return {"cursor": current, "has_changes": False, "has_more": False,
+                "preferences_version": prefs_ver, "events": []}
     prefix, _, number = cursor.partition(":")
     if prefix == "initial" and number == "0":
         prefix = epoch
     if prefix != epoch or not number.isascii() or not number.isdecimal() or len(number) > 18:
-        return {"cursor": current, "has_changes": False, "resync_required": True, "events": []}
+        return {"cursor": current, "has_changes": False, "has_more": False,
+                "resync_required": True, "preferences_version": prefs_ver, "events": []}
     position = int(number)
     oldest = state["events"][0]["seq"] if state["events"] else latest + 1
     if not oldest - 1 <= position <= latest:
-        return {"cursor": current, "has_changes": False, "resync_required": True, "events": []}
+        return {"cursor": current, "has_changes": False, "has_more": False,
+                "resync_required": True, "preferences_version": prefs_ver, "events": []}
     batch = [event for event in state["events"] if event["seq"] > position][:limit]
     returned = batch[-1]["seq"] if batch else latest
     return {"cursor": f"{epoch}:{returned}", "has_changes": bool(batch),
-            "has_more": returned < latest, "events": batch}
+            "has_more": returned < latest, "preferences_version": prefs_ver, "events": batch}

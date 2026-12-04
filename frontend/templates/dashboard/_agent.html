@@ -1,50 +1,108 @@
 <section class="dashboard-view dashboard-placeholder-view hidden" id="dashboard-view-agent" data-view-panel="agent">
   <div class="card console-manager-card business-manager-card agent-manager-card" id="agent-manager-card">
-    <div class="console-manager-heading business-manager-heading"><h1 id="agent-manager-title">Agent 接入</h1></div>
-    <div class="ui-card settings-summary-grid settings-progressive-layout">
-      <section class="ui-card-section settings-item" aria-labelledby="agent-preferences-heading">
-        <div class="settings-section-heading"><h2 id="agent-preferences-heading" class="ui-card__title">个人约定</h2></div>
-        <form id="agent-v2-preferences" class="settings-section-content project-modal-form">
-          <div class="action-date-fields">
-            <label class="ui-field ui-label">截止前提醒（分钟）<input class="ui-control" name="reminder_minutes" type="number" min="0" max="10080" required></label>
-            <label class="ui-field ui-label">每日简报<input class="ui-control" name="briefing_time" type="time" required></label>
-          </div>
-          <div class="action-date-fields">
-            <label class="ui-field ui-label">免打扰开始<input class="ui-control" name="quiet_start" type="time" required></label>
-            <label class="ui-field ui-label">免打扰结束<input class="ui-control" name="quiet_end" type="time" required></label>
-          </div>
-          <div id="agent-course-priorities"></div>
-          <label class="ui-field ui-label">个人习惯<textarea class="ui-control" name="habit" maxlength="500" rows="2"></textarea></label>
-          <label class="ui-field ui-label">Agent 权限
-            <select class="ui-control" name="mode">
-              <option value="read">只读</option>
-              <option value="collaborate">轻协作 · 可更新作业本地状态和备注</option>
-            </select>
-          </label>
-          <label class="ui-checkbox-label"><input class="ui-checkbox" type="checkbox" name="include_personal">同时读取我的待办、重复待办和个人日程</label>
-          <button class="ui-button ui-button--primary" type="submit">保存约定</button>
-          <p class="ui-feedback ui-feedback--neutral hidden" id="agent-preferences-feedback" role="status"></p>
-        </form>
-      </section>
-      <section class="ui-card-section settings-item" aria-labelledby="agent-connect-heading">
-        <div class="settings-section-heading"><h2 id="agent-connect-heading" class="ui-card__title">连接 Agent</h2></div>
-        <div class="settings-section-content project-modal-form">
-          <label class="ui-field ui-label">MCP 地址<input class="ui-control" id="agent-v2-url" readonly></label>
-          <div class="calendar-subscription-actions">
-            <button class="ui-button ui-button--primary" id="agent-token-create" type="button">生成连接口令</button>
-            <button class="ui-button ui-button--secondary" id="agent-token-copy" type="button" disabled>复制连接信息</button>
-          </div>
-          <label class="ui-field ui-label hidden" id="agent-token-plaintext-card">Token<input class="ui-control" id="agent-token-input" readonly autocomplete="off"></label>
-          <p class="ui-feedback ui-feedback--neutral" id="agent-token-status" role="status"></p>
-        </div>
-      </section>
-    </div>
-    <details class="ui-card-section settings-item">
-      <summary>旧版下载</summary>
-      <div class="calendar-subscription-actions">
-        <a class="ui-button ui-button--secondary" href="/api/agent/export/mcp-bundle.zip" download>旧版 MCP</a>
-        <a class="ui-button ui-button--secondary" href="/api/agent/export/skill-bundle.zip" download>旧版 Skill</a>
+    <div class="console-manager-heading business-manager-heading">
+      <div>
+        <h1 id="agent-manager-title">Agent 接入</h1>
+        <p class="agent-subtitle">把课表和作业连到你的 AI 助手，它会主动了解你的习惯并按时提醒你。</p>
       </div>
-    </details>
+    </div>
+
+    <div class="settings-summary-grid agent-simple-stack">
+      <!-- 核心一步：点一下就复制发给 AI -->
+      <section class="agent-hero-card" aria-labelledby="agent-connect-heading">
+        <div class="agent-hero-head">
+          <div>
+            <h2 id="agent-connect-heading" class="agent-hero-title">连接你的 AI 助手</h2>
+            <p class="agent-hero-desc">点击下方按钮后，直接粘贴到 Muse 等 AI 助手的聊天框发送即可，不用任何配置。</p>
+          </div>
+          <button class="ui-button ui-button--primary agent-hero-cta" id="agent-token-create" type="button">生成并复制，发给 AI</button>
+        </div>
+
+        <!-- 生成后的温和提示（不直接用满屏代码吓人） -->
+        <div class="agent-copied-banner hidden" id="agent-token-plaintext-card">
+          <div class="agent-copied-banner-main">
+            <div>
+              <strong class="agent-copied-title">连接口令已准备好</strong>
+              <p class="agent-copied-hint">直接去你的 AI 助手聊天框粘贴发送，它会自动问你重点课程和免打扰时间。</p>
+            </div>
+            <div class="agent-copied-actions">
+              <button class="ui-button ui-button--primary" id="agent-token-copy" type="button">再次复制</button>
+              <button class="ui-button ui-button--secondary" id="agent-token-hide" type="button">收起</button>
+            </div>
+          </div>
+
+          <details class="agent-quiet-disclosure">
+            <summary>查看要发送的完整内容或手动参数</summary>
+            <div class="agent-manual-params-body">
+              <textarea class="ui-control agent-connect-card-textarea" id="agent-connect-card-preview" rows="6" readonly></textarea>
+              <div class="action-date-fields">
+                <label class="ui-field ui-label">在线地址
+                  <input class="ui-control" id="agent-v2-url" readonly>
+                </label>
+                <label class="ui-field ui-label">专属密钥
+                  <input class="ui-control" id="agent-token-input" readonly autocomplete="off">
+                </label>
+              </div>
+              <input type="hidden" id="agent-v2-guide-url">
+            </div>
+          </details>
+        </div>
+
+        <!-- 更多设置：默认收起，不吓退普通同学 -->
+        <details class="agent-quiet-disclosure" id="agent-more-options">
+          <summary>自定义助手名称与权限（默认：仅查看课表与作业）</summary>
+          <div class="agent-more-options-body">
+            <div class="action-date-fields">
+              <label class="ui-field ui-label">给这个助手起个名字
+                <input class="ui-control" id="agent-token-name-input" type="text" maxlength="60" placeholder="例如：Muse、Dot、同济 DSH" value="Muse">
+              </label>
+              <label class="ui-field ui-label">允许 AI 做什么
+                <select class="ui-control" id="agent-token-mode-select">
+                  <option value="read" selected>仅查看课表与作业（推荐）</option>
+                  <option value="collaborate">允许按我要求标记完成或记备注</option>
+                </select>
+              </label>
+            </div>
+            <label class="ui-checkbox-label agent-personal-toggle">
+              <input class="ui-checkbox" type="checkbox" id="agent-include-personal">
+              <span>也让 AI 查看我在网页手记的个人待办和日程（只读，不修改）</span>
+            </label>
+            <p class="ui-feedback ui-feedback--neutral hidden" id="agent-preferences-feedback" role="status"></p>
+          </div>
+        </details>
+
+        <p class="agent-status-line hidden" id="agent-token-status" role="status"></p>
+      </section>
+
+      <!-- AI 记住的习惯（未同步时只占极轻的一行；同步后清爽展示） -->
+      <section class="agent-calm-card" aria-labelledby="agent-summary-heading">
+        <div class="agent-calm-card-header">
+          <div class="agent-calm-card-title-group">
+            <h3 id="agent-summary-heading" class="agent-calm-title">AI 记住的习惯</h3>
+            <span class="ui-tag ui-tag--neutral" id="agent-onboarded-badge">等待沟通</span>
+          </div>
+          <button class="ui-button ui-button--text hidden" id="agent-prefs-reset" type="button">让 AI 重新问我</button>
+        </div>
+        <div id="agent-synced-prefs-body" class="agent-synced-prefs-body"></div>
+      </section>
+
+      <!-- 已连接的助手（有连接时才显示） -->
+      <section class="agent-calm-card hidden" id="agent-tokens-list-container" aria-labelledby="agent-list-heading">
+        <div class="agent-calm-card-header">
+          <h3 id="agent-list-heading" class="agent-calm-title">已连接的助手</h3>
+          <span class="agent-field-help">可同时连多个，随时可断开</span>
+        </div>
+        <div id="agent-tokens-list" class="agent-tokens-list"></div>
+      </section>
+
+      <!-- 旧版下载：收在最底部，几乎隐形 -->
+      <details class="agent-footer-disclosure">
+        <summary>旧版电脑端下载</summary>
+        <div class="calendar-subscription-actions agent-download-row">
+          <a class="ui-button ui-button--secondary" href="/api/agent/export/mcp-bundle.zip" download>旧版 MCP 包 (.zip)</a>
+          <a class="ui-button ui-button--secondary" href="/api/agent/export/skill-bundle.zip" download>旧版 Skill 包 (.zip)</a>
+        </div>
+      </details>
+    </div>
   </div>
 </section>

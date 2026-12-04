@@ -172,15 +172,18 @@ def _create_token(username, name, scopes, expires_in_days, protocol):
         expires_at = (now + timedelta(days=expires_in_days)).isoformat()
 
 
+    if protocol == 2:
+        valid_scopes = ["read", "write"] if "write" in valid_scopes else ["read"]
+
     token_id = f"cda_tok_{secrets.token_hex(6)}"
     token_entry = {
         "id": token_id,
-        "name": (name or "").strip() or "Agent Token",
+        "name": (name or "").strip() or ("AI 助手连接" if protocol == 2 else "Agent Token"),
         "token_hash": thash,
         "account_id": account_id,
         "created_at": now_iso,
         "expires_at": expires_at,
-        "scopes": ["read"] if protocol == 2 else valid_scopes,
+        "scopes": valid_scopes,
         **({"protocol": 2, "verified_at": None} if protocol == 2 else {}),
         "last_used_at": None,
         "revoked": False,
@@ -191,14 +194,7 @@ def _create_token(username, name, scopes, expires_in_days, protocol):
     def add_token(data):
         normalized = _normalize_tokens_data(data, username)
         tokens = normalized.get("tokens", [])
-        if protocol == 1 and normalized["v2_cutover"]:
-            raise ValueError("该账户已切换到 Agent v2")
-        if protocol == 2:
-            for item in tokens:
-                if item.get("protocol") == 2 and not item.get("verified_at") and not item.get("revoked"):
-                    item["revoked"] = True
-                    superseded.append(item["token_hash"])
-        elif sum(not t.get("revoked") and (not t.get("expires_at") or str(t["expires_at"]) > now_iso) for t in tokens) >= 20:
+        if sum(not t.get("revoked") and (not t.get("expires_at") or str(t["expires_at"]) > now_iso) for t in tokens) >= 20:
             raise ValueError("有效 Agent Token 最多 20 个，请先撤销不用的凭据")
         tokens.insert(0, token_entry)
         tokens = [t for t in tokens if not t.get('revoked')] + [t for t in tokens if t.get('revoked')][:100]
@@ -216,8 +212,7 @@ def _create_token(username, name, scopes, expires_in_days, protocol):
 
 
 def verify_v2_token(username, token_id):
-    """Commit the cutover after the client successfully calls a read tool."""
-    removed = []
+    """Mark a v2 token as verified on its first successful read without revoking other connections."""
     verified = False
 
     def verify(data):
@@ -232,16 +227,10 @@ def verify_v2_token(username, token_id):
         if candidate.get("verified_at"):
             return normalized
         candidate["verified_at"] = datetime.now(CST).isoformat()
-        normalized["v2_cutover"] = True
-        for item in tokens:
-            if item is not candidate and not item.get("revoked"):
-                item["revoked"] = True
-                removed.append(item["token_hash"])
         return _normalize_tokens_data(normalized, username)
 
     with auth.account_operation(username):
         locked_json_update(_token_file(username), {}, verify)
-        _update_index_remove(removed)
     return verified
 
 

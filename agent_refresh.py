@@ -13,27 +13,77 @@ import tongji_oj_client
 
 logger = logging.getLogger(__name__)
 REFRESH_INTERVAL = timedelta(minutes=15)
+MANUAL_REFRESH_COOLDOWN = timedelta(minutes=5)
 
 
-def _refresh(username, now):
-    if not any(token["protocol"] == 2 and not token["is_expired"] for token in agent_auth.get_token_info(username)["tokens"]):
-        return
-    starters = {
+def _starters():
+    return {
         "canvas": canvas_auth.start_background_refresh,
         "haoke": haoke_client.start_background_refresh,
         "zhixuemeng": lambda name: platform_http.start_refresh(name, "zhixuemeng"),
         "ketangpai": lambda name: platform_http.start_refresh(name, "ketangpai"),
         "tongjioj": tongji_oj_client.start_background_refresh,
     }
+
+
+def _parse_iso(raw):
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw)
+        return dt.replace(tzinfo=platform_sync.CST) if dt.tzinfo is None else dt.astimezone(platform_sync.CST)
+    except (ValueError, TypeError):
+        return None
+
+
+def _refresh(username, now):
+    if not any(token["protocol"] == 2 and not token["is_expired"] for token in agent_auth.get_token_info(username)["tokens"]):
+        return
     states = platform_sync.load(username)["platforms"]
-    for platform, start in starters.items():
+    for platform, start in _starters().items():
         state = states[platform]
         if state["connection_state"] in {"disconnected", "needs_reauth"}:
             continue
         # Existing clients check whether platform credentials are configured.
-        attempted = state["last_attempt_at"]
-        if not attempted or now - datetime.fromisoformat(attempted) >= REFRESH_INTERVAL:
+        attempted = _parse_iso(state["last_attempt_at"])
+        if not attempted or now - attempted >= REFRESH_INTERVAL:
             start(username)
+
+
+def request_refresh(username, sources=None, cooldown=MANUAL_REFRESH_COOLDOWN):
+    """Trigger bounded background refresh for connected HTTP platforms with cooldown protection."""
+    now = datetime.now(platform_sync.CST)
+    starters = _starters()
+    states = platform_sync.load(username)["platforms"]
+    requested = list(sources) if sources else list(platform_sync.PLATFORMS)
+    triggered = []
+    skipped_cooldown = []
+    offline_or_unconfigured = []
+    worker_managed = []
+    for platform in requested:
+        if platform not in platform_sync.PLATFORMS:
+            continue
+        state = states[platform]
+        if platform not in starters:
+            worker_managed.append(platform)
+            continue
+        if state["connection_state"] in {"unconfigured", "disconnected", "needs_reauth"}:
+            offline_or_unconfigured.append(platform)
+            continue
+        attempted = _parse_iso(state["last_attempt_at"])
+        if attempted and now - attempted < cooldown:
+            skipped_cooldown.append(platform)
+            continue
+        if starters[platform](username):
+            triggered.append(platform)
+        else:
+            offline_or_unconfigured.append(platform)
+    return {
+        "triggered": triggered,
+        "skipped_cooldown": skipped_cooldown,
+        "offline_or_unconfigured": offline_or_unconfigured,
+        "worker_managed": worker_managed,
+    }
 
 
 def start():

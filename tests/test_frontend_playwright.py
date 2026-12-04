@@ -1475,28 +1475,55 @@ def test_frontend_agent_v2_preferences_and_cutover_status(live_app, browser):
     register_dashboard_user(page, live_app, "agentv2user")
     page.locator('[data-dashboard-view="agent"]').click()
     expect(page.locator("#dashboard-view-agent").get_by_role("heading", name="Agent 接入")).to_be_visible()
-    expect(page.locator('#agent-v2-url')).to_have_value(live_app + "/mcp")
     expect(page.locator("#agent-token-plaintext-card")).to_be_hidden()
-    expect(page.locator("#agent-token-copy")).to_be_disabled()
-    form = page.locator("#agent-v2-preferences")
-    form.locator('[name="mode"]').select_option("collaborate")
-    form.locator('[name="include_personal"]').check()
-    form.get_by_role("button", name="保存约定").click()
-    expect(page.locator("#agent-preferences-feedback")).to_have_text("已保存")
+    expect(page.locator("#agent-onboarded-badge")).to_have_text("等待沟通")
+
+    # Open optional custom name/permission drawer
+    page.locator("#agent-more-options summary").click()
+    page.locator("#agent-include-personal").check()
+    expect(page.locator("#agent-preferences-feedback")).to_contain_text("已开启")
+    page.locator("#agent-token-name-input").fill("Muse")
+    page.locator("#agent-token-mode-select").select_option("collaborate")
+
     page.locator("#agent-token-create").click()
-    token_input = page.locator("#agent-token-input")
-    expect(token_input).to_be_visible()
-    expect(token_input).to_have_value(re.compile(r"^cda_"))
-    token = token_input.input_value()
-    expect(page.locator("#agent-token-status")).to_contain_text("等待客户端首次成功读取")
-    response = page.request.post(live_app + "/api/agent/v2/tools/get_overview",
-                                 headers={"Authorization": f"Bearer {token}"}, data={})
-    assert response.ok and response.json()["preferences"]["include_personal"]
+    expect(page.locator("#agent-token-plaintext-card")).to_be_visible()
+    expect(page.locator("#agent-tokens-list")).to_contain_text("Muse")
+    expect(page.locator("#agent-tokens-list")).to_contain_text("可标完成")
+    expect(page.locator("#agent-tokens-list")).to_contain_text("等待发给 AI")
+
+    # Technical details stay folded until clicked
+    page.locator("#agent-token-plaintext-card details summary").click()
+    expect(page.locator("#agent-connect-card-preview")).to_have_value(re.compile(r"/api/agent/v2/guide"))
+    token = page.locator("#agent-token-input").input_value()
+    assert token.startswith("cda_")
+
+    # Simulate Muse completing conversational onboarding and backing up preferences to cloud
+    saved = page.request.post(
+        live_app + "/api/agent/v2/tools/save_preferences",
+        headers={"Authorization": f"Bearer {token}"},
+        data={
+            "reminder_minutes": 1440,
+            "poll_interval_minutes": 15,
+            "notify_channels": "主聊 + Bark",
+            "course_priorities": {"电路理论": "high"},
+            "habit": "周末集中写实验报告",
+        },
+    )
+    assert saved.ok
+
     page.reload()
     page.locator('[data-dashboard-view="agent"]').click()
-    expect(page.locator("#agent-token-status")).to_contain_text("新版连接已验证")
+    expect(page.locator("#agent-tokens-list")).to_contain_text("已连接")
     expect(page.locator("#agent-token-plaintext-card")).to_be_hidden()
-    expect(form.locator('[name="mode"]')).to_have_value("collaborate")
+    expect(page.locator("#agent-onboarded-badge")).to_have_text("已同步")
+    expect(page.locator("#agent-synced-prefs-body")).to_contain_text("每 15 分钟看一眼")
+    expect(page.locator("#agent-synced-prefs-body")).to_contain_text("主聊 + Bark")
+    expect(page.locator("#agent-synced-prefs-body")).to_contain_text("电路理论")
+
+    page.locator("#agent-prefs-reset").click()
+    expect(page.locator("#agent-onboarded-badge")).to_have_text("等待沟通")
+    page.locator("#agent-more-options summary").click()
+    expect(page.locator("#agent-include-personal")).to_be_checked()
     page.close()
 
 
@@ -1504,11 +1531,12 @@ def test_frontend_agent_v2_cancel_pending_token(live_app, browser):
     page = browser.new_page(viewport={"width": 390, "height": 900})
     register_dashboard_user(page, live_app, "agentrrotate")
     page.evaluate("switchDashboardView('agent')")
-    expect(page.locator("#agent-v2-url")).to_have_value(live_app + "/mcp")
     page.locator("#agent-token-create").click()
-    expect(page.locator("#agent-token-input")).to_have_value(re.compile(r"^cda_"))
+    expect(page.locator("#agent-token-plaintext-card")).to_be_visible()
+    page.locator("#agent-token-plaintext-card details summary").click()
     token = page.locator("#agent-token-input").input_value()
-    page.get_by_role("button", name="撤销待验证口令").click()
+    assert token.startswith("cda_")
+    page.locator("#agent-tokens-list").get_by_role("button", name="断开").click()
     expect(page.locator("#agent-token-plaintext-card")).to_be_hidden()
     response = page.request.post(live_app + "/api/agent/v2/tools/get_overview",
                                  headers={"Authorization": f"Bearer {token}"}, data={})
