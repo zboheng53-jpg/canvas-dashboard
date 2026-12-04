@@ -270,8 +270,8 @@ button:focus-visible, a:focus-visible, [role="button"]:focus-visible { outline: 
   }
 }
 
-/* 中窄桌面 (1141px–1280px)：紧凑侧栏与右栏，保持 100vh 桌面体验 */
-@media (min-width: 1141px) and (max-width: 1280px) {
+/* 中窄桌面 (1141px–1279px)：紧凑侧栏与右栏，保持 100vh 桌面体验；1280px 保持标准 240/320 布局 */
+@media (min-width: 1141px) and (max-width: 1279px) {
   .dashboard-shell {
     padding: 0 16px 0 0;
   }
@@ -2384,7 +2384,7 @@ html[data-sidebar-collapsed="1"] .academic-sidebar .sidebar-privacy-link {
 .project-group-card,
 .project-task-group {
   border: 1px solid var(--ds-line, #e6e8ec) !important;
-  border-radius: 12px !important;
+  border-radius: var(--ds-radius, 10px) !important;
   margin-bottom: 12px !important;
   background: var(--color-surface-elevated) !important;
   box-shadow: var(--shadow-card) !important;
