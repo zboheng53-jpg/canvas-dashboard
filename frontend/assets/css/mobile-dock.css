@@ -167,12 +167,19 @@
   /* ─── Compact 3-Column KPI Grid ──────────────────────────────────── */
   #dashboard-kpis {
     display: grid !important;
-    grid-template-columns: repeat(3, 1fr) !important;
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
     gap: 8px !important;
     margin-bottom: 12px !important;
   }
 
   #dashboard-kpis .kpi {
+    display: flex !important;
+    flex-direction: column !important;
+    align-items: center !important;
+    justify-content: center !important;
+    gap: 2px !important;
+    min-width: 0 !important;
+    overflow: hidden !important;
     background: var(--color-surface-elevated, var(--surface)) !important;
     border: 1px solid var(--color-border) !important;
     border-radius: 12px !important;
@@ -194,6 +201,9 @@
     color: var(--color-text-secondary) !important;
     margin-bottom: 2px !important;
     white-space: nowrap !important;
+    max-width: 100% !important;
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
   }
 
   #dashboard-kpis .k-value {
@@ -210,6 +220,7 @@
     color: var(--color-success) !important;
     margin-top: 2px !important;
     white-space: nowrap !important;
+    max-width: 100% !important;
     overflow: hidden !important;
     text-overflow: ellipsis !important;
   }
@@ -440,10 +451,11 @@
   .todo-row .item-due {
     grid-area: due;
     justify-self: end;
-    padding: 0;
+    box-sizing: border-box;
+    padding: 0 7px;
     margin: 0;
     border: 0;
-    border-radius: 0;
+    border-radius: var(--radius-pill);
     min-width: 0;
     max-width: 100%;
     white-space: nowrap;
