@@ -101,12 +101,19 @@ def test_custom_todo_delete_confirmation_flow(live_app, browser):
 def test_collapsible_groups_and_counts(live_app, browser, test_now):
     """UI-05: Verify in-place collapsible todo groups, aria-expanded, and group count badges."""
     page = browser.new_page(viewport={"width": 1280, "height": 800})
-    register_user(page, live_app, "grp_collapse")
+    agenda_url = re.compile(r"/api/agenda\?")
+    with page.expect_response(agenda_url):
+        register_user(page, live_app, "grp_collapse")
+    page.wait_for_function("() => workspaceTodayData !== null")
+    previous_agenda = page.evaluate_handle("workspaceTodayData")
+    held_agenda = []
+    page.route(agenda_url, lambda route: held_agenda.append(route))
 
     # Add items
     page.fill("#new-todo-input", "今天待办测试")
     page.fill("#new-todo-due", test_now.date().isoformat())
-    page.click("#btn-add-todo")
+    with page.expect_request(agenda_url):
+        page.click("#btn-add-todo")
     today_row = page.locator(".todo-row", has_text="今天待办测试")
     expect(today_row).to_be_visible()
 
@@ -129,6 +136,12 @@ def test_collapsible_groups_and_counts(live_app, browser, test_now):
     today_group_head.click()
     expect(today_group_head).to_have_attribute("aria-expanded", "true")
     expect(today_items).to_be_visible()
+    assert page.evaluate("el => el.isConnected", row_handle) is True
+
+    # The agenda refresh caused by adding the item is independent of the todo list.
+    assert len(held_agenda) == 1
+    held_agenda[0].continue_()
+    page.wait_for_function("previous => workspaceTodayData !== previous", arg=previous_agenda)
     assert page.evaluate("el => el.isConnected", row_handle) is True
     page.close()
 
