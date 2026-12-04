@@ -78,6 +78,16 @@ GitHub Actions 的 runner 需要能连服务器的 22 端口。如果服务器�
 3. `main` 上的同一次运行先跑完整测试，通过后部署该提交。开始部署时工作流会核对 `main` 最新提交，避免重跑旧工作流覆盖生产版本。
 4. PR 的合并记录显示合并者，Actions 的 `Deploy` job 显示运行日志和最终 release 状态。
 
+### 所有者发起的 PR 免审
+
+配置完成后，`zboheng53-jpg` 可以在 **Actions → Merge owner's pull request → Run workflow** 选择 `main` 并填入自己发起的 PR 编号。先等 `Full regression` 通过。工作流通过 GitHub 返回的作者账号 ID 判断资格，并向合并 API 传入当时的 PR head SHA。协作者发起的 PR 继续按上面的流程审批。
+
+1. 创建一个私有 GitHub App，关闭 Webhook，仓库权限授予 **Contents: Read and write**。只将它安装到 `canvas-dashboard`。
+2. 创建 `owner-pr-merge` Actions 环境，在 **Selected branches and tags** 里仅允许 **Branch** `main`。在该环境中设置变量 `OWNER_PR_MERGE_APP_CLIENT_ID` 和私钥 secret `OWNER_PR_MERGE_APP_PRIVATE_KEY`。
+3. 创建一个针对 `main` 的启用状态 ruleset，要求 PR、至少一次批准、新提交使旧批准失效、代码所有者审核。只将这个 App 加入绕过列表，选择 **For pull requests only**。
+4. 确认审批 ruleset 生效后，在原有 `main` 分支保护中取消审批人数和代码所有者审核要求，由 ruleset 接管审批。原有保护仍要求 PR 和 `Full regression`，继续禁止绕过、强制推送和删除。
+5. 在合并前分别验证所有者 PR 和协作者 PR 的合并提示。检查所有者 PR 在 `Full regression` 未通过时仍被拦截，协作者 PR 在零批准时仍无法合并。
+
 ## 回滚
 
 - **一键回滚到上一个 release**：Actions → *Roll back production* → Run workflow（留空）。

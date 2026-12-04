@@ -1,0 +1,78 @@
+name: Merge owner's pull request
+
+on:
+  workflow_dispatch:
+    inputs:
+      pull_request_number:
+        description: Pull request number targeting main
+        required: true
+        type: string
+
+permissions:
+  pull-requests: read
+
+jobs:
+  merge:
+    if: >-
+      github.repository == 'zboheng53-jpg/canvas-dashboard' &&
+      github.ref == 'refs/heads/main' && github.actor_id == '279624007' &&
+      github.triggering_actor == github.actor
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: owner-pr-merge
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PR_NUMBER: ${{ inputs.pull_request_number }}
+      OWNER_ID: '279624007'
+    steps:
+      - name: Verify PR author and target
+        id: pull
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:PR_NUMBER -cnotmatch '\A[1-9][0-9]*\z') {
+            throw 'Enter a positive PR number.'
+          }
+          $pull = gh api "repos/$env:GITHUB_REPOSITORY/pulls/$env:PR_NUMBER" | ConvertFrom-Json
+          if ($pull.user.id -ne [long]$env:OWNER_ID -or
+              $pull.base.repo.full_name -ne $env:GITHUB_REPOSITORY -or
+              $pull.base.ref -cne 'main' -or $pull.state -ne 'open' -or $pull.draft -ne $false -or
+              $pull.head.sha -cnotmatch '\A[0-9a-f]{40}\z') {
+            throw 'Only open, ready-for-review PRs targeting main and authored by the owner qualify.'
+          }
+          "head=$($pull.head.sha)" >> $env:GITHUB_OUTPUT
+
+      - name: Create repository-scoped GitHub App token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        with:
+          client-id: ${{ vars.OWNER_PR_MERGE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.OWNER_PR_MERGE_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Merge through GitHub branch rules
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          EXPECTED_HEAD: ${{ steps.pull.outputs.head }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $endpoint = "repos/$env:GITHUB_REPOSITORY/pulls/$env:PR_NUMBER/merge-async"
+          $version = 'X-GitHub-Api-Version: 2026-03-10'
+          $result = gh api --method PUT -H $version $endpoint `
+            -f "sha=$env:EXPECTED_HEAD" -f merge_method=merge -f merge_action=direct_merge `
+            -F bypass_rules=true | ConvertFrom-Json
+          for ($attempt = 0; $attempt -lt 12 -and $result.status -eq 'pending'; $attempt++) {
+            $requestId = [guid]$result.details.uuid
+            Start-Sleep -Seconds 5
+            $result = gh api -H $version "$endpoint/$requestId" | ConvertFrom-Json
+          }
+          if ($result.status -eq 'pending') {
+            throw 'GitHub has not confirmed the merge. Check the PR before retrying.'
+          }
+          if ($result.status -ne 'merged') {
+            throw "GitHub did not merge the PR ($($result.status)). $($result.details.message)"
+          }
+          Write-Output "Merged as $($result.details.sha)"
