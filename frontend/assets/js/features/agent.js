@@ -1,4 +1,4 @@
-/* Agent v2: calm one-click connection experience with hidden technical details. */
+/* Agent v2: two-column calm workspace with visible name/permission controls, auto-expanded prompt, and secret copy. */
 (() => {
   const manager = document.getElementById('agent-manager-card');
   if (!manager) return;
@@ -9,14 +9,16 @@
   const tokenField = document.getElementById('agent-token-input');
   const cardPreview = document.getElementById('agent-connect-card-preview');
   const tokenCard = document.getElementById('agent-token-plaintext-card');
+  const connectDetails = document.getElementById('agent-connect-details');
   const status = document.getElementById('agent-token-status');
   const copyBtn = document.getElementById('agent-token-copy');
+  const copySecretBtn = document.getElementById('agent-token-copy-secret');
+  const copyUrlBtn = document.getElementById('agent-url-copy');
   const hideBtn = document.getElementById('agent-token-hide');
   const createBtn = document.getElementById('agent-token-create');
   const nameInput = document.getElementById('agent-token-name-input');
   const modeSelect = document.getElementById('agent-token-mode-select');
   const feedback = document.getElementById('agent-preferences-feedback');
-  const tokensContainer = document.getElementById('agent-tokens-list-container');
   const tokensList = document.getElementById('agent-tokens-list');
   const onboardedBadge = document.getElementById('agent-onboarded-badge');
   const resetPrefsBtn = document.getElementById('agent-prefs-reset');
@@ -56,6 +58,28 @@
     }
     status.textContent = msg;
     status.classList.remove('hidden');
+  }
+
+  function flashButtonLabel(button, copiedText) {
+    if (!button) return;
+    if (!button.dataset.defaultLabel) {
+      button.dataset.defaultLabel = button.textContent;
+    }
+    button.textContent = copiedText;
+    window.clearTimeout(button._copyResetTimer);
+    button._copyResetTimer = window.setTimeout(() => {
+      button.textContent = button.dataset.defaultLabel || button.textContent;
+    }, 1800);
+  }
+
+  async function writeClipboard(value) {
+    if (!value) return false;
+    try {
+      await navigator.clipboard.writeText(value);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   function renderSyncedPrefs(prefs) {
@@ -109,10 +133,12 @@
   function renderTokens(tokens) {
     tokensList.replaceChildren();
     if (!tokens || !tokens.length) {
-      tokensContainer.classList.add('hidden');
+      const empty = document.createElement('p');
+      empty.className = 'agent-calm-empty';
+      empty.textContent = '还没有已创建的 AI 链接。在左侧点「生成并复制，发给 AI」，就会在这里看到并管理每个助手。';
+      tokensList.append(empty);
       return;
     }
-    tokensContainer.classList.remove('hidden');
 
     for (const token of tokens) {
       const item = document.createElement('div');
@@ -180,23 +206,21 @@
   function clearPlaintext() {
     if (tokenField) tokenField.value = '';
     if (cardPreview) cardPreview.value = '';
+    if (connectDetails) connectDetails.open = false;
     tokenCard.classList.add('hidden');
   }
 
   async function copyConnectCard(silent = false) {
     if (!cardPreview.value) return false;
-    try {
-      await navigator.clipboard.writeText(cardPreview.value);
-      if (!silent) {
-        window.uiToast?.show('已复制，直接粘贴发给你的 AI 助手即可', {tone: 'success'});
-      }
-      return true;
-    } catch {
-      if (!silent) {
-        window.uiToast?.show('请点开下方“查看完整内容”手动复制', {tone: 'info'});
-      }
-      return false;
+    const copied = await writeClipboard(cardPreview.value);
+    if (connectDetails) connectDetails.open = true;
+    if (!silent) {
+      window.uiToast?.show(
+        copied ? '已复制，直接粘贴发给你的 AI 助手即可' : '提示词已展开，请从下方框内手动全选复制',
+        {tone: copied ? 'success' : 'info'},
+      );
     }
+    return copied;
   }
 
   window.loadAgentSettings = async () => {
@@ -253,7 +277,7 @@
       const copied = await copyConnectCard(true);
       await window.loadAgentSettings();
       window.uiToast?.show(
-        copied ? '已生成并复制！直接粘贴发给你的 AI 助手即可' : '已生成，点“再次复制”发给你的 AI 助手即可',
+        copied ? '已生成并复制，提示词与密钥已展开' : '已生成，可直接从下方复制提示词或密钥',
         {tone: 'success'},
       );
     } catch (error) {
@@ -264,5 +288,32 @@
   });
 
   copyBtn?.addEventListener('click', () => copyConnectCard(false));
+
+  copySecretBtn?.addEventListener('click', async () => {
+    if (!tokenField?.value) return;
+    const copied = await writeClipboard(tokenField.value);
+    if (copied) {
+      flashButtonLabel(copySecretBtn, '已复制');
+      window.uiToast?.show('专属密钥已复制，可粘进 AI 连接器安全页', {tone: 'success'});
+    } else {
+      tokenField.focus();
+      tokenField.select();
+      window.uiToast?.show('请按 Ctrl+C 复制选中的专属密钥', {tone: 'info'});
+    }
+  });
+
+  copyUrlBtn?.addEventListener('click', async () => {
+    if (!address?.value) return;
+    const copied = await writeClipboard(address.value);
+    if (copied) {
+      flashButtonLabel(copyUrlBtn, '已复制');
+      window.uiToast?.show('在线地址已复制', {tone: 'success'});
+    } else {
+      address.focus();
+      address.select();
+      window.uiToast?.show('请按 Ctrl+C 复制选中的在线地址', {tone: 'info'});
+    }
+  });
+
   hideBtn?.addEventListener('click', clearPlaintext);
 })();

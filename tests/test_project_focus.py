@@ -2,13 +2,11 @@ from services import workspace as workspace_service
 import web_common
 """Project focus and reversible cleanup share the production stores and API."""
 from datetime import timedelta
-from unittest.mock import Mock
 import json
 import pytest
 import app as dashboard
 import project_store
 import schedule_store
-import agent_mcp
 from test_action_workspace import workspace, create_project
 
 
@@ -94,40 +92,3 @@ def test_task_reorder_and_delete(workspace):
     assert c.delete(f"/api/projects/{p['id']}", headers=h).status_code == 200
     assert project_store.load_projects("alice") == []
     assert project_store.load_projects("bob", include_deleted=True) == []
-
-
-def test_mcp_projects_preserve_context_and_management_versions():
-    client = Mock()
-    full = {"ok":True,"projects":[{"id":1,"updated_at":"v1","tasks":[{"id":2,"updated_at":"v2"}]}]}
-    client.request.return_value = full
-    assert json.loads(agent_mcp.handle_tool_call(client,"get_projects",{})) == full
-    agent_mcp.handle_tool_call(client,"manage_project_record",{"project_id":1,"task_id":2,"operation":"delete","expected_updated_at":"v2"})
-    client.request.assert_called_with("/api/agent/v1/projects/1/tasks/2/delete",method="POST",data={"expected_updated_at":"v2"})
-
-
-def test_exported_rules_match_and_agent_auth_is_required(workspace):
-    import io
-    import zipfile
-    import agent_auth
-    c, h = workspace
-    for endpoint in ("/api/agent/v1/actions/focus", "/api/agent/v1/projects/trash"):
-        assert c.get(endpoint).status_code == 401
-    token = agent_auth.create_token("alice", scopes=["read", "write", "delete"])
-    auth = {"Authorization": f"Bearer {token}"}
-    assert c.get("/api/agent/v1/actions/focus", headers=auth).status_code == 200
-    p = create_project(c,h)
-    a = task(p)
-    # Explicit multi-step requests remain possible: there is no server-side quota.
-    assert c.post(f"/api/agent/v1/projects/{p['id']}/tasks",json={"name":"另一条明确行动","request_id":"explicit-second"},headers=auth).status_code == 201
-    assert c.post(f"/api/agent/v1/projects/{p['id']}/tasks/{a['id']}/delete",json={"expected_updated_at":a["updated_at"]},headers=auth).status_code == 200
-    assert c.get("/api/agent/v1/projects/trash",headers=auth).get_json()["tasks"] == []
-    assert a["id"] not in [t["id"] for t in project_store.load_projects("alice")[0]["tasks"]]
-    bundle = c.get("/api/agent/export/skill-bundle.zip")
-    with zipfile.ZipFile(io.BytesIO(bundle.data)) as z:
-        skill = z.read("SKILL.md").decode("utf-8")
-    assert agent_mcp.WRITING_RULES in skill
-    # The installed MCP's initialize response must use the same rules; source bundle is inspectable.
-    bundle = c.get("/api/agent/export/mcp-bundle.zip")
-    with zipfile.ZipFile(io.BytesIO(bundle.data)) as z:
-        source = next(z.read(n).decode("utf-8") for n in z.namelist() if n.endswith("canvas_mcp.py"))
-    assert "get_project_focus" in source and "manage_project_record" in source

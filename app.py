@@ -5,7 +5,6 @@ import auth
 import capacity_guard
 import dashboard_preferences
 import hmac
-import io
 import json
 import ketangpai_client
 import logging
@@ -26,10 +25,8 @@ import tongji_oj_client
 import zhihuishu_login_sessions
 import zhihuishu_store
 import zhihuishu_worker
-import zipfile
 from static_assets import load_manifest
 from action_contract import ActionConflictError, ActionValidationError
-from agent_mcp import WRITING_RULES
 from canvas_auth import (
     cached_items as canvas_cached_items,
     delete_expired_hidden as delete_canvas_expired_hidden,
@@ -79,7 +76,7 @@ from ketangpai_client import (
 from login_capacity import LoginCapacityError
 from pathlib import Path
 from platform_state import VALID_STATE_ACTIONS, build_platform_todos_response
-from routes.agent import bp as agent_bp
+from routes.agent_v2 import bp as agent_v2_bp
 from routes.planning import bp as planning_bp
 from services.academic import _check_today_holiday, get_term_info
 from services.workspace import CALENDAR_CATEGORIES, CATEGORY_ALIASES, _calendar_items, _parse_calendar_due
@@ -227,8 +224,6 @@ _LOGIN_EXEMPT_ENDPOINTS = {
     "site_password_reset_page",
     "api_auth_password_reset",
     "static",
-    "api_skill_readme",
-    "api_skill_file",
 }
 
 _CSRF_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
@@ -525,7 +520,7 @@ def _clear_json_file(path: Path) -> None:
 def _require_login():
     if request.endpoint in _LOGIN_EXEMPT_ENDPOINTS or request.endpoint is None:
         return
-    if request.path.startswith(("/api/agent/v1/", "/api/agent/v2/")) or request.path == "/mcp":
+    if request.path.startswith("/api/agent/v2/") or request.path == "/mcp":
         return
     username = session.get("username")
     if not username:
@@ -592,7 +587,7 @@ def _release_account_operation(error=None):
 def _protect_csrf():
     if request.method not in _CSRF_METHODS:
         return
-    if request.path.startswith(("/api/agent/v1/", "/api/agent/v2/")) or request.path == "/mcp":
+    if request.path.startswith("/api/agent/v2/") or request.path == "/mcp":
         return
     expected = session.get(_CSRF_SESSION_KEY)
     supplied = request.headers.get(_CSRF_HEADER, "")
@@ -2002,223 +1997,7 @@ def api_term():
 # ---- Holiday Detection (from 1.tongji.edu.cn workbench API) ----
 
 
-# ---- Agent Integration (MCP & Agent Skills) ----
-
-
-@app.route("/api/agent/token", methods=["GET"])
-def api_agent_token_info():
-    username = session["username"]
-    return jsonify({"ok": True, **agent_auth.get_token_info(username)})
-
-
-@app.route("/api/agent/token", methods=["POST"])
-def api_agent_token_create():
-    username = session["username"]
-    if agent_auth.get_token_info(username)["v2_cutover"]:
-        return api_error("legacy_agent_retired", "请从 Agent 接入页生成新版连接口令", 410)
-    data = read_json_request() or {}
-    name = str(data.get("name", "")).strip()
-    scopes = data.get("scopes")
-    expires_in_days = data.get("expires_in_days")
-    if len(name) > 80 or (scopes is not None and (not isinstance(scopes, list) or not scopes or any(scope not in agent_auth.VALID_SCOPES for scope in scopes))):
-        return invalid_request_response()
-    if expires_in_days is not None and (isinstance(expires_in_days, bool) or not isinstance(expires_in_days, int) or not 1 <= expires_in_days <= 3650):
-        return invalid_request_response()
-    try:
-        token = agent_auth.create_token(username, name=name, scopes=scopes, expires_in_days=expires_in_days)
-    except ValueError as exc:
-        return api_error('token_limit', str(exc), 400)
-    return jsonify({"ok": True, "token": token, **agent_auth.get_token_info(username)})
-
-
-@app.route("/api/agent/token", methods=["DELETE"])
-def api_agent_token_revoke():
-    username = session["username"]
-    data = read_json_request() or {}
-    token_id = request.args.get("token_id") or data.get("token_id")
-    revoked = agent_auth.revoke_token(username, token_id=token_id)
-    return jsonify({"ok": True, "revoked": revoked, **agent_auth.get_token_info(username)})
-
-
-
-@app.route("/api/agent/export/mcp-script")
-def api_agent_export_mcp_script():
-    mcp_path = Path(__file__).parent / "agent_mcp.py"
-    if not mcp_path.exists():
-        abort(404)
-    content = mcp_path.read_text(encoding="utf-8")
-    response = app.response_class(content, mimetype="text/x-python; charset=utf-8")
-    response.headers["Content-Disposition"] = "attachment; filename=canvas_mcp.py"
-    return response
-
-
-@app.route("/api/agent/export/mcp-bundle.zip")
-def api_agent_export_mcp_bundle():
-    mcp_path = Path(__file__).parent / "agent_mcp.py"
-    if not mcp_path.exists():
-        abort(404)
-    mcp_code = mcp_path.read_text(encoding="utf-8")
-    base_url = _get_external_base_url()
-
-    claude_config = {
-        "mcpServers": {
-            "canvas-dashboard": {
-                "command": "python",
-                "args": ["canvas_mcp.py"],
-                "env": {
-                    "CANVAS_DASHBOARD_URL": base_url,
-                    "CANVAS_DASHBOARD_TOKEN": "YOUR_TOKEN_HERE",
-                },
-            }
-        }
-    }
-    cursor_config = {
-        "mcpServers": {
-            "canvas-dashboard": {
-                "command": "python",
-                "args": ["canvas_mcp.py"],
-                "env": {
-                    "CANVAS_DASHBOARD_URL": base_url,
-                    "CANVAS_DASHBOARD_TOKEN": "YOUR_TOKEN_HERE",
-                },
-            }
-        }
-    }
-    readme_content = f"""# Canvas Dashboard MCP 接入包
-
-此压缩包内含将 Canvas Dashboard 连接至 Claude Desktop、Cursor、Cline、Windsurf 等 AI 助手的完整配置与脚本。
-
-## 快速接入步骤（以 Claude Desktop 为例）
-
-1. 将 `canvas_mcp.py` 复制到一个固定路径（例如 `C:\\Users\\<用户名>\\canvas_mcp.py` 或 `~/canvas_mcp.py`）。
-   - 注意：若客户端未在解压目录下运行，请将 `claude_desktop_config.json` 或 `cursor_mcp.json` 中 `args` 里的 `canvas_mcp.py` 改为上述绝对路径。
-2. 在 Canvas Dashboard 网页中生成你的专属 **Agent API Token**。
-3. 打开客户端配置文件：
-   - Claude Desktop (Windows): `%APPDATA%\\Claude\\claude_desktop_config.json`
-   - Claude Desktop (macOS): `~/Library/Application Support/Claude/claude_desktop_config.json`
-   - Cursor: 项目或全局 `.cursor/mcp.json`
-4. 合并配置并将 `YOUR_TOKEN_HERE` 替换为你的真实 Token。
-5. 重启客户端即可开始使用！
-
-## 常用提问示例
-- “我今天有什么课？在哪个教室？”
-- “今天有什么即将截止的作业？”
-- “帮我添加一个明天晚上截止的数据库作业”
-- “把高数作业标记为已完成”
-"""
-    readme_content += "\n## 写入规则\n" + WRITING_RULES + "\n"
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("canvas_mcp.py", mcp_code)
-        zf.writestr("claude_desktop_config.json", json.dumps(claude_config, indent=2, ensure_ascii=False))
-        zf.writestr("cursor_mcp.json", json.dumps(cursor_config, indent=2, ensure_ascii=False))
-        zf.writestr("README.md", readme_content)
-    buf.seek(0)
-    response = app.response_class(buf.getvalue(), mimetype="application/zip")
-    response.headers["Content-Disposition"] = "attachment; filename=canvas-dashboard-mcp.zip"
-    return response
-
-
-SKILL_DIR = Path(__file__).parent / "skill"
-
-
-@app.route("/skill/README.md")
-@app.route("/skill")
-@app.route("/skill/")
-def api_skill_readme():
-    readme_path = SKILL_DIR / "README.md"
-    if not readme_path.exists():
-        abort(404)
-    content = readme_path.read_text(encoding="utf-8")
-    base_url = _get_external_base_url()
-    rendered = content.replace("{{ base_url }}", base_url)
-    return app.response_class(rendered, mimetype="text/markdown; charset=utf-8")
-
-
-@app.route("/skill/<path:filename>")
-def api_skill_file(filename):
-    safe_path = (SKILL_DIR / filename).resolve()
-    if not safe_path.is_relative_to(SKILL_DIR.resolve()) or not safe_path.is_file():
-        abort(404)
-
-    mimetype = "text/plain; charset=utf-8"
-    if filename.endswith(".md"):
-        mimetype = "text/markdown; charset=utf-8"
-    elif filename.endswith(".py"):
-        mimetype = "text/x-python; charset=utf-8"
-    elif filename.endswith(".sh"):
-        mimetype = "text/x-shellscript; charset=utf-8"
-    elif filename.endswith(".ps1"):
-        mimetype = "text/plain; charset=utf-8"
-    elif filename.endswith(".json"):
-        mimetype = "application/json; charset=utf-8"
-
-    content = safe_path.read_bytes()
-    return app.response_class(content, mimetype=mimetype)
-
-
-@app.route("/api/agent/export/skill-bundle.zip")
-def api_agent_export_skill_bundle():
-    base_url = _get_external_base_url()
-    skill_file = SKILL_DIR / "SKILL.md"
-    api_file = SKILL_DIR / "canvas_api.py"
-    readme_file = SKILL_DIR / "README.md"
-
-    if skill_file.exists():
-        skill_content = skill_file.read_text(encoding="utf-8")
-    else:
-        skill_content = f"""---
-name: canvas-dashboard
-description: 通过用户授权管理 Canvas Dashboard 的责任待办、成长项目与时间安排。
----
-
-# Canvas Dashboard
-服务地址：`{base_url}`；请求头：`Authorization: Bearer <CANVAS_DASHBOARD_TOKEN>`。
-
-## 写入规则
-{WRITING_RULES}
-"""
-
-    if api_file.exists():
-        api_client_code = api_file.read_text(encoding="utf-8")
-    else:
-        api_client_code = "# Canvas Dashboard Python Client\n"
-
-    if readme_file.exists():
-        readme_content = readme_file.read_text(encoding="utf-8").replace("{{ base_url }}", base_url)
-    else:
-        readme_content = "# Canvas Dashboard Agent Skill\n\n参照 SKILL.md 配置地址与 Token。\n\n" + WRITING_RULES
-
-    install_sh = SKILL_DIR / "install.sh"
-    install_ps1 = SKILL_DIR / "install.ps1"
-    api_reference = SKILL_DIR / "references" / "api.md"
-
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("SKILL.md", skill_content)
-        zf.writestr("canvas_api.py", api_client_code)
-        zf.writestr("README.md", readme_content)
-        if install_sh.exists():
-            zf.writestr("install.sh", install_sh.read_text(encoding="utf-8"))
-        if install_ps1.exists():
-            zf.writestr("install.ps1", install_ps1.read_text(encoding="utf-8"))
-        if api_reference.exists():
-            zf.writestr("references/api.md", api_reference.read_text(encoding="utf-8"))
-    buf.seek(0)
-    response = app.response_class(buf.getvalue(), mimetype="application/zip")
-    response.headers["Content-Disposition"] = "attachment; filename=canvas-dashboard-skill.zip"
-    return response
-
-
-# ---- External Agent REST API (Bearer Token Auth) ----
-
-
-# ---- Agent API for Recurring Todos ----
-
-
 app.register_blueprint(planning_bp)
-app.register_blueprint(agent_bp)
-from routes.agent_v2 import bp as agent_v2_bp
 app.register_blueprint(agent_v2_bp)
 
 

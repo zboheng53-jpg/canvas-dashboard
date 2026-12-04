@@ -273,20 +273,21 @@ def _build_connect_card(base_url, token, name, mode, prefs):
     mcp_url = f"{base_url}/mcp"
     mode_label = "轻协作（可按我要求标记作业完成/忽略/备注）" if mode == "collaborate" else "只读（仅查看与提醒）"
     onboard_line = (
-        "2. 读完后直接继承我已备份的个人约定，写入你的 Skill / 记忆和定时巡检即可，不用再重复问我。"
+        "3. 读完后直接继承我已备份的个人约定，写入你的 Skill / 记忆和定时巡检即可，不用再重复问我。"
         if prefs.get("onboarded")
-        else "2. 读完后先悄悄拉一眼我这学期的真实课程，然后按指南里的破冰问题主动问我几个简短问题（重点课、提醒时间、免打扰、巡检频率与通知方式）；我答完后请你更新自己的 Skill / 定时任务，并顺手调用 save_preferences 备份一份到云端。"
+        else "3. 读完后先悄悄拉一眼我这学期的真实课程，然后按指南里的破冰问题主动问我一轮简短问题（重点课、提醒时间、免打扰、巡检频率与通知方式）；我答完后请你更新自己的 Skill / 定时任务，并顺手调用 save_preferences 备份一份到云端。"
     )
     return "\n".join([
         f"请接入我的 Canvas Dashboard 学业数据源（连接名：{name}，权限：{mode_label}）：",
         f"- 在线 MCP 地址：{mcp_url}",
-        f"- 内置 Skill 与接口说明（先读这个）：{guide_url}",
         f"- Authorization: Bearer {token}",
+        f"- 内置 Skill 与接口说明（需带上述 Bearer 头访问）：{guide_url}",
         "",
-        "接入后请按以下两步来：",
-        "1. 先读取内置 Skill 说明并调用 get_overview 建立基线（记住初始 cursor）。",
+        "接入后请按以下方式处理：",
+        "1. 如果你支持「MCP 连接器 / 安全凭据托管」（会弹出连接器页让用户粘凭据），请优先引导我把上方的 MCP 地址与 Bearer 凭据填入安全连接器（token 不落到本地文件）；不用用裸浏览器直接抓取指南 URL。",
+        "2. 连上之后再读取 MCP 的 prompts/get(\"onboarding\") 或带 Bearer 头请求指南页，并调用 get_overview 建立基线（记住初始 cursor）。",
         onboard_line,
-        "3. 日常定时巡检只调 list_changes(cursor=...)：没变化就保持静默；有新作业、DDL 改期或平台掉线再按我们的约定提醒我。",
+        "4. 日常定时巡检只调 list_changes(cursor=...)：没变化就保持静默；有新作业、DDL 改期或平台掉线再按我们的约定提醒我。",
     ])
 
 

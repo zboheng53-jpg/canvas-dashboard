@@ -1,5 +1,11 @@
 # 更新记录
 
+## 未发布 · Agent 接入体验打磨、去旧版 MCP 与 Bark 反代固化
+
+- 重排「Agent 接入」为双栏布局：左侧为连接生成（AI 助手名称与权限默认展开，生成或复制后自动展开完整提示词、在线地址与专属密钥，并为专属密钥与在线地址增加快捷复制按钮）及 Muse 连接器弹窗引导；右侧集中展示「个人约定」与「已创建的 AI 链接」。
+- 彻底移除旧版 MCP（`agent_mcp.py`、`/api/agent/v1/*`、`/api/agent/token` 及 `/api/agent/export/*`、`skill/` 套件及页面底部的旧版下载入口）。
+- 将 `/bark/` 反代块正式固化进 HTTPS Nginx 模板（`deploy/canvas-dashboard.https.nginx`），避免后续合入部署覆盖线上 Bark 推送配置。
+
 ## 未发布 · Agent v2 与深色模式重设计
 
 - 重构「Agent 接入」页面与内置 Skill 协议：页面精简为一键生成并复制自然语言连接卡，收起高级权限与旧版下载；新增自发现指南接口（`/api/agent/v2/guide` 与 `/api/agent/v2/tools`）及标准 MCP `Tools` / `Resources` / `Prompts` 支持。

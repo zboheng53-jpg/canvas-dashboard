@@ -87,7 +87,6 @@ html.is-theme-switching .auth-card {
 
 .project-tabs .ui-glide-pill,
 .ktp-auth-tabs .ui-glide-pill,
-.agent-tabs .ui-glide-pill,
 .ui-segmented .ui-glide-pill,
 .weather-campus-switch .ui-glide-pill {
   background: var(--color-surface);

@@ -3411,8 +3411,7 @@ body:has(.auth-landing-page, .privacy-center-page, .privacy-shell) {
 .ui-glide-host.has-glide-indicator .project-tab-btn.is-on,
 .ui-glide-host.has-glide-indicator .ktp-auth-tab.is-active,
 .ui-glide-host.has-glide-indicator .ktp-auth-tab[aria-selected="true"],
-.ui-glide-host.has-glide-indicator .weather-campus-option.is-active,
-.ui-glide-host.has-glide-indicator .agent-tab-btn.is-active {
+.ui-glide-host.has-glide-indicator .weather-campus-option.is-active {
   background: transparent !important;
   border-color: transparent !important;
   box-shadow: none !important;

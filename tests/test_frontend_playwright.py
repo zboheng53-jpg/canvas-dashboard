@@ -1477,9 +1477,17 @@ def test_frontend_agent_v2_preferences_and_cutover_status(live_app, browser):
     expect(page.locator("#dashboard-view-agent").get_by_role("heading", name="Agent 接入")).to_be_visible()
     expect(page.locator("#agent-token-plaintext-card")).to_be_hidden()
     expect(page.locator("#agent-onboarded-badge")).to_have_text("等待沟通")
+    expect(page.locator("#agent-guide-heading")).to_be_visible()
 
-    # Open optional custom name/permission drawer
-    page.locator("#agent-more-options summary").click()
+    # Right column holds personal agreements & created AI links to the right of left column on desktop
+    primary_box = page.locator(".agent-primary-col").bounding_box()
+    secondary_box = page.locator(".agent-secondary-col").bounding_box()
+    assert primary_box is not None and secondary_box is not None
+    assert secondary_box["x"] > primary_box["x"]
+
+    # Assistant name & permission controls are expanded by default (no collapsible summary needed)
+    expect(page.locator("#agent-token-name-input")).to_be_visible()
+    expect(page.locator("#agent-token-mode-select")).to_be_visible()
     page.locator("#agent-include-personal").check()
     expect(page.locator("#agent-preferences-feedback")).to_contain_text("已开启")
     page.locator("#agent-token-name-input").fill("Muse")
@@ -1487,15 +1495,22 @@ def test_frontend_agent_v2_preferences_and_cutover_status(live_app, browser):
 
     page.locator("#agent-token-create").click()
     expect(page.locator("#agent-token-plaintext-card")).to_be_visible()
+    # Prompt details automatically open once generated & copied
+    expect(page.locator("#agent-connect-details")).to_have_attribute("open", "")
+    expect(page.locator("#agent-connect-card-preview")).to_be_visible()
+    expect(page.locator("#agent-connect-card-preview")).to_have_value(re.compile(r"/api/agent/v2/guide"))
+    expect(page.locator("#agent-token-copy-secret")).to_be_visible()
+    expect(page.locator("#agent-url-copy")).to_be_visible()
     expect(page.locator("#agent-tokens-list")).to_contain_text("Muse")
     expect(page.locator("#agent-tokens-list")).to_contain_text("可标完成")
     expect(page.locator("#agent-tokens-list")).to_contain_text("等待发给 AI")
 
-    # Technical details stay folded until clicked
-    page.locator("#agent-token-plaintext-card details summary").click()
-    expect(page.locator("#agent-connect-card-preview")).to_have_value(re.compile(r"/api/agent/v2/guide"))
     token = page.locator("#agent-token-input").input_value()
     assert token.startswith("cda_")
+
+    # Secret copy button copies / triggers toast feedback cleanly
+    page.locator("#agent-token-copy-secret").click()
+    expect(page.locator("body")).to_contain_text("复制")
 
     # Simulate Muse completing conversational onboarding and backing up preferences to cloud
     saved = page.request.post(
@@ -1522,7 +1537,6 @@ def test_frontend_agent_v2_preferences_and_cutover_status(live_app, browser):
 
     page.locator("#agent-prefs-reset").click()
     expect(page.locator("#agent-onboarded-badge")).to_have_text("等待沟通")
-    page.locator("#agent-more-options summary").click()
     expect(page.locator("#agent-include-personal")).to_be_checked()
     page.close()
 
@@ -1533,11 +1547,12 @@ def test_frontend_agent_v2_cancel_pending_token(live_app, browser):
     page.evaluate("switchDashboardView('agent')")
     page.locator("#agent-token-create").click()
     expect(page.locator("#agent-token-plaintext-card")).to_be_visible()
-    page.locator("#agent-token-plaintext-card details summary").click()
+    expect(page.locator("#agent-connect-details")).to_have_attribute("open", "")
     token = page.locator("#agent-token-input").input_value()
     assert token.startswith("cda_")
     page.locator("#agent-tokens-list").get_by_role("button", name="断开").click()
     expect(page.locator("#agent-token-plaintext-card")).to_be_hidden()
+    expect(page.locator("#agent-tokens-list")).to_contain_text("还没有已创建的 AI 链接")
     response = page.request.post(live_app + "/api/agent/v2/tools/get_overview",
                                  headers={"Authorization": f"Bearer {token}"}, data={})
     assert response.status == 401

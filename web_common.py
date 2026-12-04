@@ -38,7 +38,7 @@ def api_error(code, message, status=400, **extra):
     return jsonify(payload), status
 
 
-def require_agent_auth(scope_or_func=None, *, protocol=1):
+def require_agent_auth(scope_or_func=None, *, protocol=2):
     """Enforce Bearer authentication and optional scope permissions (read, write, delete)."""
     def make_decorator(required_scope=None):
         def decorator(f):
@@ -61,9 +61,7 @@ def require_agent_auth(scope_or_func=None, *, protocol=1):
                         response, status = api_error('rate_limited', 'Agent 调用过于频繁，请稍后重试', 429)
                         response.headers['Retry-After'] = str(retry_after)
                         return response, status
-                is_legacy_write = protocol == 1 and request.method not in ("GET", "HEAD", "OPTIONS")
-                operation = auth.account_operation(username) if is_legacy_write else nullcontext()
-                with auth.identity_scope(username, token_ctx["account_identity"]), operation:
+                with auth.identity_scope(username, token_ctx["account_identity"]), nullcontext():
                     token_ctx = agent_auth.resolve_token(token)
                     if not token_ctx or token_ctx["username"] != username or token_ctx["protocol"] != protocol:
                         return api_error("unauthorized", "Agent Token 已失效", 401)

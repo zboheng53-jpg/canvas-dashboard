@@ -20,7 +20,7 @@ _session_data = tempfile.TemporaryDirectory(prefix="canvas-dashboard-tests-")
 os.environ["CANVAS_DASHBOARD_DATA_DIR"] = str(Path(_session_data.name) / "data")
 
 import app as dashboard_app
-from routes import agent as agent_routes
+from routes import agent_v2 as agent_v2_routes
 from routes import planning as planning_routes
 from services import workspace as workspace_service
 from services import academic as academic_service
@@ -118,7 +118,7 @@ def live_app(isolated_data, monkeypatch, test_now, request):
         def now(cls, tz=None):
             return test_now.astimezone(tz) if tz else test_now.replace(tzinfo=None)
 
-    for module in (dashboard_app, academic_service, workspace_service, planning_routes, agent_routes):
+    for module in (dashboard_app, academic_service, workspace_service, planning_routes, agent_v2_routes):
         monkeypatch.setattr(module, "datetime", FixedDateTime)
     dashboard_app._rate_limit_buckets.clear()
     monkeypatch.setattr(academic_service, "_get_holidays", lambda: [])
