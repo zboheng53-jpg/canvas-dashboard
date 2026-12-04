@@ -495,7 +495,6 @@ async function loadForwardAgenda() {
     const data = await workspaceRequest(`/api/agenda?start=${start}&end=${endISO}`);
     if (requestId !== workspaceTodayRequest) return;
     workspaceTodayData = data; renderForwardAgenda();
-    if (typeof renderUnifiedList === 'function') renderUnifiedList();
     const courses = data.days[0].timed.filter(e => e.kind === 'course');
     const courseCountEl = document.getElementById('stat-course-count');
     if (courseCountEl) {
