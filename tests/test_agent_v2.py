@@ -281,3 +281,20 @@ def test_conversational_onboarding_save_preferences_and_web_reset(workspace):
     assert reset_prefs["onboarded"] is False
     assert reset_prefs["include_personal"] is True
 
+
+def test_legacy_mcp_v1_and_exports_are_removed(workspace):
+    client, headers = workspace
+    v2 = issue(client, headers, name="Muse", mode="read")
+    assert "连接器" in v2["connect_card"]
+    for path in (
+        "/api/agent/token",
+        "/api/agent/export/mcp-script",
+        "/api/agent/export/mcp-bundle.zip",
+        "/api/agent/export/skill-bundle.zip",
+        "/skill/README.md",
+        "/api/agent/v1/ping",
+        "/api/agent/v1/todos",
+    ):
+        assert client.get(path).status_code == 404
+    assert client.post("/api/agent/token", headers=headers).status_code == 404
+

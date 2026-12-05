@@ -4,7 +4,7 @@ from routes import planning as planning_routes
 from services import workspace as workspace_service
 import json
 from io import BytesIO
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from zipfile import ZipFile
 from xml.sax.saxutils import escape
 
@@ -490,7 +490,7 @@ def test_schedule_mutations_require_authentication_and_csrf(tmp_path, monkeypatc
 
 def test_today_schedule_only_returns_busy_items_and_date_only_deadlines(tmp_path, monkeypatch):
     client, _ = _client(tmp_path, monkeypatch)
-    today = date.today()
+    today = datetime.now(planning_routes.CST).date()
     semester_start = today - timedelta(days=today.weekday())
     schedule_store.save_courses("alice", "测试学期", semester_start.isoformat(), [{"name": "自动控制", "location": "北229", "sessions": [{"weekday": today.weekday(), "weeks": [1], "parity": None, "start_time": "08:00", "end_time": "09:35", "date_start": None, "date_end": None, "location": "北229"}]}], "2026-07-01T00:00:00+08:00")
     schedule_store.create_item("alice", "recurring", {"title": "实验", "weekday": today.weekday(), "start_time": "10:00", "end_time": "11:00", "location": "电信楼", "enabled": True})

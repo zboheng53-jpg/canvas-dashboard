@@ -68,8 +68,10 @@ MODULE_TESTS: dict[str, tuple[str, ...]] = {
     "apple_calendar.py": ("tests/test_apple_calendar.py", "tests/test_apple_calendar_api.py"),
     "capacity_guard.py": ("tests/test_capacity_guard.py",),
     "login_capacity.py": ("tests/test_login_capacity.py",),
-    "agent_auth.py": ("tests/test_agent_auth.py", "tests/test_agent_api.py"),
-    "agent_mcp.py": ("tests/test_agent_mcp.py",),
+    "agent_auth.py": ("tests/test_agent_auth.py", "tests/test_agent_v2.py"),
+    "agent_ledger.py": ("tests/test_agent_v2.py",),
+    "agent_refresh.py": ("tests/test_agent_v2.py",),
+    "routes/agent_v2.py": ("tests/test_agent_v2.py",),
     "settings.py": ("tests/test_settings.py",),
     "serve.py": ("tests/test_serve.py",),
     "static_assets.py": ("tests/test_static_assets.py",),
@@ -280,12 +282,6 @@ def classify(path: str, catalog: Catalog, repo_root: Path) -> Recommendation:
             posix, SUITE_SCRIPTS, "部署配置与 skill 契约改动，跑部署配置检查。",
             ("tests/test_deploy_configs.py", "tests/test_scripts.py", "tests/test_development_workflow.py",
              "tests/test_release_rollback.py", "tests/test_backup_pull_workflow.py"),
-        )
-
-    if posix.startswith("skill/"):
-        return Recommendation(
-            posix, SUITE_SCRIPTS, "Agent Skill 与分发契约改动，跑 Agent 相关检查。",
-            ("tests/test_agent_mcp.py", "tests/test_skill_endpoints.py", "tests/test_agent_api.py"),
         )
 
     if posix.startswith("docs/") or posix.endswith(".md"):

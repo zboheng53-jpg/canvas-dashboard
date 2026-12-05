@@ -8,7 +8,7 @@ import agent_auth
 import app as dashboard
 import project_store
 import schedule_store
-from routes import agent as agent_routes
+from routes import agent_v2 as agent_v2_routes
 from routes import planning as planning_routes
 from services import workspace as workspace_service
 from test_action_workspace import create_project, workspace
@@ -34,7 +34,7 @@ def project_clock(monkeypatch, test_now):
         def today(cls):
             return clock["now"].date()
 
-    for module in (dashboard, workspace_service, planning_routes, agent_routes, project_store):
+    for module in (dashboard, workspace_service, planning_routes, agent_v2_routes, project_store):
         monkeypatch.setattr(module, "datetime", FixedDateTime)
     monkeypatch.setattr(project_store, "date", FixedDate)
     return clock
@@ -72,9 +72,7 @@ def test_project_todo_admission_uses_dates_and_stars_and_matches_agent(workspace
     _schedule(project, hidden)
     expected = {_ref(project, t) for t in (starred, due, recent, overdue)}
     assert {item["ref"] for item in _items(client)} == expected
-    token = agent_auth.create_token("alice", scopes=["read"])
-    agent_items = client.get("/api/agent/v1/todos?source=project",
-        headers={"Authorization": f"Bearer {token}"}).get_json()["todos"]
+    agent_items = workspace_service._aggregate_agent_todos("alice", source="project")
     assert {item["ref"] for item in agent_items} == expected
 
 

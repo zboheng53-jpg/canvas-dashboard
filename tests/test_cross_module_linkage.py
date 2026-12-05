@@ -99,20 +99,18 @@ def test_past_time_block_does_not_change_project_focus(linkage_env):
 
 
 def test_link_06_agent_todos_aligns_with_focus_today(linkage_env):
-    """LINK-06: Agent GET /api/agent/v1/todos includes today's growth tasks."""
+    """LINK-06: Shared todos aggregator includes today's growth tasks."""
+    from services import workspace as workspace_service
     c, h = linkage_env
-    token = agent_auth.create_token("alice", scopes=["read", "write", "delete"])
-    bearer = {"Authorization": f"Bearer {token}"}
-    today_iso = date.today().isoformat()
 
     p = c.post("/api/projects", json={"name": "考研复习"}, headers=h).get_json()["project"]
-    task = c.post(f"/api/projects/{p['id']}/tasks", headers=h, json={
+    c.post(f"/api/projects/{p['id']}/tasks", headers=h, json={
         "name": "背诵考研单词",
         "commitment": "growth",
         "highlighted": True,
-    }).get_json()["task"]
+    })
 
-    agent_todos = c.get("/api/agent/v1/todos", headers=bearer).get_json()["todos"]
+    agent_todos = workspace_service._aggregate_agent_todos("alice")
     titles = [t["title"] for t in agent_todos]
     assert "背诵考研单词" in titles
 

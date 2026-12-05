@@ -229,7 +229,13 @@ def test_nginx_limits_and_isolates_downstream_headers():
             vnc = text.split('location ~ "^/' + platform + '-vnc/', 1)[1].split("\n    }", 1)[0]
             assert 'proxy_set_header Cookie "";' in vnc
             assert 'proxy_set_header Authorization "";' in vnc
-        assert "http://127.0.0.1:8080" not in text and "http://127.0.0.1:5002" not in text
+        without_bark = text
+        if "location ^~ /bark/" in text:
+            before, after = text.split("location ^~ /bark/", 1)
+            without_bark = before + after.split("\n    }", 1)[1]
+        assert "http://127.0.0.1:8080" not in without_bark and "http://127.0.0.1:5002" not in without_bark
+        root_block = text.rsplit("location / {", 1)[1].split("}", 1)[0]
+        assert "proxy_pass http://127.0.0.1:5000;" in root_block
 
 
 @pytest.mark.waitress(threads=2)
