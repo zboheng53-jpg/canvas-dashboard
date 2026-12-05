@@ -67,7 +67,7 @@ def test_oj_manual_completion_and_undo_survive_cache_upgrade_and_refresh(live_ap
             if heading.get_attribute('aria-expanded') == 'false':
                 heading.click()
         expect(row).to_be_visible()
-        action = row.locator(".item-desktop-actions .btn-dismiss")
+        action = row.locator(".todo-check-slot .btn-dismiss")
         expect(action).to_have_attribute("aria-label", "取消完成" if expected else "完成")
     page.reload()
     expect(page.locator("#btn-refresh")).not_to_have_attribute("aria-busy", "true", timeout=5000)
@@ -77,7 +77,7 @@ def test_oj_manual_completion_and_undo_survive_cache_upgrade_and_refresh(live_ap
     expect(row.locator(".todo-subtask-row input[type=checkbox]")).to_be_checked()
 
     with page.expect_response("**/api/tongjioj/state"):
-        row.locator(".item-desktop-actions .btn-dismiss").click()
+        row.locator(".todo-check-slot .btn-dismiss").click()
     expect_completion(not completed)
     with page.expect_request("**/api/tongjioj/todos?refresh=1"):
         page.click("#btn-refresh")
@@ -86,7 +86,7 @@ def test_oj_manual_completion_and_undo_survive_cache_upgrade_and_refresh(live_ap
     page.reload()
     expect_completion(not completed)
     with page.expect_response("**/api/tongjioj/state"):
-        row.locator(".item-desktop-actions .btn-dismiss").click()
+        row.locator(".todo-check-slot .btn-dismiss").click()
     expect_completion(completed)
     page.reload()
     expect_completion(completed)

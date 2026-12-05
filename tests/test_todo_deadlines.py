@@ -108,7 +108,7 @@ def test_dashboard_four_deadline_states(live_app, isolated_data, browser, test_n
         "未完成逾期应标红": ("rgb(214, 69, 69)", "rgb(253, 240, 240)"),
         "未完成今日应标红": ("rgb(214, 69, 69)", "rgb(253, 240, 240)"),
         "未完成三天内应标黄": ("rgb(176, 114, 8)", "rgb(253, 246, 231)"),
-        "未完成无日期沉底": ("rgb(91, 100, 114)", "rgb(243, 246, 249)"),
+        "未完成无日期沉底": ("rgb(82, 93, 110)", "rgb(245, 247, 251)"),
     }
     for title, (color, background) in expected.items():
         row = page.locator('.todo-row').filter(has_text=title)
@@ -116,13 +116,56 @@ def test_dashboard_four_deadline_states(live_app, isolated_data, browser, test_n
         expect(due).to_have_css("color", color)
         expect(due).to_have_css("background-color", background)
         expect(due).to_have_css("border-radius", "999px")
-    # 行底色只区分逾期与今天：逾期整行红底，今天与三天内都不铺底色。
+    # 行底色只区分逾期与今天：逾期整行柔粉底（#fff5f5），今天与三天内都不铺底色。
     overdue_row = page.locator('.todo-row').filter(has_text="未完成逾期应标红")
     expect(overdue_row).to_have_class(re.compile(r"\bui-list-item--danger\b"))
-    expect(overdue_row).to_have_css("background-color", "rgb(253, 240, 240)")
+    expect(overdue_row).to_have_css("background-color", "rgb(255, 245, 245)")
     for title in ["未完成今日应标红", "未完成三天内应标黄"]:
         plain_row = page.locator('.todo-row').filter(has_text=title)
         expect(plain_row).not_to_have_class(re.compile(r"\bui-list-item--(danger|warning)\b"))
         expect(plain_row).to_have_css("background-color", "rgba(0, 0, 0, 0)")
     assert [t["id"] for t in read_json_file(isolated_data / "users/deadlineuser/custom_todos.json", [])] == [1, 2, 3, 4, 5, 6]
+    page.close()
+
+
+def test_consecutive_overdue_rows_render_as_separated_mini_cards(live_app, isolated_data, browser, test_now):
+    """Consecutive overdue rows must stay visually separated with rounded corners and no left inset stripe."""
+    auth.register("overduesep", "strong-password")
+    day = lambda offset: (test_now.date() + timedelta(days=offset)).isoformat()
+    write_json_file(isolated_data / "users/overduesep/custom_todos.json", [
+        {"id": 1, "text": "逾期任务一", "done": False, "due_date": day(-2)},
+        {"id": 2, "text": "逾期任务二", "done": False, "due_date": day(-1)},
+    ])
+    page = browser.new_page(viewport={"width": 1440, "height": 900}, reduced_motion="reduce")
+    page.goto(live_app + "/login")
+    page.fill("#login-username", "overduesep")
+    page.fill("#login-password", "strong-password")
+    page.click("#login-form button")
+    page.wait_for_url(live_app + "/")
+    from playwright.sync_api import expect
+
+    first = page.locator('.todo-row').filter(has_text="逾期任务一")
+    second = page.locator('.todo-row').filter(has_text="逾期任务二")
+    expect(first).to_be_visible()
+    expect(second).to_be_visible()
+
+    metrics = page.evaluate("""() => {
+        const rows = Array.from(document.querySelectorAll('[data-group-key="overdue"] .todo-row'));
+        return rows.map((row) => {
+            const rect = row.getBoundingClientRect();
+            const style = getComputedStyle(row);
+            return {
+                top: rect.top,
+                bottom: rect.bottom,
+                borderRadius: parseFloat(style.borderTopLeftRadius),
+                boxShadow: style.boxShadow,
+            };
+        });
+    }""")
+    assert len(metrics) == 2
+    vertical_gap = metrics[1]["top"] - metrics[0]["bottom"]
+    assert vertical_gap >= 4, f"Expected >= 4px vertical gap between consecutive overdue rows, got {vertical_gap}px"
+    for item in metrics:
+        assert item["borderRadius"] >= 8, f"Expected border-radius >= 8px, got {item['borderRadius']}px"
+        assert item["boxShadow"] in ("none", ""), f"Expected no left box-shadow stripe, got {item['boxShadow']}"
     page.close()

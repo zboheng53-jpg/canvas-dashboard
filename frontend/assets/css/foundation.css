@@ -9,6 +9,7 @@ html {
   font-family: var(--font-body);
   font-synthesis: none;
   text-rendering: optimizeLegibility;
+  font-optical-sizing: auto;
 }
 
 body {
@@ -27,6 +28,7 @@ textarea {
 
 :where(h1, h2, h3, .page-title, .section-title) {
   font-family: var(--font-title);
+  letter-spacing: -0.015em;
 }
 
 :where(time, data, .numeric, [data-numeric]) {
@@ -35,12 +37,12 @@ textarea {
 }
 
 :where(:focus-visible) {
-  outline-color: var(--color-action);
+  outline: var(--border-width-focus) solid var(--color-focus-outline);
   outline-offset: 2px;
 }
 
 ::selection {
-  background: var(--color-action-soft);
+  background: var(--color-action-soft-hover);
   color: var(--color-text-primary);
 }
 

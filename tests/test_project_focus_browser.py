@@ -38,13 +38,8 @@ def test_focus_select_today_complete_and_finished_group(live_app, browser, width
         expect(row).to_have_count(0)
         page.locator('[data-todo-source="project"]').click()
         expect(row).to_have_count(1)
-        if width < 768:
-            row.get_by_role('button', name='更多操作', exact=True).click()
-            actions = row.locator('.item-mobile-actions')
-        else:
-            actions = row.locator('.item-desktop-actions')
         with page.expect_response(lambda r: "/api/projects/" in r.url and r.request.method in ("PUT", "POST") and r.ok):
-            actions.get_by_role('button', name='完成', exact=True).click()
+            row.locator('.todo-check-slot').get_by_role('button', name='完成', exact=True).click()
         expect(todos.locator('[data-group-key="completed"]').get_by_text("整理一个问题")).to_have_count(1)
         assert next(t for t in project_store.load_projects(username)[0]['tasks'] if t['id'] == a['id'])['done']
         page.evaluate("switchDashboardView('overview')")

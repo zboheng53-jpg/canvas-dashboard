@@ -31,12 +31,114 @@
   min-width: 0;
 }
 
+.todo-group-items {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 10px 8px;
+}
+
+.todo-group.is-overdue .todo-group-items {
+  gap: 5px;
+}
+
+.todo-group-items > .todo-row,
+.todo-group-items > .todo-row-wrap {
+  position: relative;
+}
+
+.todo-group-items > :is(
+  .todo-row:not(.ui-list-item--danger):not(.is-overdue):not(.manual-flagged):not(.is-project-next-action):not(:hover),
+  .todo-row-wrap:not(:has(.ui-list-item--danger, .is-overdue, .manual-flagged, .is-project-next-action, .todo-row:hover))
+) + :is(
+  .todo-row:not(.ui-list-item--danger):not(.is-overdue):not(.manual-flagged):not(.is-project-next-action):not(:hover),
+  .todo-row-wrap:not(:has(.ui-list-item--danger, .is-overdue, .manual-flagged, .is-project-next-action, .todo-row:hover))
+)::before {
+  content: "";
+  position: absolute;
+  top: -1px;
+  left: 42px;
+  right: 14px;
+  height: 1px;
+  background: var(--ds-line-soft);
+  pointer-events: none;
+}
+
 .todo-row {
   display: grid;
   grid-template-columns: 55px minmax(120px, 1fr) 140px 100px 114px;
   align-items: center;
   gap: var(--space-4);
   width: 100%;
+  padding: 10px 14px;
+  border: var(--border-width) solid transparent;
+  border-radius: var(--radius-row);
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard),
+    box-shadow var(--duration-fast) var(--ease-standard);
+}
+
+.todo-row:not(.ui-list-item--danger):not(.is-overdue):not(.manual-flagged):not(.is-project-next-action):hover,
+.todo-row:not(.ui-list-item--danger):not(.is-overdue):not(.manual-flagged):not(.is-project-next-action):focus-within {
+  background: var(--color-row-hover);
+}
+
+.todo-row.is-project-next-action {
+  border: var(--border-width) solid var(--color-action-border);
+  border-radius: var(--radius-row);
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--color-action) 5%, transparent) 0%,
+    color-mix(in srgb, var(--color-action) 1.5%, transparent) 60%,
+    transparent 100%
+  );
+}
+
+.todo-row.is-project-next-action:hover,
+.todo-row.is-project-next-action:focus-within {
+  border-color: var(--color-action);
+  background: color-mix(in srgb, var(--color-action) 7%, transparent);
+}
+
+.todo-row.manual-flagged {
+  border-radius: var(--radius-row);
+  background: var(--color-flagged-row-bg);
+  border: var(--border-width) solid var(--color-flagged-row-border);
+  box-shadow: none;
+  margin-block: 2px;
+}
+
+.todo-row.manual-flagged:hover,
+.todo-row.manual-flagged:focus-within {
+  background: var(--color-flagged-row-bg-hover);
+}
+
+.todo-row.manual-flagged .biz-todo__title,
+.todo-row.manual-flagged .item-title {
+  color: var(--color-text-primary);
+}
+
+.todo-row.ui-list-item--danger,
+.todo-row.is-overdue {
+  border-radius: var(--radius-row);
+  background: var(--color-overdue-row-bg);
+  border: var(--border-width) solid var(--color-overdue-row-border);
+  box-shadow: none;
+}
+
+.todo-row.ui-list-item--danger.manual-flagged,
+.todo-row.is-overdue.manual-flagged {
+  background: var(--color-overdue-row-bg);
+  border-color: var(--color-overdue-row-border);
+}
+
+.todo-row.ui-list-item--danger:hover,
+.todo-row.ui-list-item--danger:focus-within,
+.todo-row.is-overdue:hover,
+.todo-row.is-overdue:focus-within {
+  background: var(--color-overdue-row-bg-hover);
+  border-color: var(--color-overdue-row-border-hover);
 }
 
 .item-source-badge {
@@ -195,13 +297,48 @@
   gap: var(--space-2);
 }
 
+.project-manager-list {
+  gap: 6px;
+}
+
 .project-browser-item {
-  display: grid;
-  gap: var(--space-1);
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 9px;
+  padding: 13px 14px;
+  border-radius: var(--radius-row);
+  border: var(--border-width) solid transparent;
+}
+
+.project-list-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.project-list-progress-pill {
+  min-height: 21px;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  background: var(--color-pill-bg);
+  border: var(--border-width) solid var(--color-pill-border);
+  color: var(--color-pill-text);
+  font-size: var(--font-size-help);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.project-browser-item .ui-progress-track--compact {
+  margin-top: 2px;
+}
+
+.project-detail-progress-track {
+  margin: 12px 0 4px;
 }
 
 .project-list-name,
-.project-list-meta,
 .project-detail-title-row,
 .project-title-line,
 .project-detail-actions,
@@ -689,10 +826,12 @@
 .ui-segmented {
   display: inline-flex;
   align-items: center;
+  width: fit-content;
+  justify-self: start;
   gap: var(--space-1);
   padding: 3px;
   border-radius: var(--radius-surface);
-  background: var(--color-surface-subtle);
+  background: var(--color-surface-inset);
   border: var(--border-width) solid var(--color-border);
 }
 
@@ -704,8 +843,10 @@
 }
 
 .ui-segmented .ui-button--choice:is(.is-active, [aria-pressed="true"], [aria-selected="true"]) {
+  background: var(--color-surface-elevated);
   color: var(--color-text-primary);
   font-weight: 600;
+  box-shadow: var(--shadow-segmented-active);
 }
 
 .calendar-active-summary {
@@ -836,6 +977,89 @@
   background: var(--color-surface-subtle);
 }
 
+.agent-mode-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.agent-mode-choices {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+.agent-mode-card {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  background: var(--color-surface);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-control);
+  cursor: pointer;
+  transition:
+    border-color var(--duration-fast) var(--ease-standard),
+    background-color var(--duration-fast) var(--ease-standard),
+    box-shadow var(--duration-fast) var(--ease-standard);
+}
+
+.agent-mode-card:hover {
+  border-color: var(--control-border-hover);
+  background: var(--color-surface-elevated);
+}
+
+.agent-mode-card:has(.ui-radio:checked) {
+  border-color: var(--color-action);
+  background: var(--color-action-soft);
+  box-shadow: var(--shadow-button-subtle);
+}
+
+.agent-mode-card:has(.ui-radio:focus-visible) {
+  border-color: var(--control-focus-border);
+  box-shadow: var(--control-focus-shadow);
+}
+
+.agent-mode-choices.is-error .agent-mode-card {
+  border-color: var(--color-danger-border);
+}
+
+.agent-mode-card .ui-radio {
+  margin-top: 2px;
+}
+
+.agent-mode-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.agent-mode-card-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-wrap: wrap;
+}
+
+.agent-mode-card-head strong {
+  font-size: var(--font-size-control);
+  font-weight: 600;
+  color: var(--color-text-primary);
+}
+
+.agent-mode-card-desc {
+  font-size: var(--font-size-help);
+  line-height: 1.45;
+  color: var(--color-text-secondary);
+}
+
+@media (max-width: 640px) {
+  .agent-mode-choices {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .agent-secret-input-row {
   display: flex;
   align-items: center;
@@ -912,7 +1136,7 @@
 
 .agent-token-revoke-btn {
   padding: var(--space-1) var(--space-2);
-  font-size: var(--font-size-control-sm, 12px);
+  font-size: var(--font-size-control-sm);
 }
 
 .agent-subtitle {
@@ -948,11 +1172,29 @@
 .agent-calm-card {
   padding: var(--space-5);
   border: var(--border-width) solid var(--color-border);
-  border-radius: var(--radius-surface);
-  background: var(--color-surface);
+  border-radius: var(--radius-row);
+  background: var(--color-surface-elevated);
+  box-shadow: var(--shadow-card);
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
+  transition:
+    border-color var(--duration-fast) var(--ease-standard),
+    box-shadow var(--duration-fast) var(--ease-standard);
+}
+
+.agent-hero-card {
+  border-color: var(--color-action-border);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--color-action) 4%, var(--color-surface-elevated)) 0%,
+    var(--color-surface-elevated) 56%
+  );
+}
+
+.agent-calm-card:hover {
+  border-color: var(--color-card-border-hover);
+  box-shadow: var(--shadow-card-hover);
 }
 
 .agent-hero-head {
@@ -1241,7 +1483,7 @@
 
 /* Project detail: current step card and roadmap */
 .project-current-step-card {
-  box-shadow: var(--shadow-hover);
+  box-shadow: var(--shadow-card);
 }
 
 .project-roadmap-row {
@@ -1270,12 +1512,13 @@ button.kpi {
 }
 
 button.kpi:hover {
-  border-color: var(--color-action-border);
-  box-shadow: var(--shadow-hover);
+  border-color: var(--color-card-border-hover);
+  box-shadow: var(--shadow-card-hover);
+  transform: translateY(-1px);
 }
 
 button.kpi:active {
-  transform: translateY(1px);
+  transform: translateY(0) scale(0.99);
 }
 
 button.kpi:focus-visible {
@@ -1298,15 +1541,23 @@ button.mobile-attention-banner:focus-visible {
   box-shadow: var(--control-focus-shadow);
 }
 
-/* Todo row actions: unified monochrome SVG buttons aligned in fixed desktop columns */
+/* Todo row actions: leading circular checkbox + monochrome SVG actions */
+.todo-check-slot {
+  grid-area: check;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
 .todo-action-icon {
   display: block;
-  width: 15px;
-  height: 15px;
+  width: 14px;
+  height: 14px;
   flex: none;
   fill: none;
   stroke: currentColor;
-  stroke-width: 1.8;
+  stroke-width: 1.7;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
@@ -1327,68 +1578,206 @@ button.mobile-attention-banner:focus-visible {
   border: var(--border-width) solid transparent;
   border-radius: var(--radius-control);
   background: transparent;
-  color: var(--color-text-muted);
+  color: var(--color-text-secondary);
   cursor: pointer;
   transition:
     color var(--duration-fast) var(--ease-standard),
     background-color var(--duration-fast) var(--ease-standard),
     border-color var(--duration-fast) var(--ease-standard),
+    transform var(--duration-fast) var(--ease-standard),
     opacity var(--duration-fast) var(--ease-standard);
 }
 
-.todo-row .btn-dismiss:hover,
-.todo-row .btn-dismiss:focus-visible,
+.todo-row .todo-check-slot .btn-dismiss {
+  position: relative;
+  width: 16px;
+  height: 16px;
+  min-width: 16px;
+  min-height: 16px;
+  padding: 0;
+  border-radius: var(--radius-pill);
+  border: 1.5px solid var(--color-checkbox-ring);
+  background: transparent;
+  color: transparent;
+}
+
+.todo-row .todo-check-slot .btn-dismiss::after {
+  content: "";
+  position: absolute;
+  inset: -10px;
+}
+
+.todo-row .todo-check-slot .btn-dismiss .todo-check-icon {
+  width: 9.5px;
+  height: 9.5px;
+  stroke-width: 2.5;
+  opacity: 0;
+  transform: scale(0.7);
+  transition:
+    opacity var(--duration-fast) var(--ease-standard),
+    transform var(--duration-fast) var(--ease-standard);
+}
+
+.todo-row .todo-check-slot .btn-dismiss:hover,
+.todo-row .todo-check-slot .btn-dismiss:focus-visible {
+  border-color: var(--color-action);
+  background: var(--color-action-soft);
+  color: var(--color-action);
+}
+
+.todo-row .todo-check-slot .btn-dismiss:hover .todo-check-icon,
+.todo-row .todo-check-slot .btn-dismiss:focus-visible .todo-check-icon {
+  opacity: 0.72;
+  transform: scale(1);
+}
+
+.todo-row.is-overdue .todo-check-slot .btn-dismiss,
+.todo-row.ui-list-item--danger .todo-check-slot .btn-dismiss {
+  border-color: color-mix(in srgb, var(--color-danger) 42%, transparent);
+}
+
+.todo-row.is-overdue .todo-check-slot .btn-dismiss:hover,
+.todo-row.is-overdue .todo-check-slot .btn-dismiss:focus-visible,
+.todo-row.ui-list-item--danger .todo-check-slot .btn-dismiss:hover,
+.todo-row.ui-list-item--danger .todo-check-slot .btn-dismiss:focus-visible {
+  border-color: var(--color-danger);
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
+}
+
+.todo-row.manual-flagged:not(.is-overdue):not(.ui-list-item--danger) .todo-check-slot .btn-dismiss {
+  border-color: color-mix(in srgb, var(--color-flagged-accent) 46%, transparent);
+}
+
+.todo-row.manual-flagged:not(.is-overdue):not(.ui-list-item--danger) .todo-check-slot .btn-dismiss:hover,
+.todo-row.manual-flagged:not(.is-overdue):not(.ui-list-item--danger) .todo-check-slot .btn-dismiss:focus-visible {
+  border-color: var(--color-flagged-accent);
+  background: var(--color-flagged-row-bg-hover);
+  color: var(--color-flagged-accent);
+}
+
+.todo-row.dismissed .todo-check-slot .btn-dismiss {
+  background: var(--color-action);
+  border-color: var(--color-action);
+  color: var(--color-on-strong);
+}
+
+.todo-row.dismissed .todo-check-slot .btn-dismiss .todo-check-icon {
+  opacity: 1;
+  transform: scale(1);
+}
+
 .todo-row .btn-action-skip:hover,
 .todo-row .btn-action-skip:focus-visible {
-  color: var(--color-action-hover);
-  background: var(--color-action-soft);
+  color: var(--color-text-primary);
+  background: var(--color-todo-action-hover);
+  border-color: transparent;
 }
 
 .todo-row .btn-flag.active {
-  color: var(--color-danger);
+  color: var(--color-flagged-accent);
+  background: transparent;
 }
 
 .todo-row .btn-flag:hover,
 .todo-row .btn-flag:focus-visible {
-  color: var(--color-danger);
-  background: var(--color-danger-soft);
+  color: var(--color-flagged-accent);
+  background: var(--color-todo-action-hover);
+  border-color: transparent;
 }
 
 .todo-row .btn-delete:hover,
 .todo-row .btn-delete:focus-visible {
-  color: var(--color-danger-hover);
-  background: var(--color-danger-soft);
+  color: var(--color-danger);
+  background: var(--color-todo-action-hover);
+  border-color: transparent;
+}
+
+.todo-row .btn-flag:focus-visible,
+.todo-row .btn-action-skip:focus-visible,
+.todo-row .btn-delete:focus-visible,
+.item-desktop-actions .btn-detail:focus-visible,
+.todo-row .subtask-toggle:not(.subtask-toggle-placeholder):focus-visible {
+  outline: 0;
+  box-shadow: var(--focus-ring);
+}
+
+.todo-row .btn-flag:active:not(:disabled),
+.todo-row .btn-action-skip:active:not(:disabled),
+.todo-row .btn-delete:active:not(:disabled),
+.item-desktop-actions .btn-detail:active:not(:disabled),
+.todo-row .subtask-toggle:not(.subtask-toggle-placeholder):active:not(:disabled) {
+  background: var(--color-todo-action-active);
+  transform: scale(0.93);
+}
+
+.todo-row .btn-dismiss:active:not(:disabled) {
+  transform: scale(0.92);
 }
 
 @media (min-width: 769px) {
   .todo-row .item-subtask-slot {
-    margin-right: 0;
-    min-width: 28px;
+    margin-right: -4px;
+    min-width: 24px;
     justify-content: flex-end;
   }
 
   .todo-row .subtask-toggle-placeholder {
-    width: 28px;
-    height: 28px;
+    width: 24px;
+    height: 26px;
     padding: 0;
+  }
+
+  .todo-row .subtask-toggle:not(.subtask-toggle-placeholder) {
+    min-width: 24px;
+    height: 26px;
+    padding: 0 5px;
   }
 
   .todo-row .item-desktop-actions {
     display: grid;
-    grid-template-columns: 28px 28px 40px 36px;
+    grid-template-columns: 26px 38px 34px;
     align-items: center;
     justify-items: center;
-    column-gap: var(--space-1);
+    column-gap: 2px;
     flex: none;
   }
 
-  .todo-row .item-desktop-actions .btn-dismiss,
+  .todo-row .item-desktop-actions > * {
+    opacity: 0.56;
+    transition:
+      opacity var(--duration-fast) var(--ease-standard),
+      color var(--duration-fast) var(--ease-standard),
+      background-color var(--duration-fast) var(--ease-standard),
+      border-color var(--duration-fast) var(--ease-standard),
+      transform var(--duration-fast) var(--ease-standard);
+  }
+
+  .todo-row.manual-flagged .item-desktop-actions .btn-flag.active,
+  .todo-row:hover .item-desktop-actions > *,
+  .todo-row:focus-within .item-desktop-actions > * {
+    opacity: 1;
+  }
+
+  .todo-row .item-subtask-slot .subtask-toggle:not(:has(.subtask-count-pill)) {
+    opacity: 0.46;
+  }
+
+  .todo-row .item-subtask-slot .subtask-toggle:has(.subtask-count-pill) {
+    opacity: 0.92;
+  }
+
+  .todo-row:hover .item-subtask-slot .subtask-toggle,
+  .todo-row:focus-within .item-subtask-slot .subtask-toggle {
+    opacity: 1;
+  }
+
   .todo-row .item-desktop-actions .btn-flag,
   .todo-row .item-desktop-actions .btn-action-skip,
   .todo-row .item-desktop-actions .btn-delete,
   .todo-row .item-desktop-actions .todo-action-slot-placeholder {
-    width: 28px;
-    height: 28px;
+    width: 26px;
+    height: 26px;
     padding: 0;
   }
 }
@@ -1398,13 +1787,13 @@ button.mobile-attention-banner:focus-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 40px;
-  height: 28px;
+  width: 38px;
+  height: 26px;
   padding: 0;
   border-radius: var(--radius-control);
   border: var(--border-width) solid transparent;
   background: transparent;
-  color: var(--color-text-muted);
+  color: var(--color-text-secondary);
   font-family: inherit;
   font-size: var(--font-size-control-sm);
   font-weight: 500;
@@ -1414,14 +1803,16 @@ button.mobile-attention-banner:focus-visible {
   transition:
     color var(--duration-fast) var(--ease-standard),
     background-color var(--duration-fast) var(--ease-standard),
-    border-color var(--duration-fast) var(--ease-standard);
+    border-color var(--duration-fast) var(--ease-standard),
+    transform var(--duration-fast) var(--ease-standard),
+    opacity var(--duration-fast) var(--ease-standard);
 }
 
 .item-desktop-actions .btn-detail:hover,
 .item-desktop-actions .btn-detail:focus-visible {
-  color: var(--color-action-hover);
-  background: var(--color-action-soft);
-  border-color: var(--color-action-border);
+  color: var(--color-text-primary);
+  background: var(--color-todo-action-hover);
+  border-color: transparent;
 }
 
 .item-desktop-actions .btn-delete {
@@ -1432,11 +1823,11 @@ button.mobile-attention-banner:focus-visible {
 
 .item-desktop-actions .btn-delete::before {
   position: absolute;
-  left: -6px;
+  left: -5px;
   top: 50%;
   width: 1px;
-  height: 14px;
-  background: var(--color-border);
+  height: 12px;
+  background: var(--color-todo-action-divider);
   transform: translateY(-50%);
   content: "";
   pointer-events: none;
@@ -1447,8 +1838,8 @@ button.mobile-attention-banner:focus-visible {
   align-items: center;
   padding: 1px 6px;
   border-radius: var(--radius-pill);
-  border: var(--border-width) solid var(--color-border);
-  background: var(--color-surface-subtle);
+  border: var(--border-width) solid transparent;
+  background: var(--color-todo-action-hover);
   color: var(--color-text-secondary);
   font-family: var(--font-number);
   font-size: 10.5px;
@@ -1460,21 +1851,26 @@ button.mobile-attention-banner:focus-visible {
 
 .todo-row .subtask-toggle:not(.subtask-toggle-placeholder) {
   width: auto;
-  min-width: 28px;
-  height: 28px;
+  min-width: 24px;
+  height: 24px;
   padding: 0 5px;
   gap: var(--space-1);
+  border: var(--border-width) solid transparent;
   border-radius: var(--radius-control);
-  color: var(--color-text-muted);
+  color: var(--color-text-secondary);
   transition:
+    opacity var(--duration-fast) var(--ease-standard),
     color var(--duration-fast) var(--ease-standard),
-    background-color var(--duration-fast) var(--ease-standard);
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard),
+    transform var(--duration-fast) var(--ease-standard);
 }
 
 .todo-row .subtask-toggle:not(.subtask-toggle-placeholder):hover,
 .todo-row .subtask-toggle:not(.subtask-toggle-placeholder):focus-visible {
   color: var(--color-text-primary);
-  background: var(--color-surface-subtle);
+  background: var(--color-todo-action-hover);
+  border-color: transparent;
 }
 
 .settings-session-disclosure .settings-disclosure-content {
