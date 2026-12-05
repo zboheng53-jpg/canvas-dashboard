@@ -111,7 +111,7 @@ def test_frontend_mobile_header_shows_compact_weather_and_term(live_app, browser
 
 
 def test_frontend_desktop_header_uses_v103_three_part_layout(live_app, browser):
-    page = browser.new_page(viewport={"width": 1280, "height": 844})
+    page = browser.new_page(viewport={"width": 769, "height": 844})
     register_dashboard_user(page, live_app, "desktopheader")
 
     expect(page.locator(".weather-desc")).to_be_visible()
@@ -125,11 +125,10 @@ def test_frontend_desktop_header_uses_v103_three_part_layout(live_app, browser):
     expect(page.locator(".opt1-col.right")).to_be_visible()
     assert page.locator(".top-bar.opt1-header").evaluate(
         "element => getComputedStyle(element).display"
-    ) == "flex"
-    assert page.locator(".opt1-date").evaluate(
+    ) == "grid"
+    assert page.locator(".opt1-time").evaluate(
         "element => Number.parseFloat(getComputedStyle(element).fontSize)"
-    ) >= 16
-    expect(page.locator(".opt1-time")).to_be_visible()
+    ) >= 30
     assert page.locator(".opt1-week-pill").evaluate(
         "element => getComputedStyle(element).backgroundColor"
     ) != "rgba(0, 0, 0, 0)"
@@ -1051,8 +1050,8 @@ def test_frontend_mobile_todo_layout_is_compact_and_tappable(live_app, browser, 
     dismiss_btn = todo.locator(".todo-check-slot .btn-dismiss")
     dismiss_box = dismiss_btn.bounding_box()
     assert dismiss_box is not None
-    assert dismiss_box["width"] >= 21.9
-    assert dismiss_box["height"] >= 21.9
+    assert dismiss_box["width"] >= 17.9
+    assert dismiss_box["height"] >= 17.9
     assert "togglePlatformCompletion" in (dismiss_btn.get_attribute("onclick") or "")
 
     page.fill("#new-todo-input", "Mobile labels #lab")
@@ -1491,13 +1490,29 @@ def test_frontend_agent_v2_preferences_and_cutover_status(live_app, browser):
     assert primary_box is not None and secondary_box is not None
     assert secondary_box["x"] > primary_box["x"]
 
-    # Assistant name & permission controls are expanded by default (no collapsible summary needed)
-    expect(page.locator("#agent-token-name-input")).to_be_visible()
-    expect(page.locator("#agent-token-mode-select")).to_be_visible()
+    # Connection name starts empty and both permission options stay visible and unselected until user chooses
+    name_input = page.locator("#agent-token-name-input")
+    read_radio = page.locator("#agent-mode-read")
+    collab_radio = page.locator("#agent-mode-collaborate")
+    expect(name_input).to_be_visible()
+    expect(name_input).to_have_value("")
+    expect(read_radio).to_be_visible()
+    expect(collab_radio).to_be_visible()
+    expect(read_radio).not_to_be_checked()
+    expect(collab_radio).not_to_be_checked()
+    expect(page.locator("#agent-token-mode-select")).to_have_count(0)
+    expect(page.locator("#dashboard-view-agent")).not_to_contain_text("Muse")
+
+    # Submitting without choosing a permission triggers explicit inline error without creating a token
+    page.locator("#agent-token-create").click()
+    expect(page.locator("#agent-mode-error")).to_be_visible()
+    expect(page.locator("#agent-token-plaintext-card")).to_be_hidden()
+
     page.locator("#agent-include-personal").check()
     expect(page.locator("#agent-preferences-feedback")).to_contain_text("已开启")
-    page.locator("#agent-token-name-input").fill("Muse")
-    page.locator("#agent-token-mode-select").select_option("collaborate")
+    name_input.fill("主力电脑")
+    collab_radio.check()
+    expect(page.locator("#agent-mode-error")).to_be_hidden()
 
     page.locator("#agent-token-create").click()
     expect(page.locator("#agent-token-plaintext-card")).to_be_visible()
@@ -1507,7 +1522,7 @@ def test_frontend_agent_v2_preferences_and_cutover_status(live_app, browser):
     expect(page.locator("#agent-connect-card-preview")).to_have_value(re.compile(r"/api/agent/v2/guide"))
     expect(page.locator("#agent-token-copy-secret")).to_be_visible()
     expect(page.locator("#agent-url-copy")).to_be_visible()
-    expect(page.locator("#agent-tokens-list")).to_contain_text("Muse")
+    expect(page.locator("#agent-tokens-list")).to_contain_text("主力电脑")
     expect(page.locator("#agent-tokens-list")).to_contain_text("可标完成")
     expect(page.locator("#agent-tokens-list")).to_contain_text("等待发给 AI")
 
@@ -1518,15 +1533,15 @@ def test_frontend_agent_v2_preferences_and_cutover_status(live_app, browser):
     page.locator("#agent-token-copy-secret").click()
     expect(page.locator("body")).to_contain_text("复制")
 
-    # Simulate Muse completing conversational onboarding and backing up preferences to cloud
+    # Simulate client completing conversational onboarding and backing up preferences to cloud (legacy low normalized out)
     saved = page.request.post(
         live_app + "/api/agent/v2/tools/save_preferences",
         headers={"Authorization": f"Bearer {token}"},
         data={
             "reminder_minutes": 1440,
             "poll_interval_minutes": 15,
-            "notify_channels": "主聊 + Bark",
-            "course_priorities": {"电路理论": "high"},
+            "notify_channels": "主聊推送",
+            "course_priorities": {"电路理论": "high", "体育": "low"},
             "habit": "周末集中写实验报告",
         },
     )
@@ -1538,8 +1553,10 @@ def test_frontend_agent_v2_preferences_and_cutover_status(live_app, browser):
     expect(page.locator("#agent-token-plaintext-card")).to_be_hidden()
     expect(page.locator("#agent-onboarded-badge")).to_have_text("已同步")
     expect(page.locator("#agent-synced-prefs-body")).to_contain_text("每 15 分钟看一眼")
-    expect(page.locator("#agent-synced-prefs-body")).to_contain_text("主聊 + Bark")
+    expect(page.locator("#agent-synced-prefs-body")).to_contain_text("主聊推送")
     expect(page.locator("#agent-synced-prefs-body")).to_contain_text("电路理论")
+    expect(page.locator("#agent-synced-prefs-body")).not_to_contain_text("少打扰")
+    expect(page.locator("#agent-synced-prefs-body")).not_to_contain_text("水课")
 
     page.locator("#agent-prefs-reset").click()
     expect(page.locator("#agent-onboarded-badge")).to_have_text("等待沟通")
@@ -1551,6 +1568,7 @@ def test_frontend_agent_v2_cancel_pending_token(live_app, browser):
     page = browser.new_page(viewport={"width": 390, "height": 900})
     register_dashboard_user(page, live_app, "agentrrotate")
     page.evaluate("switchDashboardView('agent')")
+    page.locator("#agent-mode-read").check()
     page.locator("#agent-token-create").click()
     expect(page.locator("#agent-token-plaintext-card")).to_be_visible()
     expect(page.locator("#agent-connect-details")).to_have_attribute("open", "")

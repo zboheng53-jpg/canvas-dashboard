@@ -134,7 +134,7 @@
   --color-flagged-row-bg: rgba(245, 158, 11, 0.055);
   --color-flagged-row-bg-hover: rgba(245, 158, 11, 0.095);
   --color-flagged-row-border: rgba(217, 119, 6, 0.20);
-  --color-checkbox-ring: rgba(15, 23, 42, 0.24);
+  --color-checkbox-ring: rgba(15, 23, 42, 0.19);
   --color-sidebar-active-bg: #ffffff;
   --color-sidebar-active-shadow: 0 1px 3px rgba(15, 23, 42, 0.07), 0 0 0 0.5px rgba(15, 23, 42, 0.04);
   --color-auth-schedule-bg: var(--color-action-soft);
@@ -219,12 +219,12 @@
   --control-focus-border: #0071e3;
   --control-focus-shadow: 0 0 0 3.5px rgba(0, 113, 227, 0.18);
 
-  --button-primary-bg: linear-gradient(180deg, #1984f2 0%, #0071e3 100%);
-  --button-primary-bg-hover: linear-gradient(180deg, #268ef7 0%, #0066cf 100%);
-  --button-primary-bg-active: #0058b8;
-  --button-primary-border: rgba(0, 88, 184, 0.34);
-  --button-primary-border-hover: rgba(0, 74, 158, 0.48);
-  --button-primary-text: #ffffff;
+  --button-primary-bg: #fbfdff;
+  --button-primary-bg-hover: #f3f7fe;
+  --button-primary-bg-active: #eaf2fe;
+  --button-primary-border: #c9dbfa;
+  --button-primary-border-hover: #aac5f6;
+  --button-primary-text: var(--accent-ink);
   --button-secondary-bg: transparent;
   --button-secondary-bg-hover: rgba(15, 23, 42, 0.045);
   --button-secondary-bg-active: rgba(15, 23, 42, 0.08);
@@ -276,8 +276,8 @@
   --shadow-card-hover: 0 1px 2px rgba(15, 23, 42, 0.06), 0 8px 20px -4px rgba(15, 23, 42, 0.09), 0 16px 32px -12px rgba(15, 23, 42, 0.08);
   --shadow-button-subtle: 0 1px 2px rgba(15, 23, 42, 0.045), inset 0 1px 0 rgba(255, 255, 255, 0.85);
   --shadow-button-hover: 0 3px 10px -2px rgba(15, 23, 42, 0.09), inset 0 1px 0 rgba(255, 255, 255, 0.9);
-  --shadow-primary-btn: 0 1px 2px rgba(0, 113, 227, 0.24), 0 4px 12px -2px rgba(0, 113, 227, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.28);
-  --shadow-primary-btn-hover: 0 2px 4px rgba(0, 113, 227, 0.28), 0 8px 20px -4px rgba(0, 113, 227, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.34);
+  --shadow-primary-btn: var(--shadow-button-subtle);
+  --shadow-primary-btn-hover: var(--shadow-button-hover);
   --shadow-segmented-active: 0 1px 3px rgba(15, 23, 42, 0.08), 0 0 0 0.5px rgba(15, 23, 42, 0.05);
   --shadow-mobile-dock: 0 -4px 24px rgba(15, 23, 42, 0.07);
   --shadow-mobile-accent: 0 2px 10px rgba(0, 113, 227, 0.14);
@@ -447,7 +447,7 @@
   --color-flagged-row-bg: rgba(217, 119, 6, 0.055);
   --color-flagged-row-bg-hover: rgba(217, 119, 6, 0.095);
   --color-flagged-row-border: rgba(201, 111, 10, 0.20);
-  --color-checkbox-ring: rgba(42, 54, 40, 0.26);
+  --color-checkbox-ring: rgba(42, 54, 40, 0.21);
   --color-sidebar-active-bg: #fdfcf8;
   --color-sidebar-active-shadow: 0 1px 3px rgba(42, 54, 40, 0.08), 0 0 0 0.5px rgba(42, 54, 40, 0.05);
   --color-auth-schedule-bg: rgba(59, 110, 82, 0.10);
@@ -471,8 +471,8 @@
   --shadow-card-hover: 0 1px 2px rgba(45, 55, 42, 0.06), 0 8px 20px -4px rgba(45, 55, 42, 0.09), 0 16px 32px -12px rgba(45, 55, 42, 0.08);
   --shadow-button-subtle: 0 1px 2px rgba(45, 55, 42, 0.045), inset 0 1px 0 rgba(255, 255, 255, 0.85);
   --shadow-button-hover: 0 3px 10px -2px rgba(59, 110, 82, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.9);
-  --shadow-primary-btn: 0 1px 2px rgba(59, 110, 82, 0.24), 0 4px 12px -2px rgba(59, 110, 82, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.24);
-  --shadow-primary-btn-hover: 0 2px 4px rgba(59, 110, 82, 0.28), 0 8px 20px -4px rgba(59, 110, 82, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.30);
+  --shadow-primary-btn: var(--shadow-button-subtle);
+  --shadow-primary-btn-hover: var(--shadow-button-hover);
   --shadow-segmented-active: 0 1px 3px rgba(45, 55, 42, 0.08), 0 0 0 0.5px rgba(45, 55, 42, 0.05);
   --shadow-mobile-dock: 0 -4px 24px rgba(45, 55, 42, 0.07);
   --shadow-mobile-accent: 0 2px 10px rgba(59, 110, 82, 0.14);
@@ -504,12 +504,12 @@
   --control-disabled-text: #89927f;
   --control-focus-border: #3b6e52;
   --control-focus-shadow: 0 0 0 3.5px rgba(59, 110, 82, 0.18);
-  --button-primary-bg: linear-gradient(180deg, #488060 0%, #37684d 100%);
-  --button-primary-bg-hover: linear-gradient(180deg, #518c6a 0%, #2f5c43 100%);
-  --button-primary-bg-active: #274e38;
-  --button-primary-border: rgba(44, 87, 63, 0.34);
-  --button-primary-border-hover: rgba(39, 78, 56, 0.50);
-  --button-primary-text: #fcfdf9;
+  --button-primary-bg: #f6f9f1;
+  --button-primary-bg-hover: #edf3e5;
+  --button-primary-bg-active: #e2ebd7;
+  --button-primary-border: #c6d7bc;
+  --button-primary-border-hover: #a9c19c;
+  --button-primary-text: var(--accent-ink);
   --button-secondary-bg-hover: rgba(42, 54, 40, 0.05);
   --button-secondary-bg-active: rgba(42, 54, 40, 0.09);
   --button-secondary-text: #525d4c;
@@ -622,7 +622,7 @@
   --color-flagged-row-bg: rgba(251, 191, 36, 0.065);
   --color-flagged-row-bg-hover: rgba(251, 191, 36, 0.105);
   --color-flagged-row-border: rgba(251, 191, 36, 0.20);
-  --color-checkbox-ring: rgba(255, 255, 255, 0.26);
+  --color-checkbox-ring: rgba(255, 255, 255, 0.20);
   --color-sidebar-active-bg: rgba(255, 255, 255, 0.08);
   --color-sidebar-active-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 2px 8px rgba(0, 0, 0, 0.28);
   --color-auth-schedule-bg: var(--color-series-course-soft);
@@ -677,12 +677,12 @@
   --control-focus-border: #6495ed;
   --control-focus-shadow: 0 0 0 3px rgba(100, 149, 237, 0.22);
 
-  --button-primary-bg: linear-gradient(180deg, #428bfa 0%, #256ce1 100%);
-  --button-primary-bg-hover: linear-gradient(180deg, #5498fc 0%, #2e75eb 100%);
-  --button-primary-bg-active: #1f5ec7;
-  --button-primary-border: rgba(120, 175, 255, 0.26);
-  --button-primary-border-hover: rgba(140, 190, 255, 0.44);
-  --button-primary-text: #ffffff;
+  --button-primary-bg: rgba(59, 130, 246, 0.13);
+  --button-primary-bg-hover: rgba(59, 130, 246, 0.21);
+  --button-primary-bg-active: rgba(59, 130, 246, 0.28);
+  --button-primary-border: rgba(100, 149, 237, 0.34);
+  --button-primary-border-hover: rgba(140, 180, 248, 0.52);
+  --button-primary-text: #8cb4f8;
   --button-secondary-bg-hover: rgba(255, 255, 255, 0.065);
   --button-secondary-bg-active: rgba(255, 255, 255, 0.10);
   --button-secondary-text: #b6becb;
@@ -697,8 +697,8 @@
   --shadow-card-hover: inset 0 1px 0 rgba(255, 255, 255, 0.085), 0 8px 24px -4px rgba(0, 0, 0, 0.56);
   --shadow-button-subtle: 0 1px 2px rgba(0, 0, 0, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.05);
   --shadow-button-hover: 0 4px 12px -3px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.08);
-  --shadow-primary-btn: 0 1px 2px rgba(0, 0, 0, 0.38), 0 4px 14px -2px rgba(37, 108, 225, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.24);
-  --shadow-primary-btn-hover: 0 2px 6px rgba(0, 0, 0, 0.42), 0 8px 22px -4px rgba(59, 130, 246, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.30);
+  --shadow-primary-btn: var(--shadow-button-subtle);
+  --shadow-primary-btn-hover: var(--shadow-button-hover);
   --shadow-segmented-active: 0 2px 6px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.07);
   --shadow-mobile-dock: 0 -6px 24px rgba(0, 0, 0, 0.42);
   --shadow-mobile-accent: 0 2px 10px rgba(0, 0, 0, 0.32);
@@ -796,7 +796,7 @@
   --color-flagged-row-bg: rgba(251, 191, 36, 0.065);
   --color-flagged-row-bg-hover: rgba(251, 191, 36, 0.105);
   --color-flagged-row-border: rgba(251, 191, 36, 0.20);
-  --color-checkbox-ring: rgba(255, 255, 255, 0.26);
+  --color-checkbox-ring: rgba(255, 255, 255, 0.20);
   --color-sidebar-active-bg: rgba(110, 165, 134, 0.14);
   --color-sidebar-active-shadow: inset 0 1px 0 rgba(148, 196, 168, 0.10), 0 2px 8px rgba(0, 0, 0, 0.28);
   --color-auth-schedule-bg: rgba(110, 165, 134, 0.14);
@@ -819,8 +819,8 @@
   --shadow-card-hover: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 8px 24px -4px rgba(0, 0, 0, 0.56);
   --shadow-button-subtle: 0 1px 2px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.045);
   --shadow-button-hover: 0 4px 12px -3px rgba(0, 0, 0, 0.40), inset 0 1px 0 rgba(255, 255, 255, 0.07);
-  --shadow-primary-btn: 0 1px 2px rgba(0, 0, 0, 0.38), 0 4px 14px -2px rgba(68, 129, 96, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.22);
-  --shadow-primary-btn-hover: 0 2px 6px rgba(0, 0, 0, 0.42), 0 8px 22px -4px rgba(89, 152, 116, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  --shadow-primary-btn: var(--shadow-button-subtle);
+  --shadow-primary-btn-hover: var(--shadow-button-hover);
   --shadow-segmented-active: 0 2px 6px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.06);
   --shadow-mobile-dock: 0 -6px 24px rgba(0, 0, 0, 0.44);
   --shadow-mobile-accent: 0 2px 10px rgba(0, 0, 0, 0.34);
@@ -851,12 +851,12 @@
   --control-focus-border: #6ea586;
   --control-focus-shadow: 0 0 0 3.5px rgba(110, 165, 134, 0.22);
 
-  --button-primary-bg: linear-gradient(180deg, #5da07a 0%, #448160 100%);
-  --button-primary-bg-hover: linear-gradient(180deg, #69ad87 0%, #4e8e6b 100%);
-  --button-primary-bg-active: #396e51;
-  --button-primary-border: rgba(136, 197, 161, 0.24);
-  --button-primary-border-hover: rgba(148, 196, 168, 0.42);
-  --button-primary-text: #f6fbf8;
+  --button-primary-bg: rgba(110, 165, 134, 0.12);
+  --button-primary-bg-hover: rgba(110, 165, 134, 0.19);
+  --button-primary-bg-active: rgba(110, 165, 134, 0.26);
+  --button-primary-border: rgba(110, 165, 134, 0.32);
+  --button-primary-border-hover: rgba(148, 196, 168, 0.50);
+  --button-primary-text: #94c4a8;
   --button-secondary-bg-hover: rgba(255, 255, 255, 0.065);
   --button-secondary-bg-active: rgba(255, 255, 255, 0.10);
   --button-secondary-text: #b7bbb4;

@@ -81,22 +81,19 @@
   color: var(--button-primary-text);
   background: var(--button-primary-bg);
   border-color: var(--button-primary-border);
-  box-shadow: var(--shadow-primary-btn);
-  font-weight: 600;
+  box-shadow: var(--shadow-button-subtle);
 }
 
 .ui-button--primary:hover:not(:disabled):not([aria-disabled="true"]) {
-  color: var(--button-primary-text);
+  color: var(--color-action-hover);
   background: var(--button-primary-bg-hover);
   border-color: var(--button-primary-border-hover);
-  box-shadow: var(--shadow-primary-btn-hover);
-  transform: translateY(-0.5px);
+  box-shadow: var(--shadow-button-hover);
 }
 
 .ui-button--primary:active:not(:disabled):not([aria-disabled="true"]) {
   background: var(--button-primary-bg-active);
-  box-shadow: var(--shadow-button-subtle);
-  transform: translateY(0.5px) scale(0.975);
+  box-shadow: none;
 }
 
 .ui-button--secondary {
@@ -528,6 +525,69 @@ input[type="time"].ui-control {
 }
 
 .ui-checkbox:disabled {
+  cursor: not-allowed;
+  opacity: var(--button-disabled-opacity);
+}
+
+.ui-radio {
+  appearance: none;
+  display: inline-grid;
+  width: var(--checkbox-size);
+  height: var(--checkbox-size);
+  flex: 0 0 var(--checkbox-size);
+  place-items: center;
+  box-sizing: border-box;
+  margin: 0;
+  background: var(--control-bg);
+  border: var(--border-width) solid var(--control-border);
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard),
+    box-shadow var(--duration-fast) var(--ease-standard),
+    transform var(--duration-fast) var(--ease-standard);
+}
+
+.ui-radio::after {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--color-on-strong);
+  content: "";
+  opacity: 0;
+  transform: scale(0.5);
+  transition:
+    opacity var(--duration-fast) var(--ease-standard),
+    transform var(--duration-fast) var(--ease-standard);
+}
+
+.ui-radio:hover:not(:disabled) {
+  background: var(--control-bg-hover);
+  border-color: var(--control-border-hover);
+}
+
+.ui-radio:active:not(:disabled) {
+  transform: scale(0.92);
+}
+
+.ui-radio:checked {
+  background: var(--color-action);
+  border-color: var(--color-action);
+}
+
+.ui-radio:checked::after {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.ui-radio:focus-visible {
+  border-color: var(--control-focus-border);
+  outline: 0;
+  box-shadow: var(--control-focus-shadow);
+}
+
+.ui-radio:disabled {
   cursor: not-allowed;
   opacity: var(--button-disabled-opacity);
 }

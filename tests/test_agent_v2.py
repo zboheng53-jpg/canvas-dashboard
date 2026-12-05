@@ -263,15 +263,21 @@ def test_conversational_onboarding_save_preferences_and_web_reset(workspace):
         "habit": "周末集中写实验报告",
     })
     assert saved.status_code == 200
-    assert saved.get_json()["preferences"]["onboarded"] is True
+    saved_prefs = saved.get_json()["preferences"]
+    assert saved_prefs["onboarded"] is True
+    assert saved_prefs["course_priorities"]["工程伦理"] == "normal"
 
-    # A second PA (e.g. DSH) immediately inherits the synced preferences with needs_onboarding=False!
+    # A second client (e.g. DSH) immediately inherits the synced preferences with needs_onboarding=False!
     dsh_token = issue(client, headers, name="同济 DSH", mode="read")["token"]
     guide_after = client.get("/api/agent/v2/guide", headers=bearer(dsh_token)).get_json()
     assert guide_after["needs_onboarding"] is False
     assert guide_after["preferences"]["poll_interval_minutes"] == 15
     assert guide_after["preferences"]["notify_channels"] == "主聊 + Bark"
     assert "不要再次反复盘问" in guide_after["instructions"]
+    for forbidden in ("少打扰", "水课", "Muse"):
+        assert forbidden not in guide_before["guide_markdown"]
+        assert forbidden not in guide_after["guide_markdown"]
+        assert forbidden not in guide_after["instructions"]
 
     # Web user can turn on include_personal, then reset preferences without losing include_personal!
     assert client.put("/api/agent/settings-v2", headers=headers, json={"include_personal": True}).status_code == 200
@@ -284,8 +290,10 @@ def test_conversational_onboarding_save_preferences_and_web_reset(workspace):
 
 def test_legacy_mcp_v1_and_exports_are_removed(workspace):
     client, headers = workspace
-    v2 = issue(client, headers, name="Muse", mode="read")
+    v2 = issue(client, headers, name="主力电脑", mode="read")
     assert "连接器" in v2["connect_card"]
+    for forbidden in ("少打扰", "水课", "Muse"):
+        assert forbidden not in v2["connect_card"]
     for path in (
         "/api/agent/token",
         "/api/agent/export/mcp-script",

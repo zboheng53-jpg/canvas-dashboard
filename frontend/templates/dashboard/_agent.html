@@ -14,24 +14,41 @@
           <section class="agent-hero-card" aria-labelledby="agent-connect-heading">
             <div class="agent-hero-head">
               <div>
-                <h2 id="agent-connect-heading" class="agent-hero-title">连接你的 AI 助手</h2>
-                <p class="agent-hero-desc">先确认助手名称和权限，再点右侧按钮生成并复制口令，直接粘贴发给 Muse 等助手即可。</p>
+                <h2 id="agent-connect-heading" class="agent-hero-title">创建 AI 连接</h2>
+                <p class="agent-hero-desc">先填写连接名称并选择权限，再点右侧按钮生成并复制连接指引，粘贴发给你的 AI 客户端即可。</p>
               </div>
               <button class="ui-button ui-button--primary agent-hero-cta" id="agent-token-create" type="button">生成并复制，发给 AI</button>
             </div>
 
-            <!-- AI 助手名称和权限默认不折叠 -->
+            <!-- 连接名称与权限选择默认不折叠 -->
             <div class="agent-config-section" id="agent-more-options">
-              <div class="action-date-fields">
-                <label class="ui-field ui-label">AI 助手名称
-                  <input class="ui-control" id="agent-token-name-input" type="text" maxlength="60" placeholder="例如：Muse、Dot、同济 DSH" value="Muse">
-                </label>
-                <label class="ui-field ui-label">允许 AI 做什么
-                  <select class="ui-control" id="agent-token-mode-select">
-                    <option value="read" selected>仅查看课表与作业（推荐）</option>
-                    <option value="collaborate">轻协作（按我要求标完成或记备注）</option>
-                  </select>
-                </label>
+              <label class="ui-field ui-label">连接名称
+                <input class="ui-control" id="agent-token-name-input" type="text" maxlength="60" placeholder="例如：主力电脑、手机端、日常学习连接" value="">
+              </label>
+              <div class="agent-mode-field">
+                <span class="ui-label" id="agent-mode-label">允许 AI 做什么</span>
+                <div class="agent-mode-choices" id="agent-token-mode-group" role="radiogroup" aria-labelledby="agent-mode-label">
+                  <label class="agent-mode-card" for="agent-mode-read">
+                    <input class="ui-radio" type="radio" name="agent-token-mode" id="agent-mode-read" value="read">
+                    <span class="agent-mode-card-body">
+                      <span class="agent-mode-card-head">
+                        <strong>仅查看课表与作业</strong>
+                        <span class="ui-tag ui-tag--neutral">推荐</span>
+                      </span>
+                      <span class="agent-mode-card-desc">只读获取课表、各平台作业与截止时间，不修改任何状态</span>
+                    </span>
+                  </label>
+                  <label class="agent-mode-card" for="agent-mode-collaborate">
+                    <input class="ui-radio" type="radio" name="agent-token-mode" id="agent-mode-collaborate" value="collaborate">
+                    <span class="agent-mode-card-body">
+                      <span class="agent-mode-card-head">
+                        <strong>轻协作</strong>
+                      </span>
+                      <span class="agent-mode-card-desc">除查看外，可按你的明确指令标记作业完成、忽略或添加备注</span>
+                    </span>
+                  </label>
+                </div>
+                <p class="ui-feedback ui-feedback--danger hidden" id="agent-mode-error" role="alert"></p>
               </div>
               <label class="ui-checkbox-label agent-personal-toggle">
                 <input class="ui-checkbox" type="checkbox" id="agent-include-personal">
@@ -88,13 +105,13 @@
             </div>
             <ol class="agent-guide-list">
               <li>
-                <strong>助手提示「指南需要认证」并弹出「连接器 / 连接」卡片时</strong>：这是正常的安全托管方式（如 Muse 把密钥放进内置连接器，不写入本地文件）。<strong>不用重新生成</strong>，直接点击上方已展开区域的 <strong>「复制密钥」</strong>（需要时再复制「在线地址」），粘贴到安全页点 <strong>「连接」</strong> 即可。
+                <strong>助手提示「指南需要认证」并弹出「连接器 / 连接」卡片时</strong>：这是正常的安全托管方式（部分支持安全托管凭据的客户端会将密钥保存在内置连接器中，不写入本地文件）。<strong>不用重新生成</strong>，直接点击上方已展开区域的 <strong>「复制密钥」</strong>（需要时再复制「在线地址」），粘贴到安全页点 <strong>「连接」</strong> 即可。
               </li>
               <li>
                 <strong>填好连接器之后怎么继续</strong>：回到聊天框跟它说一句“已连上，请继续”，它就会自动拉取你这学期的课表、课程和规则。
               </li>
               <li>
-                <strong>首次聊一轮个人约定</strong>：连上后 AI 会主动问你哪些课要重点盯、提醒节奏、免打扰时段和巡检频率；确认完就会自动显示在右侧 <strong>「个人约定」</strong>，下次换其他助手也能直接继承。
+                <strong>首次聊一轮个人约定</strong>：连上后 AI 会主动向你了解重点关注课程、提醒节奏、作息免打扰时段和巡检频率；确认完就会自动显示在右侧 <strong>「个人约定」</strong>，下次换其他客户端也能直接继承。
               </li>
             </ol>
           </section>
