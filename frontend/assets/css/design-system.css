@@ -947,21 +947,21 @@ button.kpi:active:not(:disabled) {
   transform: scale(0.97) !important;
 }
 
-/* ---------- 待办行结构（双行平衡卡片：上排完成环+标题 ↔ 截止胶囊，下排来源与课程 ↔ 静默操作条） ---------- */
+/* ---------- 待办行结构（扁平秩序单中轴卡片：左侧完成环 + 紧凑双行标题/元信息 + 右侧截止胶囊与常驻轻操作条） ---------- */
 .todo-row {
   display: grid;
   grid-template-columns: 18px minmax(0, 1fr) auto;
   grid-template-areas: "check body right";
   align-items: center;
   gap: 0 10px;
-  border-radius: var(--radius-row);
+  border-radius: 10px;
 }
 .todo-row .biz-todo__body {
   grid-area: body;
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
   padding-right: 12px;
 }
 .todo-row .biz-todo__title {
@@ -972,7 +972,7 @@ button.kpi:active:not(:disabled) {
   font-size: 13.5px !important;
   font-weight: 500 !important;
   color: var(--ds-ink, #1c2330) !important;
-  line-height: 1.4;
+  line-height: 1.32;
 }
 .todo-row .biz-todo__title a,
 .todo-row .biz-todo__title span { color: inherit; }
@@ -988,16 +988,24 @@ button.kpi:active:not(:disabled) {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--ds-ink-3, #7d8694);
-  margin-top: 3px;
-  line-height: 1.3;
+  margin-top: 0;
+  line-height: 1.25;
+  min-width: 0;
+  overflow: hidden;
+}
+.todo-row .biz-todo__meta-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .todo-row .biz-todo__right {
   grid-area: right;
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex: none;
 }
 .todo-row.dismissed .biz-todo__title {
@@ -1010,62 +1018,13 @@ button.kpi:active:not(:disabled) {
 
 @media (min-width: 769px) {
   .todo-row {
-    grid-template-columns: 18px minmax(0, 1fr) auto auto;
-    grid-template-areas:
-      "check title due due"
-      ". meta subtask actions";
-    align-items: center;
-    gap: 5px 10px;
-    padding: 10px 14px 9px;
-  }
-  .todo-row .biz-todo__body,
-  .todo-row .biz-todo__right {
-    display: contents;
-  }
-  .todo-row .todo-check-slot {
-    grid-area: check;
-    align-self: center;
-  }
-  .todo-row .biz-todo__title {
-    grid-area: title;
-    min-height: 22px;
-    padding-right: 12px;
-  }
-  .todo-row .biz-todo__meta {
-    grid-area: meta;
-    margin-top: 0;
-    min-width: 0;
-    min-height: 24px;
-    padding-right: 12px;
-    overflow: hidden;
-  }
-  .todo-row .biz-todo__meta-text {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .todo-row .item-due,
-  .todo-row .inline-edit-date-input {
-    grid-area: due;
-    justify-self: end;
-    align-self: center;
+    padding: 7px 14px;
   }
   .todo-row .inline-edit-date-input {
     height: 24px;
     padding: 0 6px;
     font-size: 12px;
     border-radius: var(--radius-control);
-  }
-  .todo-row .item-subtask-slot {
-    grid-area: subtask;
-    justify-self: end;
-    align-self: center;
-  }
-  .todo-row .item-desktop-actions {
-    grid-area: actions;
-    justify-self: end;
-    align-self: center;
   }
   .todo-row .btn-dismiss:active:not(:disabled),
   .todo-row .btn-flag:active:not(:disabled),
@@ -3597,11 +3556,11 @@ html[data-sidebar-collapsed="1"] .academic-sidebar .sidebar-privacy-link {
 .ui-source-tag {
   display: inline-flex !important;
   align-items: center !important;
-  font-size: 11px !important;
+  font-size: 10.5px !important;
   font-weight: 500 !important;
-  padding: 2px 7px !important;
-  border-radius: 6px !important;
-  line-height: 1.35 !important;
+  padding: 1px 6px !important;
+  border-radius: 5px !important;
+  line-height: 1.3 !important;
   flex-shrink: 0 !important;
   margin-right: 0 !important;
   border: 1px solid transparent !important;

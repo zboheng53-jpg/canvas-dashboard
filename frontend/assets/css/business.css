@@ -39,7 +39,7 @@
 }
 
 .todo-group.is-overdue .todo-group-items {
-  gap: 7px;
+  gap: 5px;
 }
 
 .todo-group-items > .todo-row,
@@ -1724,13 +1724,13 @@ button.mobile-attention-banner:focus-visible {
 
   .todo-row .subtask-toggle-placeholder {
     width: 24px;
-    height: 24px;
+    height: 26px;
     padding: 0;
   }
 
   .todo-row .subtask-toggle:not(.subtask-toggle-placeholder) {
     min-width: 24px;
-    height: 24px;
+    height: 26px;
     padding: 0 5px;
   }
 
@@ -1744,7 +1744,7 @@ button.mobile-attention-banner:focus-visible {
   }
 
   .todo-row .item-desktop-actions > * {
-    opacity: 0.58;
+    opacity: 0.56;
     transition:
       opacity var(--duration-fast) var(--ease-standard),
       color var(--duration-fast) var(--ease-standard),
@@ -1760,7 +1760,7 @@ button.mobile-attention-banner:focus-visible {
   }
 
   .todo-row .item-subtask-slot .subtask-toggle:not(:has(.subtask-count-pill)) {
-    opacity: 0.48;
+    opacity: 0.46;
   }
 
   .todo-row .item-subtask-slot .subtask-toggle:has(.subtask-count-pill) {
@@ -1777,7 +1777,7 @@ button.mobile-attention-banner:focus-visible {
   .todo-row .item-desktop-actions .btn-delete,
   .todo-row .item-desktop-actions .todo-action-slot-placeholder {
     width: 26px;
-    height: 24px;
+    height: 26px;
     padding: 0;
   }
 }
@@ -1788,7 +1788,7 @@ button.mobile-attention-banner:focus-visible {
   align-items: center;
   justify-content: center;
   width: 38px;
-  height: 24px;
+  height: 26px;
   padding: 0;
   border-radius: var(--radius-control);
   border: var(--border-width) solid transparent;
