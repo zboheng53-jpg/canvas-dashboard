@@ -39,7 +39,7 @@
 }
 
 .todo-group.is-overdue .todo-group-items {
-  gap: 6px;
+  gap: 7px;
 }
 
 .todo-group-items > .todo-row,
@@ -1552,12 +1552,12 @@ button.mobile-attention-banner:focus-visible {
 
 .todo-action-icon {
   display: block;
-  width: 15px;
-  height: 15px;
+  width: 14px;
+  height: 14px;
   flex: none;
   fill: none;
   stroke: currentColor;
-  stroke-width: 1.8;
+  stroke-width: 1.7;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
@@ -1578,7 +1578,7 @@ button.mobile-attention-banner:focus-visible {
   border: var(--border-width) solid transparent;
   border-radius: var(--radius-control);
   background: transparent;
-  color: var(--color-text-muted);
+  color: var(--color-text-secondary);
   cursor: pointer;
   transition:
     color var(--duration-fast) var(--ease-standard),
@@ -1636,8 +1636,24 @@ button.mobile-attention-banner:focus-visible {
   border-color: color-mix(in srgb, var(--color-danger) 42%, transparent);
 }
 
+.todo-row.is-overdue .todo-check-slot .btn-dismiss:hover,
+.todo-row.is-overdue .todo-check-slot .btn-dismiss:focus-visible,
+.todo-row.ui-list-item--danger .todo-check-slot .btn-dismiss:hover,
+.todo-row.ui-list-item--danger .todo-check-slot .btn-dismiss:focus-visible {
+  border-color: var(--color-danger);
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
+}
+
 .todo-row.manual-flagged:not(.is-overdue):not(.ui-list-item--danger) .todo-check-slot .btn-dismiss {
   border-color: color-mix(in srgb, var(--color-flagged-accent) 46%, transparent);
+}
+
+.todo-row.manual-flagged:not(.is-overdue):not(.ui-list-item--danger) .todo-check-slot .btn-dismiss:hover,
+.todo-row.manual-flagged:not(.is-overdue):not(.ui-list-item--danger) .todo-check-slot .btn-dismiss:focus-visible {
+  border-color: var(--color-flagged-accent);
+  background: var(--color-flagged-row-bg-hover);
+  color: var(--color-flagged-accent);
 }
 
 .todo-row.dismissed .todo-check-slot .btn-dismiss {
@@ -1653,9 +1669,9 @@ button.mobile-attention-banner:focus-visible {
 
 .todo-row .btn-action-skip:hover,
 .todo-row .btn-action-skip:focus-visible {
-  color: var(--color-action-hover);
-  background: var(--color-action-soft);
-  border-color: var(--color-action-border);
+  color: var(--color-text-primary);
+  background: var(--color-todo-action-hover);
+  border-color: transparent;
 }
 
 .todo-row .btn-flag.active {
@@ -1666,50 +1682,69 @@ button.mobile-attention-banner:focus-visible {
 .todo-row .btn-flag:hover,
 .todo-row .btn-flag:focus-visible {
   color: var(--color-flagged-accent);
-  background: var(--color-flagged-row-bg);
-  border-color: var(--color-flagged-row-border);
+  background: var(--color-todo-action-hover);
+  border-color: transparent;
 }
 
 .todo-row .btn-delete:hover,
 .todo-row .btn-delete:focus-visible {
-  color: var(--color-danger-hover);
-  background: var(--color-danger-soft);
-  border-color: var(--color-danger-border);
+  color: var(--color-danger);
+  background: var(--color-todo-action-hover);
+  border-color: transparent;
 }
 
-.todo-row .btn-dismiss:active:not(:disabled),
+.todo-row .btn-flag:focus-visible,
+.todo-row .btn-action-skip:focus-visible,
+.todo-row .btn-delete:focus-visible,
+.item-desktop-actions .btn-detail:focus-visible,
+.todo-row .subtask-toggle:not(.subtask-toggle-placeholder):focus-visible {
+  outline: 0;
+  box-shadow: var(--focus-ring);
+}
+
 .todo-row .btn-flag:active:not(:disabled),
 .todo-row .btn-action-skip:active:not(:disabled),
 .todo-row .btn-delete:active:not(:disabled),
 .item-desktop-actions .btn-detail:active:not(:disabled),
 .todo-row .subtask-toggle:not(.subtask-toggle-placeholder):active:not(:disabled) {
+  background: var(--color-todo-action-active);
+  transform: scale(0.93);
+}
+
+.todo-row .btn-dismiss:active:not(:disabled) {
   transform: scale(0.92);
 }
 
 @media (min-width: 769px) {
   .todo-row .item-subtask-slot {
-    margin-right: 0;
-    min-width: 28px;
+    margin-right: -4px;
+    min-width: 24px;
     justify-content: flex-end;
   }
 
   .todo-row .subtask-toggle-placeholder {
-    width: 28px;
-    height: 28px;
+    width: 24px;
+    height: 24px;
     padding: 0;
+  }
+
+  .todo-row .subtask-toggle:not(.subtask-toggle-placeholder) {
+    min-width: 24px;
+    height: 24px;
+    padding: 0 5px;
   }
 
   .todo-row .item-desktop-actions {
     display: grid;
-    grid-template-columns: 28px 40px 36px;
+    grid-template-columns: 26px 38px 34px;
     align-items: center;
     justify-items: center;
-    column-gap: var(--space-1);
+    column-gap: 2px;
     flex: none;
   }
 
   .todo-row .item-desktop-actions > * {
-    opacity: 0;
+    opacity: 0.58;
     transition:
       opacity var(--duration-fast) var(--ease-standard),
       color var(--duration-fast) var(--ease-standard),
@@ -1725,7 +1760,11 @@ button.mobile-attention-banner:focus-visible {
   }
 
   .todo-row .item-subtask-slot .subtask-toggle:not(:has(.subtask-count-pill)) {
-    opacity: 0;
+    opacity: 0.48;
+  }
+
+  .todo-row .item-subtask-slot .subtask-toggle:has(.subtask-count-pill) {
+    opacity: 0.92;
   }
 
   .todo-row:hover .item-subtask-slot .subtask-toggle,
@@ -1737,8 +1776,8 @@ button.mobile-attention-banner:focus-visible {
   .todo-row .item-desktop-actions .btn-action-skip,
   .todo-row .item-desktop-actions .btn-delete,
   .todo-row .item-desktop-actions .todo-action-slot-placeholder {
-    width: 28px;
-    height: 28px;
+    width: 26px;
+    height: 24px;
     padding: 0;
   }
 }
@@ -1748,13 +1787,13 @@ button.mobile-attention-banner:focus-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 40px;
-  height: 28px;
+  width: 38px;
+  height: 24px;
   padding: 0;
   border-radius: var(--radius-control);
   border: var(--border-width) solid transparent;
   background: transparent;
-  color: var(--color-text-muted);
+  color: var(--color-text-secondary);
   font-family: inherit;
   font-size: var(--font-size-control-sm);
   font-weight: 500;
@@ -1765,14 +1804,15 @@ button.mobile-attention-banner:focus-visible {
     color var(--duration-fast) var(--ease-standard),
     background-color var(--duration-fast) var(--ease-standard),
     border-color var(--duration-fast) var(--ease-standard),
-    transform var(--duration-fast) var(--ease-standard);
+    transform var(--duration-fast) var(--ease-standard),
+    opacity var(--duration-fast) var(--ease-standard);
 }
 
 .item-desktop-actions .btn-detail:hover,
 .item-desktop-actions .btn-detail:focus-visible {
-  color: var(--color-action-hover);
-  background: var(--color-action-soft);
-  border-color: var(--color-action-border);
+  color: var(--color-text-primary);
+  background: var(--color-todo-action-hover);
+  border-color: transparent;
 }
 
 .item-desktop-actions .btn-delete {
@@ -1783,11 +1823,11 @@ button.mobile-attention-banner:focus-visible {
 
 .item-desktop-actions .btn-delete::before {
   position: absolute;
-  left: -6px;
+  left: -5px;
   top: 50%;
   width: 1px;
-  height: 14px;
-  background: var(--color-border);
+  height: 12px;
+  background: var(--color-todo-action-divider);
   transform: translateY(-50%);
   content: "";
   pointer-events: none;
@@ -1798,8 +1838,8 @@ button.mobile-attention-banner:focus-visible {
   align-items: center;
   padding: 1px 6px;
   border-radius: var(--radius-pill);
-  border: var(--border-width) solid var(--color-border);
-  background: var(--color-surface-subtle);
+  border: var(--border-width) solid transparent;
+  background: var(--color-todo-action-hover);
   color: var(--color-text-secondary);
   font-family: var(--font-number);
   font-size: 10.5px;
@@ -1811,14 +1851,15 @@ button.mobile-attention-banner:focus-visible {
 
 .todo-row .subtask-toggle:not(.subtask-toggle-placeholder) {
   width: auto;
-  min-width: 28px;
-  height: 28px;
+  min-width: 24px;
+  height: 24px;
   padding: 0 5px;
   gap: var(--space-1);
   border: var(--border-width) solid transparent;
   border-radius: var(--radius-control);
-  color: var(--color-text-muted);
+  color: var(--color-text-secondary);
   transition:
+    opacity var(--duration-fast) var(--ease-standard),
     color var(--duration-fast) var(--ease-standard),
     background-color var(--duration-fast) var(--ease-standard),
     border-color var(--duration-fast) var(--ease-standard),
@@ -1828,8 +1869,8 @@ button.mobile-attention-banner:focus-visible {
 .todo-row .subtask-toggle:not(.subtask-toggle-placeholder):hover,
 .todo-row .subtask-toggle:not(.subtask-toggle-placeholder):focus-visible {
   color: var(--color-text-primary);
-  background: var(--color-surface-subtle);
-  border-color: var(--color-border);
+  background: var(--color-todo-action-hover);
+  border-color: transparent;
 }
 
 .settings-session-disclosure .settings-disclosure-content {

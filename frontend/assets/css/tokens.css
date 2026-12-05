@@ -313,7 +313,10 @@
   --color-day-badge-bg: linear-gradient(135deg, #fffbeb 0%, #fef3c7 100%);
   --color-day-badge-border: #fde68a;
   --color-scrim-hover: rgba(15, 23, 42, 0.03);
-  --color-row-hover: rgba(245, 243, 238, 0.6);
+  --color-row-hover: rgba(15, 23, 42, 0.032);
+  --color-todo-action-hover: rgba(15, 23, 42, 0.065);
+  --color-todo-action-active: rgba(15, 23, 42, 0.11);
+  --color-todo-action-divider: rgba(15, 23, 42, 0.10);
   --color-row-divider: rgba(226, 220, 210, 0.45);
   --color-scrollbar-thumb: #cbd5e1;
   --duration-fast: 120ms;
@@ -478,7 +481,10 @@
   --shadow-mobile-accent: 0 2px 10px rgba(59, 110, 82, 0.14);
   --color-backdrop-card: rgba(253, 252, 248, 0.96);
   --color-scrim-hover: rgba(42, 54, 40, 0.03);
-  --color-row-hover: rgba(235, 234, 224, 0.55);
+  --color-row-hover: rgba(42, 54, 40, 0.036);
+  --color-todo-action-hover: rgba(42, 54, 40, 0.07);
+  --color-todo-action-active: rgba(42, 54, 40, 0.12);
+  --color-todo-action-divider: rgba(42, 54, 40, 0.11);
   --color-row-divider: rgba(42, 54, 40, 0.065);
   --color-action-hover: #2f5c43;
   --color-action-active: #274e38;
@@ -731,7 +737,10 @@
   --color-day-badge-bg: linear-gradient(135deg, rgba(220, 168, 79, 0.16) 0%, rgba(196, 138, 44, 0.10) 100%);
   --color-day-badge-border: rgba(220, 168, 79, 0.28);
   --color-scrim-hover: rgba(255, 255, 255, 0.035);
-  --color-row-hover: rgba(255, 255, 255, 0.03);
+  --color-row-hover: rgba(255, 255, 255, 0.036);
+  --color-todo-action-hover: rgba(255, 255, 255, 0.09);
+  --color-todo-action-active: rgba(255, 255, 255, 0.14);
+  --color-todo-action-divider: rgba(255, 255, 255, 0.12);
   --color-row-divider: rgba(255, 255, 255, 0.07);
   --color-scrollbar-thumb: #323846;
 
