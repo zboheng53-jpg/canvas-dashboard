@@ -108,7 +108,7 @@ def test_dashboard_four_deadline_states(live_app, isolated_data, browser, test_n
         "未完成逾期应标红": ("rgb(214, 69, 69)", "rgb(253, 240, 240)"),
         "未完成今日应标红": ("rgb(214, 69, 69)", "rgb(253, 240, 240)"),
         "未完成三天内应标黄": ("rgb(176, 114, 8)", "rgb(253, 246, 231)"),
-        "未完成无日期沉底": ("rgb(91, 100, 114)", "rgb(243, 246, 249)"),
+        "未完成无日期沉底": ("rgb(82, 93, 110)", "rgb(245, 247, 251)"),
     }
     for title, (color, background) in expected.items():
         row = page.locator('.todo-row').filter(has_text=title)
@@ -116,10 +116,10 @@ def test_dashboard_four_deadline_states(live_app, isolated_data, browser, test_n
         expect(due).to_have_css("color", color)
         expect(due).to_have_css("background-color", background)
         expect(due).to_have_css("border-radius", "999px")
-    # 行底色只区分逾期与今天：逾期整行柔粉底（#fef5f5），今天与三天内都不铺底色。
+    # 行底色只区分逾期与今天：逾期整行柔粉底（#fff5f5），今天与三天内都不铺底色。
     overdue_row = page.locator('.todo-row').filter(has_text="未完成逾期应标红")
     expect(overdue_row).to_have_class(re.compile(r"\bui-list-item--danger\b"))
-    expect(overdue_row).to_have_css("background-color", "rgb(254, 245, 245)")
+    expect(overdue_row).to_have_css("background-color", "rgb(255, 245, 245)")
     for title in ["未完成今日应标红", "未完成三天内应标黄"]:
         plain_row = page.locator('.todo-row').filter(has_text=title)
         expect(plain_row).not_to_have_class(re.compile(r"\bui-list-item--(danger|warning)\b"))

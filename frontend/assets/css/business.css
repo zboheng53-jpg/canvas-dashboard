@@ -57,7 +57,7 @@
   content: "";
   position: absolute;
   top: -1px;
-  left: 14px;
+  left: 48px;
   right: 14px;
   height: 1px;
   background: var(--ds-line-soft);
@@ -116,7 +116,7 @@
 
 .todo-row.manual-flagged .biz-todo__title,
 .todo-row.manual-flagged .item-title {
-  color: color-mix(in srgb, var(--color-danger) 85%, var(--color-text-primary));
+  color: var(--color-text-primary);
 }
 
 .todo-row.ui-list-item--danger,
@@ -125,6 +125,12 @@
   background: var(--color-overdue-row-bg);
   border: var(--border-width) solid var(--color-overdue-row-border);
   box-shadow: none;
+}
+
+.todo-row.ui-list-item--danger.manual-flagged,
+.todo-row.is-overdue.manual-flagged {
+  background: var(--color-overdue-row-bg);
+  border-color: var(--color-overdue-row-border);
 }
 
 .todo-row.ui-list-item--danger:hover,
@@ -821,6 +827,8 @@
 .agent-tabs {
   display: inline-flex;
   align-items: center;
+  width: fit-content;
+  justify-self: start;
   gap: var(--space-1);
   padding: 3px;
   border-radius: var(--radius-surface);
@@ -1541,7 +1549,15 @@ button.mobile-attention-banner:focus-visible {
   box-shadow: var(--control-focus-shadow);
 }
 
-/* Todo row actions: unified monochrome SVG buttons aligned in fixed desktop columns */
+/* Todo row actions: leading circular checkbox + monochrome SVG actions */
+.todo-check-slot {
+  grid-area: check;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
 .todo-action-icon {
   display: block;
   width: 15px;
@@ -1580,8 +1596,69 @@ button.mobile-attention-banner:focus-visible {
     opacity var(--duration-fast) var(--ease-standard);
 }
 
-.todo-row .btn-dismiss:hover,
-.todo-row .btn-dismiss:focus-visible,
+.todo-row .todo-check-slot .btn-dismiss {
+  position: relative;
+  width: 20px;
+  height: 20px;
+  min-width: 20px;
+  min-height: 20px;
+  padding: 0;
+  border-radius: var(--radius-pill);
+  border: 1.75px solid var(--color-checkbox-ring);
+  background: transparent;
+  color: transparent;
+}
+
+.todo-row .todo-check-slot .btn-dismiss::after {
+  content: "";
+  position: absolute;
+  inset: -8px;
+}
+
+.todo-row .todo-check-slot .btn-dismiss .todo-check-icon {
+  width: 11px;
+  height: 11px;
+  stroke-width: 2.5;
+  opacity: 0;
+  transform: scale(0.7);
+  transition:
+    opacity var(--duration-fast) var(--ease-standard),
+    transform var(--duration-fast) var(--ease-standard);
+}
+
+.todo-row .todo-check-slot .btn-dismiss:hover,
+.todo-row .todo-check-slot .btn-dismiss:focus-visible {
+  border-color: var(--color-action);
+  background: var(--color-action-soft);
+  color: var(--color-action);
+}
+
+.todo-row .todo-check-slot .btn-dismiss:hover .todo-check-icon,
+.todo-row .todo-check-slot .btn-dismiss:focus-visible .todo-check-icon {
+  opacity: 0.72;
+  transform: scale(1);
+}
+
+.todo-row.is-overdue .todo-check-slot .btn-dismiss,
+.todo-row.ui-list-item--danger .todo-check-slot .btn-dismiss {
+  border-color: color-mix(in srgb, var(--color-danger) 55%, transparent);
+}
+
+.todo-row.manual-flagged:not(.is-overdue):not(.ui-list-item--danger) .todo-check-slot .btn-dismiss {
+  border-color: color-mix(in srgb, var(--color-flagged-accent) 60%, transparent);
+}
+
+.todo-row.dismissed .todo-check-slot .btn-dismiss {
+  background: var(--color-action);
+  border-color: var(--color-action);
+  color: var(--color-on-strong);
+}
+
+.todo-row.dismissed .todo-check-slot .btn-dismiss .todo-check-icon {
+  opacity: 1;
+  transform: scale(1);
+}
+
 .todo-row .btn-action-skip:hover,
 .todo-row .btn-action-skip:focus-visible {
   color: var(--color-action-hover);
@@ -1590,15 +1667,15 @@ button.mobile-attention-banner:focus-visible {
 }
 
 .todo-row .btn-flag.active {
-  color: var(--color-danger);
-  background: var(--color-danger-soft);
+  color: var(--color-flagged-accent);
+  background: transparent;
 }
 
 .todo-row .btn-flag:hover,
 .todo-row .btn-flag:focus-visible {
-  color: var(--color-danger);
-  background: var(--color-danger-soft);
-  border-color: var(--color-danger-border);
+  color: var(--color-flagged-accent);
+  background: var(--color-flagged-row-bg);
+  border-color: var(--color-flagged-row-border);
 }
 
 .todo-row .btn-delete:hover,
@@ -1632,14 +1709,38 @@ button.mobile-attention-banner:focus-visible {
 
   .todo-row .item-desktop-actions {
     display: grid;
-    grid-template-columns: 28px 28px 40px 36px;
+    grid-template-columns: 28px 40px 36px;
     align-items: center;
     justify-items: center;
     column-gap: var(--space-1);
     flex: none;
   }
 
-  .todo-row .item-desktop-actions .btn-dismiss,
+  .todo-row .item-desktop-actions > * {
+    opacity: 0;
+    transition:
+      opacity var(--duration-fast) var(--ease-standard),
+      color var(--duration-fast) var(--ease-standard),
+      background-color var(--duration-fast) var(--ease-standard),
+      border-color var(--duration-fast) var(--ease-standard),
+      transform var(--duration-fast) var(--ease-standard);
+  }
+
+  .todo-row.manual-flagged .item-desktop-actions .btn-flag.active,
+  .todo-row:hover .item-desktop-actions > *,
+  .todo-row:focus-within .item-desktop-actions > * {
+    opacity: 1;
+  }
+
+  .todo-row .item-subtask-slot .subtask-toggle:not(:has(.subtask-count-pill)) {
+    opacity: 0;
+  }
+
+  .todo-row:hover .item-subtask-slot .subtask-toggle,
+  .todo-row:focus-within .item-subtask-slot .subtask-toggle {
+    opacity: 1;
+  }
+
   .todo-row .item-desktop-actions .btn-flag,
   .todo-row .item-desktop-actions .btn-action-skip,
   .todo-row .item-desktop-actions .btn-delete,

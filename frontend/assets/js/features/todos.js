@@ -891,7 +891,7 @@
           : todoActionSvg('<path d="m12 3 2.7 5.6 6.2.9-4.5 4.4 1.1 6.1L12 17l-5.5 3 1-6.1-4.4-4.4 6.2-.9z"></path>');
         const skipIconHtml = todoActionSvg('<path d="M6 6.5 14 12l-8 5.5V6.5Z"></path><path d="M18 6v12"></path>');
         const trashIconHtml = todoActionSvg('<path d="M4 7h16"></path><path d="M9.5 7V5a1.5 1.5 0 0 1 1.5-1.5h2A1.5 1.5 0 0 1 14.5 5v2"></path><path d="M6.5 7l1 12a1.5 1.5 0 0 0 1.5 1.5h6a1.5 1.5 0 0 0 1.5-1.5l1-12"></path><path d="M10 11.5v5"></path><path d="M14 11.5v5"></path>');
-        const dismissIconHtml = item.done ? undoIconHtml : completeIconHtml;
+        const dismissIconHtml = todoActionSvg('<path d="M5.5 12.5 10 17 18.5 7.5"></path>', 'todo-check-icon');
         const flagTitle = manualFlag ? '取消星标' : '加星标';
         const flagClass = manualFlag ? 'btn-flag active' : 'btn-flag';
         const dismissTitle = isDismissed ? '取消完成' : '标记完成';
@@ -955,8 +955,8 @@
         }
 
         const secondaryActionHtml = flagBtnHtml || skipBtnHtml || '<span class="todo-action-slot-placeholder" aria-hidden="true"></span>';
-        const desktopActionsHtml = `${dismissBtnHtml}${secondaryActionHtml}${detailBtnHtml}${deleteBtnHtml}`;
-        const mobileActionsHtml = `${flagBtnHtml}${dismissBtnHtml}${deleteBtnHtml}${skipBtnHtml}<button type="button" class="ui-button ui-button--secondary" data-mobile-detail="${escapedDetailRef}">详情</button>`;
+        const desktopActionsHtml = `${secondaryActionHtml}${detailBtnHtml}${deleteBtnHtml}`;
+        const mobileActionsHtml = `${flagBtnHtml}${deleteBtnHtml}${skipBtnHtml}<button type="button" class="ui-button ui-button--secondary" data-mobile-detail="${escapedDetailRef}">详情</button>`;
 
         const safeUrl = sanitizeExternalUrl(item.url);
         const titleHtml = item.is_recurring
@@ -1017,6 +1017,7 @@
 
         const rowHtml = `
           <div class="ui-list-item ui-list-item--interactive todo-row${uiListStateClass}${uiListMutedClass} ${urgencyClass} ${manualFlag ? 'manual-flagged' : ''} ${isDismissed ? 'dismissed' : ''}"${rowFlipAttr} data-todo-id="${escapeHtml(item.id)}" data-source="${escapeHtml(item.source)}">
+            <span class="todo-check-slot">${dismissBtnHtml}</span>
             <div class="biz-todo__body">
               <div class="biz-todo__title">${titleHtml}</div>
               ${metaHtml}

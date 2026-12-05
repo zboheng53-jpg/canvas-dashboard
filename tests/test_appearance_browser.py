@@ -30,8 +30,8 @@ def test_theme_persists_across_pages_and_tabs_without_rearranging_dashboard(live
     # 主题切换只改配色，几何必须逐像素一致；<1px 仅容纳亚像素取整
     assert all(abs(before[key] - after[key]) < 1 for key in ('x', 'y', 'width', 'height'))
     assert card.evaluate('(e) => getComputedStyle(e).backgroundColor') != original_color
-    expect(card).to_have_css('background-color', 'rgb(255, 254, 249)')
-    expect(page.locator('#academic-sidebar')).to_have_css('background-color', 'rgb(255, 254, 249)')
+    expect(card).to_have_css('background-color', 'rgb(253, 252, 248)')
+    expect(page.locator('#academic-sidebar')).to_have_css('background-color', 'rgb(231, 230, 220)')
     assert page.locator('.ui-source--canvas').first.evaluate('(e) => getComputedStyle(e, "::before").backgroundColor') == source_color
     page.reload()
     expect(page.locator('html')).to_have_attribute('data-theme', 'moss')
@@ -131,17 +131,17 @@ def test_color_mode_follows_system_and_persists_dark_palettes(live_app, browser)
 
     page.emulate_media(color_scheme="dark")
     expect(page.locator("html")).to_have_attribute("data-resolved-scheme", "dark")
-    expect(page.locator("#theme-color-meta")).to_have_attribute("content", "#0f1115")
-    expect(page.locator("body")).to_have_css("background-color", "rgb(15, 17, 21)")
-    expect(page.locator(".listcard")).to_have_css("background-color", "rgb(22, 25, 32)")
-    expect(page.locator("#academic-sidebar")).to_have_css("background-color", "rgb(18, 21, 27)")
+    expect(page.locator("#theme-color-meta")).to_have_attribute("content", "#0b0d12")
+    expect(page.locator("body")).to_have_css("background-color", "rgb(11, 13, 18)")
+    expect(page.locator(".listcard")).to_have_css("background-color", "rgb(21, 25, 35)")
+    expect(page.locator("#academic-sidebar")).to_have_css("background-color", "rgb(15, 18, 25)")
 
     _set_theme(page, "moss")
     expect(page.locator("html")).to_have_attribute("data-theme", "moss")
-    expect(page.locator("#theme-color-meta")).to_have_attribute("content", "#111211")
-    expect(page.locator("body")).to_have_css("background-color", "rgb(17, 18, 17)")
-    expect(page.locator(".listcard")).to_have_css("background-color", "rgb(24, 25, 24)")
-    expect(page.locator("#academic-sidebar")).to_have_css("background-color", "rgb(20, 21, 20)")
+    expect(page.locator("#theme-color-meta")).to_have_attribute("content", "#0c0d0c")
+    expect(page.locator("body")).to_have_css("background-color", "rgb(12, 13, 12)")
+    expect(page.locator(".listcard")).to_have_css("background-color", "rgb(23, 25, 23)")
+    expect(page.locator("#academic-sidebar")).to_have_css("background-color", "rgb(16, 18, 16)")
 
     page.locator('[data-color-mode="light"]').click()
     expect(page.locator("html")).to_have_attribute("data-color-mode", "light")

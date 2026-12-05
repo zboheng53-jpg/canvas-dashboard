@@ -111,7 +111,7 @@ def test_frontend_mobile_header_shows_compact_weather_and_term(live_app, browser
 
 
 def test_frontend_desktop_header_uses_v103_three_part_layout(live_app, browser):
-    page = browser.new_page(viewport={"width": 769, "height": 844})
+    page = browser.new_page(viewport={"width": 1280, "height": 844})
     register_dashboard_user(page, live_app, "desktopheader")
 
     expect(page.locator(".weather-desc")).to_be_visible()
@@ -125,10 +125,11 @@ def test_frontend_desktop_header_uses_v103_three_part_layout(live_app, browser):
     expect(page.locator(".opt1-col.right")).to_be_visible()
     assert page.locator(".top-bar.opt1-header").evaluate(
         "element => getComputedStyle(element).display"
-    ) == "grid"
-    assert page.locator(".opt1-time").evaluate(
+    ) == "flex"
+    assert page.locator(".opt1-date").evaluate(
         "element => Number.parseFloat(getComputedStyle(element).fontSize)"
-    ) >= 30
+    ) >= 16
+    expect(page.locator(".opt1-time")).to_be_visible()
     assert page.locator(".opt1-week-pill").evaluate(
         "element => getComputedStyle(element).backgroundColor"
     ) != "rgba(0, 0, 0, 0)"
@@ -159,7 +160,7 @@ def test_frontend_todo_hover_keeps_content_and_actions_in_place(live_app, browse
 
     todo = page.locator("#todo-list .todo-row").first
     title = todo.locator(".item-title")
-    dismiss_button = todo.locator(".item-desktop-actions .btn-dismiss")
+    dismiss_button = todo.locator(".todo-check-slot .btn-dismiss")
     expect(title).to_be_visible()
     expect(dismiss_button).to_be_visible()
     todo.scroll_into_view_if_needed()
@@ -173,7 +174,7 @@ def test_frontend_todo_hover_keeps_content_and_actions_in_place(live_app, browse
               };
               return {
                 title: box('.item-title'),
-                dismiss: box('.item-desktop-actions .btn-dismiss')
+                dismiss: box('.todo-check-slot .btn-dismiss')
               };
             }"""
         )
@@ -182,7 +183,7 @@ def test_frontend_todo_hover_keeps_content_and_actions_in_place(live_app, browse
         """() => {
           const row = document.querySelector('#todo-list .todo-row');
           const title = row?.querySelector('.item-title')?.getBoundingClientRect();
-          const dismiss = row?.querySelector('.item-desktop-actions .btn-dismiss')?.getBoundingClientRect();
+          const dismiss = row?.querySelector('.todo-check-slot .btn-dismiss')?.getBoundingClientRect();
           return title?.width > 0 && title?.height > 0 && dismiss?.width > 0 && dismiss?.height > 0;
         }"""
     )
@@ -438,9 +439,9 @@ def test_frontend_v2_sidebar_uses_solid_light_surface(live_app, browser):
             };
         }"""
     )
-    assert styles["background"] in ("rgb(255, 255, 255)", "oklch(1 0 89.88)")
+    assert styles["background"] in ("rgb(235, 238, 244)", "rgb(255, 255, 255)", "oklch(1 0 89.88)")
     assert styles["activeBackground"] != "rgba(0, 0, 0, 0)"
-    assert styles["activeColor"] in ("rgb(29, 79, 215)", "rgb(37, 99, 235)", "rgb(47, 111, 228)", "rgb(90, 100, 108)")
+    assert styles["activeColor"] in ("rgb(0, 91, 181)", "rgb(22, 28, 38)", "rgb(29, 79, 215)", "rgb(37, 99, 235)", "rgb(47, 111, 228)", "rgb(90, 100, 108)")
     # 设计稿：侧栏底部用户区为透明平面（无顶边框，分隔线在 footer 上）
     assert styles["userBorder"] == "0px"
 
@@ -1037,7 +1038,6 @@ def test_frontend_mobile_todo_layout_is_compact_and_tappable(live_app, browser, 
     expect(mobile_actions).to_be_visible()
     for selector, handler_name in (
         (".btn-flag", "toggleHighlight"),
-            (".btn-dismiss", "togglePlatformCompletion"),
         (".btn-delete", "toggleCanvasDelete"),
     ):
         button = mobile_actions.locator(selector)
@@ -1048,6 +1048,12 @@ def test_frontend_mobile_todo_layout_is_compact_and_tappable(live_app, browser, 
         onclick = button.get_attribute("onclick")
         assert onclick is not None
         assert handler_name in onclick
+    dismiss_btn = todo.locator(".todo-check-slot .btn-dismiss")
+    dismiss_box = dismiss_btn.bounding_box()
+    assert dismiss_box is not None
+    assert dismiss_box["width"] >= 21.9
+    assert dismiss_box["height"] >= 21.9
+    assert "togglePlatformCompletion" in (dismiss_btn.get_attribute("onclick") or "")
 
     page.fill("#new-todo-input", "Mobile labels #lab")
     page.click("#add-todo-form button")
@@ -1263,7 +1269,7 @@ def test_frontend_mobile_compact_controls_and_action_menu(live_app, browser, wid
     expect(first_trigger).to_have_attribute("aria-expanded", "true")
     expect(first_item.locator(".item-mobile-actions")).to_be_visible()
     expect(first_item.locator(".item-mobile-actions .btn-flag")).to_be_visible()
-    expect(first_item.locator(".item-mobile-actions .btn-dismiss")).to_be_visible()
+    expect(first_item.locator(".todo-check-slot .btn-dismiss")).to_be_visible()
     expect(first_item.locator(".item-mobile-actions .btn-delete")).to_be_visible()
 
     first_trigger.scroll_into_view_if_needed()
@@ -1340,7 +1346,7 @@ def test_frontend_v2_preserves_core_todo_actions(live_app, browser):
     expect(canvas_item).to_be_visible()
     canvas_item.locator(".item-desktop-actions .btn-flag").click()
     expect(canvas_item).to_have_class(re.compile(r"\bmanual-flagged\b"))
-    canvas_item.locator(".item-desktop-actions .btn-dismiss").click()
+    canvas_item.locator(".todo-check-slot .btn-dismiss").click()
     expect(canvas_item).to_have_class(re.compile(r"\bdismissed\b"))
     expect(page.locator("#stat-pending-count")).to_have_text("0")
     completed_group = page.locator('.todo-group[data-group-key="completed"]')
@@ -1366,11 +1372,11 @@ def test_frontend_v2_preserves_core_todo_actions(live_app, browser):
     custom_item.locator(".subtask-add-input").press("Enter")
     expect(custom_item.locator(".subtask-text")).to_have_text("Preserved subtask")
 
-    custom_item.locator(".item-desktop-actions .btn-dismiss").click()
+    custom_item.locator(".todo-check-slot .btn-dismiss").click()
     expect(custom_item.locator(".todo-row")).to_have_class(re.compile(r"\bdismissed\b"))
     if completed_group.locator(".todo-group-heading").get_attribute("aria-expanded") == "false":
         completed_group.locator(".todo-group-heading").click()
-    custom_item.locator(".item-desktop-actions .btn-dismiss").click()
+    custom_item.locator(".todo-check-slot .btn-dismiss").click()
     expect(custom_item.locator(".todo-row")).not_to_have_class(re.compile(r"\bdismissed\b"))
     custom_item.locator(".item-desktop-actions .btn-delete").click()
     confirm_dialog = page.locator("#ui-confirm-dialog")
@@ -1614,7 +1620,7 @@ def test_frontend_todo_completion_sinks_and_syncs_with_agenda(live_app, browser)
     assert next(item for item in day['deadlines'] if item['title'] == '今日必做测试')['done'] is False
 
     todo_row = page.locator(".todo-row").filter(has_text="今日必做测试")
-    todo_row.locator(".item-desktop-actions .btn-dismiss").click()
+    todo_row.locator(".todo-check-slot .btn-dismiss").click()
 
     completed_group = page.locator(".todo-group.is-completed")
     expect(completed_group).to_be_visible()
@@ -1774,7 +1780,7 @@ def test_frontend_recurring_todo_creation_and_homepage_single_item(live_app, bro
     expect(dialog).not_to_be_visible()
 
     # 4. 点击完成按钮完成本次
-    rec_row.locator(".item-desktop-actions .btn-dismiss").click()
+    rec_row.locator(".todo-check-slot .btn-dismiss").click()
 
     next_rec_row = page.locator(".todo-row:not(.dismissed)").filter(has_text="每周电工实验")
     expect(next_rec_row).to_have_count(1)
@@ -1797,7 +1803,7 @@ def test_frontend_recurring_todo_creation_and_homepage_single_item(live_app, bro
     normal_cols = normal_row.evaluate("""row => {
         const xOf = sel => row.querySelector(sel).getBoundingClientRect().x;
         return {
-            dismiss: xOf('.item-desktop-actions .btn-dismiss'),
+            dismiss: xOf('.todo-check-slot .btn-dismiss'),
             secondary: xOf('.item-desktop-actions .btn-flag'),
             detail: xOf('.item-desktop-actions .btn-detail'),
             delete: xOf('.item-desktop-actions .btn-delete'),
@@ -1806,7 +1812,7 @@ def test_frontend_recurring_todo_creation_and_homepage_single_item(live_app, bro
     recurring_cols = next_rec_row.evaluate("""row => {
         const xOf = sel => row.querySelector(sel).getBoundingClientRect().x;
         return {
-            dismiss: xOf('.item-desktop-actions .btn-dismiss'),
+            dismiss: xOf('.todo-check-slot .btn-dismiss'),
             secondary: xOf('.item-desktop-actions .btn-action-skip'),
             detail: xOf('.item-desktop-actions .btn-detail'),
             delete: xOf('.item-desktop-actions .btn-delete'),
@@ -1873,7 +1879,7 @@ def test_desktop_refinement_keeps_colored_tags_and_readable_rows(live_app, brows
     # and measurement, so read the layout only once it is final.
     browser_env.wait_for_layout_settled(page)
     expect(row.locator('.ui-source-tag--custom')).to_be_visible()
-    expect(row.locator('.item-source-badge')).to_be_visible()
+    expect(row.locator('.item-source-badge')).to_be_hidden()
     expect(page.locator('#stat-pending-diff')).to_contain_text('今日 0 项 · 已完成 0 项')
     assert row.locator('.item-title').evaluate('e => getComputedStyle(e).fontSize') == '13.5px'
     assert row.locator('.ui-source-tag--custom').evaluate('e => getComputedStyle(e).backgroundColor') != 'rgba(0, 0, 0, 0)'
@@ -1921,13 +1927,13 @@ def test_frontend_connection_status_contrast_and_todo_action_column_alignment(li
         const xOf = (row, sel) => row?.querySelector(sel)?.getBoundingClientRect().x;
         return {
             normal: {
-                dismiss: xOf(normal, '.item-desktop-actions .btn-dismiss'),
+                dismiss: xOf(normal, '.todo-check-slot .btn-dismiss'),
                 secondary: xOf(normal, '.item-desktop-actions .btn-flag'),
                 detail: xOf(normal, '.item-desktop-actions .btn-detail'),
                 del: xOf(normal, '.item-desktop-actions .btn-delete'),
             },
             rec: {
-                dismiss: xOf(rec, '.item-desktop-actions .btn-dismiss'),
+                dismiss: xOf(rec, '.todo-check-slot .btn-dismiss'),
                 secondary: xOf(rec, '.item-desktop-actions .btn-action-skip'),
                 detail: xOf(rec, '.item-desktop-actions .btn-detail'),
                 del: xOf(rec, '.item-desktop-actions .btn-delete'),

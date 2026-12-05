@@ -151,7 +151,7 @@ def test_mobile_dates_details_and_completion_remain_usable(live_app, browser, te
     page.wait_for_function("""() => {
       const row = [...document.querySelectorAll('.todo-row')].find(e => e.textContent.includes('手机日期编辑'));
       const buttons = row ? [...row.querySelectorAll('.item-mobile-actions button')] : [];
-      return buttons.length === 4 && buttons.every(button => {
+      return buttons.length === 3 && buttons.every(button => {
         const rect = button.getBoundingClientRect();
         return rect.height >= 44 && rect.width >= 36;
       });
@@ -163,7 +163,7 @@ def test_mobile_dates_details_and_completion_remain_usable(live_app, browser, te
     assert dialog.bounding_box()['width'] <= 390
     dialog.get_by_role('button', name='关闭事项详情').click()
     with page.expect_response(lambda r: '/api/custom/todos/' in r.url and r.request.method == 'PUT') as saved:
-        actions.locator('.btn-dismiss').click()
+        row.locator('.todo-check-slot .btn-dismiss').click()
     assert saved.value.ok
     expect(row).to_have_class(re.compile(r'\bdismissed\b'))
     page.close()

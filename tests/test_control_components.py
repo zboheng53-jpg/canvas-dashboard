@@ -211,8 +211,8 @@ def test_touch_targets_and_confirmed_a_tokens_are_locked():
     assert "--control-height-md: 36px;" in tokens
     assert "--control-height-lg: 44px;" in tokens
     assert "--radius-control: 6px;" in tokens
-    assert "--button-primary-bg: #fbfdff;" in tokens
-    assert "--button-primary-border: #c9dbfa;" in tokens
+    assert "--button-primary-bg: linear-gradient(180deg, #1984f2 0%, #0071e3 100%);" in tokens
+    assert "--button-primary-border: rgba(0, 88, 184, 0.34);" in tokens
     assert "--control-focus-shadow: 0 0 0 3px" in tokens
     assert "@media (max-width: 768px), (pointer: coarse)" in components
     assert "min-height: var(--control-height-lg);" in components

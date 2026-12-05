@@ -1149,6 +1149,7 @@ function renderProjectOverview(data) {
       <div class="proj-overview-all-list">
         ${(data.active_projects || []).map((p) => {
           const total = (p.completed_count || 0) + (p.pending_count || 0);
+          const ratio = total > 0 ? Math.min(1, Math.max(0, (p.completed_count || 0) / total)) : 0;
           const titleId = `project-overview-name-${p.id}`;
           const step = p.recent_task;
           const stepId = `project-overview-step-${p.id}`;
@@ -1161,6 +1162,7 @@ function renderProjectOverview(data) {
                 ${total ? `<span class="proj-overview-all-progress">${p.completed_count || 0}/${total}</span>` : ""}
               </span>
               ${step ? `<span class="proj-overview-step" id="${stepId}">${pEscape(step.name)}</span>` : ""}
+              ${total ? `<span class="ui-progress-track ui-progress-track--compact proj-overview-track" aria-hidden="true"><span class="ui-progress-fill" style="transform: scaleX(${ratio})"></span></span>` : ""}
             </button>`;
         }).join("")}
       </div>

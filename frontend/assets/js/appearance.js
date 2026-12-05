@@ -12,10 +12,10 @@
     ? window.matchMedia('(prefers-reduced-motion: reduce)')
     : null;
   const THEME_COLOR_META = {
-    'blue:light': '#f7f8fa',
-    'moss:light': '#f1f1e9',
-    'blue:dark': '#0f1115',
-    'moss:dark': '#111211',
+    'blue:light': '#f2f4f8',
+    'moss:light': '#efeee6',
+    'blue:dark': '#0b0d12',
+    'moss:dark': '#0c0d0c',
   };
 
   let themeSwitchTimer = null;

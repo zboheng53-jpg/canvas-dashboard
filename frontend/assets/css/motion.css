@@ -147,6 +147,22 @@ html.is-theme-switching .auth-card {
   animation: ui-slide-from-left var(--motion-duration-panel) var(--motion-ease-spring);
 }
 
+@keyframes ui-check-pop {
+  0% {
+    transform: scale(0.84);
+  }
+  55% {
+    transform: scale(1.16);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.todo-row.dismissed .btn-dismiss {
+  animation: ui-check-pop 280ms var(--motion-ease-spring);
+}
+
 /* ---- Row arrival pulse & project step handoff ---- */
 @keyframes ui-arrival-pulse {
   0% {
@@ -502,6 +518,7 @@ dialog.action-dialog[open]::backdrop {
   .ui-step-exit,
   .ui-step-enter,
   .ui-toast,
+  .todo-row.dismissed .btn-dismiss,
   dialog.action-dialog[open],
   dialog.action-dialog[open]::backdrop {
     animation: none;

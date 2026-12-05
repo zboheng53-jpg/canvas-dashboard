@@ -52,6 +52,10 @@
   color: var(--color-text-secondary);
   overflow-wrap: anywhere;
 }
+.proj-overview-track {
+  margin-top: 9px;
+  height: 3.5px;
+}
 #project-overview-content .proj-links { display: flex; justify-content: center; margin: 0; padding: 12px 12px 14px; }
 #project-overview-content .proj-links button { min-height: 28px; padding: 4px 12px; text-decoration: none; }
 .proj-pin-btn:not(.is-pinned) { opacity: .35; }
@@ -158,6 +162,22 @@ details[open] > summary .project-disclosure-chevron {
 }
 .period-add { border: 1px dashed var(--ds-line); background: transparent; border-radius: 6px; color: var(--ds-ink-3); padding: 3px; cursor: pointer; margin-top: auto; }
 .period-add:hover { color: var(--ds-accent); background: var(--ds-accent-soft); }
+@media (hover: hover) and (pointer: fine) {
+  .period-cell .period-add {
+    opacity: 0;
+    transform: scale(0.92);
+    transition:
+      opacity var(--duration-fast) var(--ease-standard),
+      transform var(--duration-fast) var(--ease-standard),
+      color var(--duration-fast) var(--ease-standard),
+      background-color var(--duration-fast) var(--ease-standard);
+  }
+  .period-cell:hover .period-add,
+  .period-cell:focus-within .period-add {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
 .period-cell-events { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
 .period-cell-controls { display: flex; align-items: center; gap: 4px; justify-content: flex-end; min-height: 20px; }
 .period-cell-controls .period-add { margin: 0 0 0 auto; min-height: 20px; height: 20px; width: 26px; padding: 0; font-size: 13px; line-height: 18px; }
