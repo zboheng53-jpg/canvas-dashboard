@@ -101,6 +101,8 @@ ssh -i ~/.ssh/canvas-deploy deploy@124.222.188.101 \
 
 回滚是 release 目录切换，不是 `git revert`。回滚后 `main` 仍指向新代码；修复应走新的 PR。
 
+成功激活新 release 后，`.previous-release` 指向部署前的活动 release；重试已经激活的同一 release 时保留原回滚目标。
+
 ## 备份策略
 
 - 自动部署在激活前调用 `deploy/run-backup.sh`，在服务器上创建加密快照（停服、备份、恢复服务）。

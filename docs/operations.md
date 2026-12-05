@@ -148,7 +148,7 @@ cat /home/ubuntu/canvas-dashboard/.previous-release
 ls -1dt /home/ubuntu/canvas-dashboard/releases/*
 ```
 
-Roll back to the recorded previous release:
+After a successful activation, `.previous-release` records the release that was active immediately before it. Roll back to that release:
 
 ```bash
 bash /home/ubuntu/canvas-dashboard/current/deploy/rollback-release.sh
