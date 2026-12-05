@@ -178,7 +178,7 @@ def _create_token(username, name, scopes, expires_in_days, protocol):
     token_id = f"cda_tok_{secrets.token_hex(6)}"
     token_entry = {
         "id": token_id,
-        "name": (name or "").strip() or ("AI 助手连接" if protocol == 2 else "Agent Token"),
+        "name": (name or "").strip() or ("学习连接" if protocol == 2 else "Agent Token"),
         "token_hash": thash,
         "account_id": account_id,
         "created_at": now_iso,

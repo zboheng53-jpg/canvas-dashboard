@@ -316,7 +316,7 @@ def test_subtask_edit_guard_and_completion_undo_toast(live_app, browser):
     page.unroute("**/api/custom/todos/*")
 
     # Complete todo: completed group stays collapsed and Undo toast restores it
-    wrap.locator(".item-desktop-actions .btn-dismiss").click()
+    wrap.locator(".todo-check-slot .btn-dismiss").click()
     completed_group = page.locator('.todo-group[data-group-key="completed"]')
     expect(completed_group).to_be_visible()
     expect(completed_group.locator(".todo-group-heading")).to_have_attribute("aria-expanded", "false")

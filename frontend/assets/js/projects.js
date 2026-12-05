@@ -442,15 +442,15 @@ function renderProjectDetail() {
     detail.innerHTML = `
       <div class="ui-empty project-detail-empty">
         <span class="ui-empty__art" aria-hidden="true">
-          <svg width="72" height="64" viewBox="0 0 72 64" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <circle cx="36" cy="32" r="28" fill="#EFF6FF" opacity="0.9"/>
-            <rect x="18" y="18" width="36" height="30" rx="6" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.5" stroke-dasharray="3 3"/>
-            <path d="M26 33H46" stroke="#BFDBFE" stroke-width="1.5"/>
-            <circle cx="26" cy="33" r="3" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.5"/>
-            <circle cx="36" cy="33" r="3" fill="#FFFFFF" stroke="#3B82F6" stroke-width="1.5"/>
-            <circle cx="46" cy="33" r="3" fill="#FFFFFF" stroke="#60A5FA" stroke-width="1.5"/>
-            <path d="M22 18V15C22 13.8954 22.8954 13 24 13H30C31.1046 13 32 13.8954 32 15V18" stroke="#93C5FD" stroke-width="1.5"/>
-            <path d="M52 14L52.7 16.3L55 17L52.7 17.7L52 20L51.3 17.7L49 17L51.3 16.3L52 14Z" fill="#60A5FA"/>
+          <svg class="ui-empty-svg" width="72" height="64" viewBox="0 0 72 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <circle cx="36" cy="32" r="27" fill="var(--color-empty-halo)" stroke="var(--color-empty-halo-ring)" stroke-width="1"/>
+            <path d="M22 18V15.5C22 14.3954 22.8954 13.5 24 13.5H30.5C31.6046 13.5 32.5 14.3954 32.5 15.5V18" fill="var(--color-empty-surface)" stroke="var(--color-empty-stroke)" stroke-width="1.4"/>
+            <rect x="18" y="18" width="36" height="30" rx="6" fill="var(--color-empty-surface)" stroke="var(--color-empty-stroke)" stroke-width="1.4" stroke-dasharray="3.5 3"/>
+            <path d="M26 33H46" stroke="var(--color-empty-stroke-soft)" stroke-width="1.5" stroke-linecap="round"/>
+            <circle cx="26" cy="33" r="3.2" fill="var(--color-empty-accent)" stroke="var(--color-empty-accent)" stroke-width="1.4"/>
+            <circle cx="36" cy="33" r="3.2" fill="var(--color-empty-surface)" stroke="var(--color-empty-accent)" stroke-width="1.5"/>
+            <circle cx="46" cy="33" r="3.2" fill="var(--color-empty-surface)" stroke="var(--color-empty-accent-soft)" stroke-width="1.5"/>
+            <path d="M52.5 13.5L53.2 15.8L55.5 16.5L53.2 17.2L52.5 19.5L51.8 17.2L49.5 16.5L51.8 15.8L52.5 13.5Z" fill="var(--color-empty-accent-soft)"/>
           </svg>
         </span>
         <strong>${projectRecords.some((item) => item.status === "active") ? "选择一个项目查看详情" : "暂无长期项目"}</strong>
@@ -1115,15 +1115,15 @@ function renderProjectOverviewState(title, copy, actionLabel = "", action = "") 
   container.innerHTML = `
     <div class="ui-empty rail-empty-state">
       <span class="ui-empty__art" aria-hidden="true">
-        <svg width="72" height="64" viewBox="0 0 72 64" fill="none" xmlns="http://www.w3.org/2000/svg">
-          <circle cx="36" cy="32" r="28" fill="#EFF6FF" opacity="0.9"/>
-          <rect x="18" y="18" width="36" height="30" rx="6" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.5" stroke-dasharray="3 3"/>
-          <path d="M26 33H46" stroke="#BFDBFE" stroke-width="1.5"/>
-          <circle cx="26" cy="33" r="3" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.5"/>
-          <circle cx="36" cy="33" r="3" fill="#FFFFFF" stroke="#3B82F6" stroke-width="1.5"/>
-          <circle cx="46" cy="33" r="3" fill="#FFFFFF" stroke="#60A5FA" stroke-width="1.5"/>
-          <path d="M22 18V15C22 13.8954 22.8954 13 24 13H30C31.1046 13 32 13.8954 32 15V18" stroke="#93C5FD" stroke-width="1.5"/>
-          <path d="M52 14L52.7 16.3L55 17L52.7 17.7L52 20L51.3 17.7L49 17L51.3 16.3L52 14Z" fill="#60A5FA"/>
+        <svg class="ui-empty-svg" width="72" height="64" viewBox="0 0 72 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <circle cx="36" cy="32" r="27" fill="var(--color-empty-halo)" stroke="var(--color-empty-halo-ring)" stroke-width="1"/>
+          <path d="M22 18V15.5C22 14.3954 22.8954 13.5 24 13.5H30.5C31.6046 13.5 32.5 14.3954 32.5 15.5V18" fill="var(--color-empty-surface)" stroke="var(--color-empty-stroke)" stroke-width="1.4"/>
+          <rect x="18" y="18" width="36" height="30" rx="6" fill="var(--color-empty-surface)" stroke="var(--color-empty-stroke)" stroke-width="1.4" stroke-dasharray="3.5 3"/>
+          <path d="M26 33H46" stroke="var(--color-empty-stroke-soft)" stroke-width="1.5" stroke-linecap="round"/>
+          <circle cx="26" cy="33" r="3.2" fill="var(--color-empty-accent)" stroke="var(--color-empty-accent)" stroke-width="1.4"/>
+          <circle cx="36" cy="33" r="3.2" fill="var(--color-empty-surface)" stroke="var(--color-empty-accent)" stroke-width="1.5"/>
+          <circle cx="46" cy="33" r="3.2" fill="var(--color-empty-surface)" stroke="var(--color-empty-accent-soft)" stroke-width="1.5"/>
+          <path d="M52.5 13.5L53.2 15.8L55.5 16.5L53.2 17.2L52.5 19.5L51.8 17.2L49.5 16.5L51.8 15.8L52.5 13.5Z" fill="var(--color-empty-accent-soft)"/>
         </svg>
       </span>
       <div><strong>${pEscape(title)}</strong><p>${pEscape(copy)}</p></div>
@@ -1149,6 +1149,7 @@ function renderProjectOverview(data) {
       <div class="proj-overview-all-list">
         ${(data.active_projects || []).map((p) => {
           const total = (p.completed_count || 0) + (p.pending_count || 0);
+          const ratio = total > 0 ? Math.min(1, Math.max(0, (p.completed_count || 0) / total)) : 0;
           const titleId = `project-overview-name-${p.id}`;
           const step = p.recent_task;
           const stepId = `project-overview-step-${p.id}`;
@@ -1161,6 +1162,7 @@ function renderProjectOverview(data) {
                 ${total ? `<span class="proj-overview-all-progress">${p.completed_count || 0}/${total}</span>` : ""}
               </span>
               ${step ? `<span class="proj-overview-step" id="${stepId}">${pEscape(step.name)}</span>` : ""}
+              ${total ? `<span class="ui-progress-track ui-progress-track--compact proj-overview-track" aria-hidden="true"><span class="ui-progress-fill" style="transform: scaleX(${ratio})"></span></span>` : ""}
             </button>`;
         }).join("")}
       </div>

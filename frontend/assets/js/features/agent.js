@@ -17,7 +17,8 @@
   const hideBtn = document.getElementById('agent-token-hide');
   const createBtn = document.getElementById('agent-token-create');
   const nameInput = document.getElementById('agent-token-name-input');
-  const modeSelect = document.getElementById('agent-token-mode-select');
+  const modeGroup = document.getElementById('agent-token-mode-group');
+  const modeError = document.getElementById('agent-mode-error');
   const feedback = document.getElementById('agent-preferences-feedback');
   const tokensList = document.getElementById('agent-tokens-list');
   const onboardedBadge = document.getElementById('agent-onboarded-badge');
@@ -90,7 +91,7 @@
       resetPrefsBtn.classList.add('hidden');
       const p = document.createElement('p');
       p.className = 'agent-calm-empty';
-      p.textContent = '连上后，AI 会主动问你哪些课比较重要、晚上几点后别打扰你，聊完会自动记在这里，不用手动填写。';
+      p.textContent = '连上后，AI 会主动向你了解本学期重点关注的课程与作息免打扰时段，聊完会自动记在这里，不用手动填写。';
       syncedBody.append(p);
       return;
     }
@@ -110,9 +111,7 @@
     }
     const priorities = prefs.course_priorities || {};
     const high = Object.entries(priorities).filter(([, v]) => v === 'high').map(([k]) => k);
-    const low = Object.entries(priorities).filter(([, v]) => v === 'low').map(([k]) => k);
     if (high.length) rows.push(['重点课程', high.join('、')]);
-    if (low.length) rows.push(['少打扰课程', low.join('、')]);
     if (prefs.habit) rows.push(['个人习惯', prefs.habit]);
 
     const dl = document.createElement('dl');
@@ -135,7 +134,7 @@
     if (!tokens || !tokens.length) {
       const empty = document.createElement('p');
       empty.className = 'agent-calm-empty';
-      empty.textContent = '还没有已创建的 AI 链接。在左侧点「生成并复制，发给 AI」，就会在这里看到并管理每个助手。';
+      empty.textContent = '还没有已创建的 AI 链接。在左侧填写连接名称并选好权限，点击「生成并复制，发给 AI」，就会在这里看到并管理每个连接。';
       tokensList.append(empty);
       return;
     }
@@ -151,7 +150,7 @@
       header.className = 'agent-token-item-header';
 
       const title = document.createElement('strong');
-      title.textContent = token.name || 'AI 助手';
+      title.textContent = token.name || '学习连接';
       header.append(title);
 
       const modeTag = document.createElement('span');
@@ -182,7 +181,7 @@
           await api('/api/agent/token-v2?id=' + encodeURIComponent(token.id), 'DELETE');
           clearPlaintext();
           await window.loadAgentSettings();
-          window.uiToast?.show(`已断开「${token.name || 'AI 助手'}」`, {tone: 'info'});
+          window.uiToast?.show(`已断开「${token.name || '学习连接'}」`, {tone: 'info'});
         } catch (error) {
           showStatus(error.message);
           revoke.disabled = false;
@@ -261,13 +260,40 @@
     }
   });
 
+  function selectedMode() {
+    return manager.querySelector('input[name="agent-token-mode"]:checked')?.value || '';
+  }
+
+  function clearModeError() {
+    modeGroup?.classList.remove('is-error');
+    if (modeError) {
+      modeError.textContent = '';
+      modeError.classList.add('hidden');
+    }
+  }
+
+  manager.querySelectorAll('input[name="agent-token-mode"]').forEach((input) => {
+    input.addEventListener('change', clearModeError);
+  });
+
   createBtn.addEventListener('click', async () => {
+    const mode = selectedMode();
+    if (!mode) {
+      modeGroup?.classList.add('is-error');
+      if (modeError) {
+        modeError.textContent = '请先在上方「允许 AI 做什么」中选择本次连接的权限范围';
+        modeError.classList.remove('hidden');
+      }
+      document.getElementById('agent-mode-read')?.focus();
+      return;
+    }
+    clearModeError();
     createBtn.disabled = true;
     showStatus('');
     try {
       const data = await api('/api/agent/token-v2', 'POST', {
-        name: (nameInput?.value || '').trim() || 'Muse',
-        mode: modeSelect?.value || 'read',
+        name: (nameInput?.value || '').trim() || '学习连接',
+        mode,
       });
       if (address) address.value = data.url;
       if (guideAddress) guideAddress.value = data.guide_url;
