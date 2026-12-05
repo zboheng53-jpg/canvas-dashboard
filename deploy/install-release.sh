@@ -213,7 +213,7 @@ case "$previous" in
     *) echo "Refusing unsafe previous release: $previous" >&2; exit 2 ;;
 esac
 prior_previous=$(cat "$root/.previous-release" 2>/dev/null || true)
-if [ "$previous" != "$current" ]; then
+if [ "$current" != "$release" ]; then
     printf '%s\n' "$previous" > "$root/.previous-release"
 fi
 
