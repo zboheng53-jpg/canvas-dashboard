@@ -66,14 +66,25 @@ def test_exported_preview_loads_project_and_schedule_mock_data(tmp_path: Path, b
         )
         overview_proj = page.locator("#project-overview-content .proj").first
         assert overview_proj.count() == 1
+        page.locator("#project-overview-content .track-rail-item").wait_for()
+        expect_text = page.locator("#project-overview-content").inner_text()
+        assert "天未推进" not in expect_text
+        assert "完成状态空间模型" in expect_text
+
         schedule_row = page.locator("#today-schedule-content .period-event").first
         assert schedule_row.locator(".period-event-time").evaluate("element => getComputedStyle(element).fontSize") == "11px"
+        page.locator("#today-schedule-content").get_by_text("明日预告").wait_for()
+        page.locator("#today-schedule-content").get_by_text("状态空间模型推演").wait_for()
 
-        page.get_by_role("button", name="长期项目").click()
-        page.locator("#project-detail").get_by_text("自动化课程设计").wait_for()
-        project_group_card = page.locator("#project-detail .project-task-group").first
-        assert project_group_card.evaluate("element => getComputedStyle(element).borderRadius") == "10px"
-        task_row = page.locator("#project-detail .project-task-item").first
+        page.locator("#todo-list .ui-source-tag--tagged[data-tag-color='indigo']").first.wait_for()
+        page.locator("#todo-list .ui-source-tag--custom").first.wait_for()
+
+        page.locator("#project-overview-content .track-rail-name-btn", has_text="自动化课程设计").click()
+        page.locator("#track-drawer-dialog").wait_for()
+        page.locator("#track-drawer-detail").get_by_text("自动化课程设计").wait_for()
+        page.locator("#track-drawer-detail .track-drawer-step-row").first.wait_for()
+        page.get_by_role("button", name="关闭长期主线").click()
+
         page.get_by_role("button", name="日程与课表").click()
         page.locator("#dashboard-view-schedule").wait_for()
         page.locator("#schedule-management-summary").get_by_text("已导入 1 门课程").wait_for(state="attached")

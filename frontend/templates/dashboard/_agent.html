@@ -33,27 +33,39 @@
                     <span class="agent-mode-card-body">
                       <span class="agent-mode-card-head">
                         <strong>仅查看课表与作业</strong>
-                        <span class="ui-tag ui-tag--neutral">推荐</span>
                       </span>
                       <span class="agent-mode-card-desc">只读获取课表、各平台作业与截止时间，不修改任何状态</span>
                     </span>
                   </label>
-                  <label class="agent-mode-card" for="agent-mode-collaborate">
-                    <input class="ui-radio" type="radio" name="agent-token-mode" id="agent-mode-collaborate" value="collaborate">
+                  <label class="agent-mode-card" for="agent-mode-academic-collaborate">
+                    <input class="ui-radio" type="radio" name="agent-token-mode" id="agent-mode-academic-collaborate" value="academic_collaborate">
                     <span class="agent-mode-card-body">
                       <span class="agent-mode-card-head">
-                        <strong>轻协作</strong>
+                        <strong>学业轻协作</strong>
                       </span>
-                      <span class="agent-mode-card-desc">除查看外，可按你的明确指令标记作业完成、忽略或添加备注</span>
+                      <span class="agent-mode-card-desc">标记 6 平台作业完成、忽略或添加备注</span>
+                    </span>
+                  </label>
+                  <label class="agent-mode-card" for="agent-mode-full-collaborate">
+                    <input class="ui-radio" type="radio" name="agent-token-mode" id="agent-mode-full-collaborate" value="full_collaborate">
+                    <span class="agent-mode-card-body">
+                      <span class="agent-mode-card-head">
+                        <strong>全协作</strong>
+                        <span class="ui-tag ui-tag--accent">推荐日常 PA</span>
+                      </span>
+                      <span class="agent-mode-card-desc">可同步管理日程、个人待办、自定义标签、长期主线与任务跟踪状态</span>
                     </span>
                   </label>
                 </div>
                 <p class="ui-feedback ui-feedback--danger hidden" id="agent-mode-error" role="alert"></p>
               </div>
-              <label class="ui-checkbox-label agent-personal-toggle">
-                <input class="ui-checkbox" type="checkbox" id="agent-include-personal">
-                <span>同时允许 AI 只读查看我在网页手记的个人待办和日程（不修改）</span>
-              </label>
+              <div class="agent-personal-field">
+                <label class="ui-checkbox-label agent-personal-toggle">
+                  <input class="ui-checkbox" type="checkbox" id="agent-include-personal">
+                  <span>允许「仅查看 / 学业轻协作」连接只读查看我的个人待办和日程</span>
+                </label>
+                <p class="agent-field-help">此开关仅控制「仅查看」与「学业轻协作」连接；「全协作」连接默认包含个人工作区同步。</p>
+              </div>
               <p class="ui-feedback ui-feedback--neutral hidden" id="agent-preferences-feedback" role="status"></p>
             </div>
 

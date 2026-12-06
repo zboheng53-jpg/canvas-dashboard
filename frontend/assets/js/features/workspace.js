@@ -51,14 +51,24 @@ function workspaceDateLabel(day) {
   return `${prefix} · ${Number(day.slice(5, 7))}月${Number(day.slice(8))}日`;
 }
 
+function workspaceTomorrowISO() {
+  const start = workspaceTodayISO();
+  const next = new Date(`${start}T12:00:00+08:00`);
+  next.setUTCDate(next.getUTCDate() + 1);
+  return new Intl.DateTimeFormat('en-CA', {timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit'}).format(next);
+}
+
 async function refreshWorkspaceSurfaces() {
   await Promise.all([
-    typeof loadProjects === 'function' ? loadProjects(selectedProjectId) : Promise.resolve(),
     typeof loadProjectOverview === 'function' ? loadProjectOverview() : Promise.resolve(),
     typeof fetchProjectTodos === 'function' ? fetchProjectTodos() : Promise.resolve(),
+    typeof fetchCustomTags === 'function' ? fetchCustomTags() : Promise.resolve(),
     typeof fetchCustomTodos === 'function' ? fetchCustomTodos() : Promise.resolve(),
     typeof loadTodaySchedule === 'function' ? loadTodaySchedule() : Promise.resolve(),
   ]);
+  if (document.getElementById('track-drawer-dialog')?.open && typeof loadProjects === 'function') {
+    await loadProjects(selectedProjectId, { silentStatus: true });
+  }
   if (typeof loadForwardAgenda === 'function') {
     try { await loadForwardAgenda(); } catch (_) {}
   }
@@ -78,7 +88,11 @@ function isActionEditorDirty() {
     form.elements.details.value !== initial.details ||
     Boolean(form.elements.highlighted?.checked) !== initial.highlighted ||
     form.elements.due_date.value !== initial.due_date ||
-    form.elements.estimate_minutes.value !== initial.estimate_minutes
+    form.elements.estimate_minutes.value !== initial.estimate_minutes ||
+    (form.elements.tag_id ? form.elements.tag_id.value !== initial.tag_id : false) ||
+    (form.elements.track_id ? form.elements.track_id.value !== initial.track_id : false) ||
+    (form.elements.tracking_state ? form.elements.tracking_state.value !== initial.tracking_state : false) ||
+    (form.elements.snooze_until ? form.elements.snooze_until.value !== initial.snooze_until : false)
   );
 }
 
@@ -117,7 +131,15 @@ async function openActionDetail(ref) {
   const requestToken = {};
   workspaceDetail = { ...(workspaceDetail || {}), requestToken };
   try {
-    const data = await workspaceRequest(`/api/actions/${encodeURIComponent(ref)}`);
+    const [data] = await Promise.all([
+      workspaceRequest(`/api/actions/${encodeURIComponent(ref)}`),
+      (typeof projectRecords !== 'undefined' && projectRecords.length === 0 && typeof loadProjects === 'function')
+        ? loadProjects(null, { silentStatus: true }).catch(() => {})
+        : Promise.resolve(),
+      (typeof window.getCustomTags === 'function' && window.getCustomTags().length === 0 && typeof fetchCustomTags === 'function')
+        ? fetchCustomTags().catch(() => {})
+        : Promise.resolve(),
+    ]);
     if (workspaceDetail?.requestToken !== requestToken || !dialog.open) return;
     workspaceDetail = data;
     body.removeAttribute('aria-busy');
@@ -157,21 +179,149 @@ async function closeActionDetail({ force = false } = {}) {
   }
 }
 
+function buildActionTagSelectHtml(a) {
+  const tags = typeof window.getCustomTags === 'function' ? window.getCustomTags() : [];
+  const currentTagId = a.tag_id != null ? String(a.tag_id) : '';
+  return `<label class="ui-field ui-label">所属标签
+    <select class="ui-control" name="tag_id">
+      <option value="">无标签（自定义）</option>
+      ${tags.map((t) => `<option value="${t.id}" ${String(t.id) === currentTagId ? 'selected' : ''}>${wEscape(t.name)}</option>`).join('')}
+    </select>
+  </label>`;
+}
+
+function buildActionTrackSelectHtml(a) {
+  const tracks = typeof window.getTrackOptions === 'function' ? window.getTrackOptions() : [];
+  const currentTrackId = (a.track_id ?? a.project_id) != null ? String(a.track_id ?? a.project_id) : '';
+  const hasCurrent = currentTrackId && tracks.some((t) => String(t.id) === currentTrackId);
+  return `<label class="ui-field ui-label">所属主线
+    <select class="ui-control" name="track_id">
+      <option value="">不归属主线</option>
+      ${!hasCurrent && currentTrackId ? `<option value="${wEscape(currentTrackId)}" selected>${wEscape(a.track_name || a.project_name || `主线 #${currentTrackId}`)}</option>` : ''}
+      ${tracks.map((t) => `<option value="${t.id}" ${String(t.id) === currentTrackId ? 'selected' : ''}>${wEscape(t.name)}</option>`).join('')}
+    </select>
+  </label>`;
+}
+
+function buildActionTrackingControlsHtml(a) {
+  const state = a.tracking_state || 'active';
+  const snoozeDate = a.snooze_until || workspaceTomorrowISO();
+  return `<div class="action-tracking-fields">
+    <label class="ui-field ui-label">跟踪状态
+      <select class="ui-control" name="tracking_state">
+        <option value="active" ${state === 'active' ? 'selected' : ''}>推进中</option>
+        <option value="snoozed" ${state === 'snoozed' ? 'selected' : ''}>暂缓至某天</option>
+        <option value="someday" ${state === 'someday' ? 'selected' : ''}>搁置（以后再说）</option>
+      </select>
+    </label>
+    <label class="ui-field ui-label action-snooze-date-field${state === 'snoozed' ? '' : ' hidden'}">唤醒日期
+      <input class="ui-control" type="date" name="snooze_until" value="${wEscape(snoozeDate)}">
+    </label>
+  </div>`;
+}
+
+function bindActionTrackingSelect(form) {
+  const stateSelect = form?.elements?.tracking_state;
+  const dateField = form?.querySelector('.action-snooze-date-field');
+  const dateInput = form?.elements?.snooze_until;
+  if (!stateSelect || !dateField) return;
+  const sync = () => {
+    const isSnoozed = stateSelect.value === 'snoozed';
+    dateField.classList.toggle('hidden', !isSnoozed);
+    if (isSnoozed && dateInput && !dateInput.value) {
+      dateInput.value = workspaceTomorrowISO();
+    }
+  };
+  stateSelect.addEventListener('change', sync);
+  sync();
+}
+
+function reloadActionSourceCollection(source) {
+  const map = {
+    canvas: typeof fetchCanvasTodos === 'function' ? fetchCanvasTodos : null,
+    haoke: typeof fetchHaokeTodos === 'function' ? fetchHaokeTodos : null,
+    zhixuemeng: typeof fetchZhixuemengTodos === 'function' ? fetchZhixuemengTodos : null,
+    zhihuishu: typeof fetchZhihuishuTodos === 'function' ? fetchZhihuishuTodos : null,
+    ketangpai: typeof fetchKetangpaiTodos === 'function' ? fetchKetangpaiTodos : null,
+    tongjioj: typeof fetchTongjiojTodos === 'function' ? fetchTongjiojTodos : null,
+  };
+  return map[source] ? map[source]() : Promise.resolve();
+}
+
 function renderActionDetail() {
   const {action: a} = workspaceDetail;
   document.getElementById('action-detail-title').textContent = a.title;
   const body = document.getElementById('action-detail-body');
-  const meta = [a.project_name || a.course, a.done ? '已完成' : '',
-    a.highlighted ? '已加星标' : '', a.due_date ? `截止 ${a.due_date}${a.deadline_time ? ' ' + a.deadline_time : ''}` : '',
-    a.estimate_minutes ? `${a.estimate_minutes} 分钟` : ''].filter(Boolean);
+  const trackingLabel = a.tracking_state === 'snoozed' && a.snooze_until
+    ? `暂缓至 ${a.snooze_until}`
+    : (a.tracking_state === 'someday' ? '搁置中' : '');
+  const meta = [
+    a.tag_name,
+    a.track_name || a.project_name || a.course,
+    a.done ? '已完成' : '',
+    trackingLabel,
+    a.highlighted ? '已加星标' : '',
+    a.due_date ? `截止 ${a.due_date}${a.deadline_time ? ' ' + a.deadline_time : ''}` : '',
+    a.estimate_minutes ? `${a.estimate_minutes} 分钟` : '',
+  ].filter(Boolean);
+  const canEditTag = ['custom', 'recurring', 'project'].includes(a.source);
+  const canEditTrack = (a.source === 'custom' || a.source === 'project') && a.source !== 'recurring';
+  const canTrackState = a.source !== 'project_due' && a.source !== 'custom_subtask';
   body.innerHTML = `<p class="action-detail-meta">${meta.map(wEscape).join(' · ')}</p>
     <div class="action-detail-text">${wEscape(a.details || '暂无详细说明')}</div>
     ${a.original_name ? `<details class="action-original"><summary><svg class="project-disclosure-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg><span>原始标题</span></summary><p>${wEscape(a.original_name)}</p></details>` : ''}
     ${a.note ? `<p class="action-detail-text">备注：${wEscape(a.note)}</p>` : ''}
+    ${canTrackState ? `
+      <form id="action-meta-form" class="action-meta-controls">
+        <div class="action-meta-grid">
+          ${canEditTag ? buildActionTagSelectHtml(a) : ''}
+          ${canEditTrack ? buildActionTrackSelectHtml(a) : ''}
+        </div>
+        ${buildActionTrackingControlsHtml(a)}
+        <div class="action-meta-actions">
+          <button type="submit" class="ui-button ui-button--secondary ui-button--sm">保存归类与状态</button>
+        </div>
+      </form>` : ''}
     <div class="action-detail-buttons" id="action-primary-buttons"></div>
     ${a.source === 'project' && a.editable ? `<div id="project-action-subtasks">${renderSubtaskPanel('project', a.ref, a.subtasks)}</div>` : ''}
     <p id="action-detail-error" class="ui-error" role="alert"></p>`;
   body.querySelectorAll('details.action-original').forEach((d) => window.uiMotion?.enhanceDisclosure?.(d));
+  const metaForm = document.getElementById('action-meta-form');
+  if (metaForm) {
+    bindActionTrackingSelect(metaForm);
+    metaForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const submit = metaForm.querySelector('[type="submit"]');
+      const payload = {
+        tracking_state: metaForm.elements.tracking_state.value,
+        snooze_until: metaForm.elements.tracking_state.value === 'snoozed'
+          ? (metaForm.elements.snooze_until?.value || workspaceTomorrowISO())
+          : null,
+      };
+      if (metaForm.elements.tag_id) {
+        payload.tag_id = metaForm.elements.tag_id.value ? Number(metaForm.elements.tag_id.value) : null;
+      }
+      if (metaForm.elements.track_id) {
+        payload.track_id = metaForm.elements.track_id.value ? Number(metaForm.elements.track_id.value) : null;
+      }
+      if (a.editable && a.updated_at) {
+        payload.expected_updated_at = a.updated_at;
+      }
+      if (submit) submit.disabled = true;
+      try {
+        await workspaceWrite(`/api/actions/${encodeURIComponent(a.ref)}`, payload);
+        await reloadActionSourceCollection(a.source);
+        await refreshWorkspaceSurfaces();
+        await openActionDetail(a.ref);
+        showWorkspaceToast('已保存归类与跟踪状态', { tone: 'success' });
+      } catch (error) {
+        const errEl = document.getElementById('action-detail-error');
+        if (errEl) errEl.textContent = error.message;
+      } finally {
+        if (submit) submit.disabled = false;
+      }
+    });
+  }
   const buttons = document.getElementById('action-primary-buttons');
   const dangerGroup = wNode('div', 'action-detail-danger-group');
   const button = (label, fn, primary = false, danger = false) => {
@@ -189,12 +339,14 @@ function renderActionDetail() {
   } else if (a.done && canCompleteOrReopen && (a.editable || ['canvas', 'haoke', 'zhixuemeng', 'zhihuishu', 'ketangpai', 'tongjioj', 'project', 'custom', 'recurring'].includes(a.source))) {
     button(a.source === 'recurring' ? '撤销本次完成' : '重新开启事项', () => saveActionCompletion(false));
   }
-  if (a.project_id) button('进入项目', () => { closeActionDetail({ force: true }); openProjectsView(a.project_id); });
-  if (a.editable && a.source === 'project' && a.project_id && a.task_id) {
+  if (a.track_id || a.project_id) {
+    button('所属主线', () => { closeActionDetail({ force: true }); openTrackDrawer(a.track_id || a.project_id); });
+  }
+  if (a.editable && a.source === 'project' && (a.track_id || a.project_id) && (a.task_id || a.id)) {
     button('删除事项', () => {
       closeActionDetail({ force: true });
-      if (typeof confirmDeleteProjectTask === 'function') {
-        confirmDeleteProjectTask(a.project_id, a.task_id);
+      if (typeof deleteTrackStep === 'function') {
+        deleteTrackStep(a.track_id || a.project_id, a.task_id || a.id, a.title, a.ref);
       }
     }, false, true);
   }
@@ -244,12 +396,18 @@ function renderActionDetail() {
 
 function renderActionEditor() {
   const a = workspaceDetail.action;
+  const canEditTag = ['custom', 'recurring', 'project'].includes(a.source);
+  const canEditTrack = (a.source === 'custom' || a.source === 'project') && a.source !== 'recurring';
   workspaceDetail.editorInitial = {
     title: String(a.title || ''),
     details: String(a.details || ''),
     highlighted: Boolean(a.highlighted),
     due_date: String(a.due_date || ''),
     estimate_minutes: a.estimate_minutes ? String(a.estimate_minutes) : '',
+    tag_id: a.tag_id != null ? String(a.tag_id) : '',
+    track_id: (a.track_id ?? a.project_id) != null ? String(a.track_id ?? a.project_id) : '',
+    tracking_state: String(a.tracking_state || 'active'),
+    snooze_until: String(a.snooze_until || workspaceTomorrowISO()),
   };
   const body = document.getElementById('action-detail-body');
   const titleLen = workspaceDetail.editorInitial.title.length;
@@ -262,12 +420,20 @@ function renderActionEditor() {
       <input class="ui-control" name="title" required maxlength="40" value="${wEscape(a.title)}">
     </label>
     <label class="ui-field ui-label">详细说明<textarea class="ui-control" name="details" rows="7" maxlength="12000" placeholder="步骤、材料和完成标准">${wEscape(a.details || '')}</textarea></label>
-    <label class="ui-field ui-label">截止日期（选填）<input class="ui-control" type="date" name="due_date" value="${wEscape(a.due_date || '')}"></label>
+    <div class="action-meta-grid">
+      <label class="ui-field ui-label">截止日期（选填）<input class="ui-control" type="date" name="due_date" value="${wEscape(a.due_date || '')}"></label>
+      <label class="ui-field ui-label">预计分钟数<input class="ui-control" type="number" min="1" max="1440" name="estimate_minutes" value="${a.estimate_minutes || ''}"></label>
+    </div>
+    <div class="action-meta-grid">
+      ${canEditTag ? buildActionTagSelectHtml(a) : ''}
+      ${canEditTrack ? buildActionTrackSelectHtml(a) : ''}
+    </div>
+    ${buildActionTrackingControlsHtml(a)}
     ${a.source !== 'recurring' ? `<label class="ui-checkbox-label"><input type="checkbox" class="ui-checkbox" name="highlighted" ${a.highlighted ? 'checked' : ''}>加星标</label>` : ''}
-    <label class="ui-field ui-label">预计分钟数<input class="ui-control" type="number" min="1" max="1440" name="estimate_minutes" value="${a.estimate_minutes || ''}"></label>
     <p class="ui-error" id="action-detail-error" role="alert"></p>
     <div class="project-modal-actions"><button type="button" class="ui-button ui-button--secondary" id="action-edit-cancel">取消</button><button type="submit" class="ui-button ui-button--primary">保存事项</button></div></form>`;
   const form = document.getElementById('action-edit-form');
+  bindActionTrackingSelect(form);
   const titleInput = form.elements.title;
   const counterEl = document.getElementById('action-title-counter');
   titleInput.addEventListener('input', () => {
@@ -279,6 +445,9 @@ function renderActionEditor() {
     event.preventDefault();
     const payload = Object.fromEntries(new FormData(form));
     payload.estimate_minutes = payload.estimate_minutes ? Number(payload.estimate_minutes) : null;
+    if (form.elements.tag_id) payload.tag_id = payload.tag_id ? Number(payload.tag_id) : null;
+    if (form.elements.track_id) payload.track_id = payload.track_id ? Number(payload.track_id) : null;
+    if (payload.tracking_state !== 'snoozed') payload.snooze_until = null;
     if (form.elements.highlighted) payload.highlighted = form.elements.highlighted.checked;
     if (payload.title === a.title) delete payload.title;
     if (a.updated_at) payload.expected_updated_at = a.updated_at;
@@ -537,9 +706,11 @@ function renderForwardAgenda() {
   const data = workspaceTodayData;
   const container = document.getElementById('today-schedule-content');
   if (!data || !container) return;
-  container.setAttribute('aria-busy', 'false'); container.replaceChildren();
+  container.setAttribute('aria-busy', 'false');
+  container.replaceChildren();
 
   const todayDay = data.days?.[0];
+  const tomorrowDay = data.days?.[1];
   const todaySub = document.getElementById('today-schedule-sub');
   if (!todayDay) {
     if (todaySub) todaySub.textContent = '今日无安排';
@@ -547,23 +718,81 @@ function renderForwardAgenda() {
     return;
   }
 
-  // Timeline = today's courses + actual time blocks only (agenda.days[0].timed);
-  // never deadlines/planned-only/future spill.
+  // Timeline = courses + actual time blocks only (agenda.days[0/1].timed).
   const timed = [...(todayDay.timed || [])].sort((a, b) => (a.start_time || '').localeCompare(b.start_time || ''));
+  const tomorrowTimed = [...(tomorrowDay?.timed || [])].sort((a, b) => (a.start_time || '').localeCompare(b.start_time || ''));
 
-  if (todaySub) todaySub.textContent = timed.length ? `${timed.length} 项日程` : '今日无安排';
+  if (todaySub) {
+    if (timed.length && tomorrowTimed.length) {
+      todaySub.textContent = `${timed.length} 项日程 · 明日 ${tomorrowTimed.length} 项`;
+    } else if (timed.length) {
+      todaySub.textContent = `${timed.length} 项日程`;
+    } else if (tomorrowTimed.length) {
+      todaySub.textContent = `今日无安排 · 明日 ${tomorrowTimed.length} 项`;
+    } else {
+      todaySub.textContent = '今日无安排';
+    }
+  }
 
-  if (!timed.length) {
+  if (!timed.length && !tomorrowTimed.length) {
     renderTodayScheduleEmptyState(container, '今天没有日程安排', '今日的课程与时段安排会显示在这里');
     return;
   }
 
-  const group = wNode('section', 'forward-day');
-  group.append(wNode('h3', '', workspaceDateLabel(todayDay.date)));
+  if (timed.length) {
+    const group = wNode('section', 'forward-day');
+    group.append(wNode('h3', '', workspaceDateLabel(todayDay.date)));
+    timed.forEach((event) => group.append(agendaEventButton(event)));
+    container.append(group);
+  } else {
+    const emptyToday = wNode('section', 'forward-day forward-day--empty-today');
+    emptyToday.append(wNode('h3', '', workspaceDateLabel(todayDay.date)));
+    const row = wNode('div', 'forward-today-empty-row');
+    row.append(wNode('p', 'muted', '今天没有课程或时段安排'));
+    const addBtn = wNode('button', 'ui-button ui-button--secondary ui-button--sm', '添加今日安排');
+    addBtn.type = 'button';
+    addBtn.onclick = () => {
+      if (typeof openScheduleItemModal === 'function') {
+        openScheduleItemModal('one-off', null, { date: workspaceTodayISO() });
+      }
+    };
+    row.append(addBtn);
+    emptyToday.append(row);
+    container.append(emptyToday);
+  }
 
-  timed.forEach(event => group.append(agendaEventButton(event)));
-
-  container.append(group);
+  if (tomorrowDay && tomorrowTimed.length > 0) {
+    if (timed.length <= 2) {
+      const tomorrowGroup = wNode('section', 'forward-day forward-tomorrow');
+      const head = wNode('div', 'forward-tomorrow-head');
+      head.append(
+        wNode('h3', '', `明日预告 · ${workspaceDateLabel(tomorrowDay.date)}`),
+        wNode('span', 'ui-count-pill', String(tomorrowTimed.length)),
+      );
+      tomorrowGroup.append(head);
+      tomorrowTimed.forEach((event) => tomorrowGroup.append(agendaEventButton(event)));
+      container.append(tomorrowGroup);
+    } else {
+      const tomorrowGroup = wNode('section', 'forward-day forward-tomorrow is-compact');
+      const details = document.createElement('details');
+      details.className = 'forward-tomorrow-disclosure';
+      const summary = document.createElement('summary');
+      const first = tomorrowTimed[0];
+      const previewText = `${first.start_time} ${first.title}${tomorrowTimed.length > 1 ? ' 等' : ''}`;
+      summary.append(
+        wNode('span', 'forward-tomorrow-summary-title', `明日预告 · ${tomorrowTimed.length} 项安排`),
+        wNode('small', 'forward-tomorrow-summary-meta', previewText),
+      );
+      const list = wNode('div', 'forward-tomorrow-list');
+      tomorrowTimed.forEach((event) => list.append(agendaEventButton(event)));
+      details.append(summary, list);
+      window.uiMotion?.enhanceDisclosure?.(details);
+      tomorrowGroup.append(details);
+      container.append(tomorrowGroup);
+    }
+  } else if (tomorrowDay && timed.length > 0 && timed.length <= 2) {
+    container.append(wNode('p', 'forward-tomorrow-empty', '明日预告：暂无课程或时段安排'));
+  }
 }
 
 let workspaceSearchOpener = null;
@@ -627,7 +856,7 @@ async function openActionSearch() {
       list.replaceChildren();
       renderedButtons = [];
       const q = input.value.trim().toLocaleLowerCase();
-      const matchedActions = actions.filter(a => [a.title, a.details, a.project_name, a.course].filter(Boolean).join(' ').toLocaleLowerCase().includes(q));
+      const matchedActions = actions.filter(a => [a.title, a.details, a.track_name, a.project_name, a.course, a.tag_name].filter(Boolean).join(' ').toLocaleLowerCase().includes(q));
       const matchedSchedules = scheduleItems.filter(s => [s.title, s.details, s.location].filter(Boolean).join(' ').toLocaleLowerCase().includes(q));
       let optionCounter = 0;
       matchedActions.forEach(a => {

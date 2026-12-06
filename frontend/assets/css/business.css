@@ -985,8 +985,19 @@
 
 .agent-mode-choices {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--space-2);
+}
+
+.agent-personal-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.agent-personal-field .agent-field-help {
+  margin: 0;
+  padding-left: calc(var(--checkbox-size, 16px) + var(--space-2));
 }
 
 .agent-mode-card {
@@ -1054,7 +1065,7 @@
   color: var(--color-text-secondary);
 }
 
-@media (max-width: 640px) {
+@media (max-width: 900px) {
   .agent-mode-choices {
     grid-template-columns: minmax(0, 1fr);
   }

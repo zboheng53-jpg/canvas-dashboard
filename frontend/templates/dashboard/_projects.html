@@ -1,125 +1,39 @@
-<section class="dashboard-view dashboard-placeholder-view hidden" id="dashboard-view-projects" data-view-panel="projects">
-  <div class="card project-manager-card">
-    <div class="project-manager-heading">
-      <div>
-        <h1>长期项目</h1>
-      </div>
-      <div class="project-header-actions">
-        <button type="button" class="ui-button ui-button--primary project-button-primary" id="project-new-header-btn" onclick="openProjectModal()">＋ 新建项目</button>
-      </div>
+<dialog class="action-dialog track-drawer-dialog" id="track-drawer-dialog" aria-labelledby="track-drawer-title">
+  <div class="action-dialog-head">
+    <div>
+      <h2 id="track-drawer-title">长期主线</h2>
     </div>
-    <p id="project-manager-status" class="ui-feedback ui-feedback--neutral project-manager-status" role="status" aria-live="polite"></p>
-    <div class="project-manager-layout">
-      <aside class="project-browser" aria-label="项目列表">
-        <div class="project-tabs" role="tablist" aria-label="项目状态筛选">
-          <button type="button" class="ui-button ui-button--choice project-tab-btn active" data-tab="active" role="tab" aria-selected="true" onclick="switchProjectTab('active')">进行中 <span id="active-project-count">0</span></button>
-          <button type="button" class="ui-button ui-button--choice project-tab-btn" data-tab="completed" role="tab" aria-selected="false" onclick="switchProjectTab('completed')">已完成 <span id="completed-project-count">0</span></button>
-          <button type="button" class="ui-button ui-button--choice project-tab-btn" data-tab="archived" role="tab" aria-selected="false" onclick="switchProjectTab('archived')">暂放 <span id="archived-project-count">0</span></button>
-        </div>
-        <div id="project-manager-list" class="project-manager-list" aria-live="polite" aria-busy="false">
-          <div class="ui-empty ui-empty--compact project-list-empty"><strong>还没有进行中的项目</strong></div>
-        </div>
-      </aside>
-      <section id="project-detail" class="project-detail" aria-live="polite">
-        <div class="ui-empty project-detail-empty">
-          <span class="ui-empty__art" aria-hidden="true">
-            <svg class="ui-empty-svg" width="72" height="64" viewBox="0 0 72 64" fill="none" xmlns="http://www.w3.org/2000/svg">
-              <circle cx="36" cy="32" r="27" fill="var(--color-empty-halo)" stroke="var(--color-empty-halo-ring)" stroke-width="1"/>
-              <path d="M22 18V15.5C22 14.3954 22.8954 13.5 24 13.5H30.5C31.6046 13.5 32.5 14.3954 32.5 15.5V18" fill="var(--color-empty-surface)" stroke="var(--color-empty-stroke)" stroke-width="1.4"/>
-              <rect x="18" y="18" width="36" height="30" rx="6" fill="var(--color-empty-surface)" stroke="var(--color-empty-stroke)" stroke-width="1.4" stroke-dasharray="3.5 3"/>
-              <path d="M26 33H46" stroke="var(--color-empty-stroke-soft)" stroke-width="1.5" stroke-linecap="round"/>
-              <circle cx="26" cy="33" r="3.2" fill="var(--color-empty-accent)" stroke="var(--color-empty-accent)" stroke-width="1.4"/>
-              <circle cx="36" cy="33" r="3.2" fill="var(--color-empty-surface)" stroke="var(--color-empty-accent)" stroke-width="1.5"/>
-              <circle cx="46" cy="33" r="3.2" fill="var(--color-empty-surface)" stroke="var(--color-empty-accent-soft)" stroke-width="1.5"/>
-              <path d="M52.5 13.5L53.2 15.8L55.5 16.5L53.2 17.2L52.5 19.5L51.8 17.2L49.5 16.5L51.8 15.8L52.5 13.5Z" fill="var(--color-empty-accent-soft)"/>
-            </svg>
-          </span>
-          <strong>暂无长期项目</strong>
-          <p>新建一个项目，开始组织长期目标。</p>
-          <button type="button" class="ui-button ui-button--primary project-button-primary" onclick="openProjectModal()">新建项目</button>
-        </div>
-      </section>
+    <div class="track-drawer-head-actions">
+      <button type="button" class="ui-button ui-button--primary ui-button--sm" id="track-drawer-new-btn" onclick="openTrackEditorModal()">＋ 新建主线</button>
+      <button type="button" class="ui-icon-button" aria-label="关闭长期主线" onclick="closeTrackDrawer()">×</button>
     </div>
   </div>
-</section>
-
-<div class="project-modal-backdrop hidden" id="project-editor-modal">
-  <div class="project-modal-card" role="dialog" aria-modal="true" aria-labelledby="project-editor-title">
-    <div class="project-modal-header">
-      <div><h2 id="project-editor-title">新建项目</h2></div>
-      <button type="button" class="ui-icon-button project-modal-close" onclick="closeProjectModal()" aria-label="关闭">×</button>
-    </div>
-    <form id="project-editor-form" class="project-modal-form">
-      <input type="hidden" name="project_id">
-      <label class="ui-field ui-label">项目名称<input name="name" required maxlength="100" autocomplete="off" class="ui-control"></label>
-      <label class="ui-field ui-label">一句话目标<textarea name="objective" maxlength="240" rows="3" placeholder="这个项目最终希望达成什么？" class="ui-control"></textarea></label>
-      <label class="ui-field ui-label">项目截止日期（可选）<input name="due_date" type="date" class="ui-control"></label>
-      <p class="ui-error project-modal-error" id="project-editor-error" role="alert"></p>
-      <div class="project-modal-actions">
-        <button type="button" class="ui-button ui-button--secondary project-button-secondary" onclick="closeProjectModal()">取消</button>
-        <button type="submit" class="ui-button ui-button--primary project-button-primary">保存项目</button>
-      </div>
-    </form>
+  <p id="project-manager-status" class="ui-feedback ui-feedback--neutral project-manager-status" role="status" aria-live="polite"></p>
+  <div class="project-tabs track-drawer-tabs" role="tablist" aria-label="主线状态筛选">
+    <button type="button" class="ui-button ui-button--choice project-tab-btn active" data-tab="active" role="tab" aria-selected="true" onclick="switchProjectTab('active')">进行中 <span id="active-project-count">0</span></button>
+    <button type="button" class="ui-button ui-button--choice project-tab-btn" data-tab="paused" role="tab" aria-selected="false" onclick="switchProjectTab('paused')">已暂放 <span id="paused-track-count">0</span></button>
+    <button type="button" class="ui-button ui-button--choice project-tab-btn" data-tab="completed" role="tab" aria-selected="false" onclick="switchProjectTab('completed')">已完成 <span id="completed-project-count">0</span></button>
   </div>
-</div>
-
-<div class="project-modal-backdrop hidden" id="project-task-modal">
-  <div class="project-modal-card" role="dialog" aria-modal="true" aria-labelledby="project-task-title">
-    <div class="project-modal-header">
-      <div><h2 id="project-task-title">添加任务</h2></div>
-      <button type="button" class="ui-icon-button project-modal-close" onclick="closeProjectTaskModal()" aria-label="关闭">×</button>
-    </div>
-    <form id="project-task-form" class="project-modal-form">
-      <input type="hidden" name="project_id">
-      <input type="hidden" name="task_id">
-      <label class="ui-field ui-label">任务名称<input name="name" required maxlength="40" autocomplete="off" class="ui-control"></label>
-      <label class="ui-field ui-label">详细说明<textarea name="details" rows="5" maxlength="12000" class="ui-control" placeholder="步骤、材料与完成标准"></textarea></label>
-      <label class="ui-field ui-label">预计分钟数<input name="estimate_minutes" type="number" min="1" max="1440" class="ui-control"></label>
-      <label class="ui-field ui-label">所属分组<select name="group_id" class="ui-control"></select></label>
-      <label class="ui-field ui-label">最晚截止日期（可选）<input name="due_date" type="date" class="ui-control"></label>
-      <label class="ui-checkbox-label project-check-option"><input name="highlighted" type="checkbox" class="ui-checkbox"> 加星标</label>
-      <p class="ui-error project-modal-error" id="project-task-error" role="alert"></p>
-      <div class="project-modal-actions">
-        <button type="button" class="ui-button ui-button--danger is-danger hidden" id="project-task-delete-btn">删除任务</button>
-        <button type="button" class="ui-button ui-button--secondary project-button-secondary" onclick="closeProjectTaskModal()">取消</button>
-        <button type="submit" class="ui-button ui-button--primary project-button-primary">保存任务</button>
-      </div>
-    </form>
+  <div class="track-drawer-layout">
+    <div id="track-drawer-list" class="track-drawer-list" aria-live="polite" aria-busy="false"></div>
+    <section id="track-drawer-detail" class="track-drawer-detail" aria-live="polite"></section>
   </div>
-</div>
+</dialog>
 
-<div class="project-modal-backdrop hidden" id="project-group-modal">
-  <div class="project-modal-card project-modal-card-small" role="dialog" aria-modal="true" aria-labelledby="project-group-title">
-    <div class="project-modal-header">
-      <div><h2 id="project-group-title">新建分组</h2></div>
-      <button type="button" class="ui-icon-button project-modal-close" onclick="closeProjectGroupModal()" aria-label="关闭">×</button>
-    </div>
-    <form id="project-group-form" class="project-modal-form">
-      <input type="hidden" name="project_id">
-      <input type="hidden" name="group_id">
-      <label class="ui-field ui-label">分组名称<input name="name" required maxlength="80" autocomplete="off" class="ui-control"></label>
-      <p class="ui-error project-modal-error" id="project-group-error" role="alert"></p>
-      <div class="project-modal-actions">
-        <button type="button" class="ui-button ui-button--secondary project-button-secondary" onclick="closeProjectGroupModal()">取消</button>
-        <button type="submit" class="ui-button ui-button--primary project-button-primary">保存分组</button>
-      </div>
-    </form>
+<dialog class="action-dialog track-editor-dialog" id="track-editor-dialog" aria-labelledby="track-editor-title">
+  <div class="action-dialog-head">
+    <h2 id="track-editor-title">新建主线</h2>
+    <button type="button" class="ui-icon-button" aria-label="关闭主线编辑" onclick="closeTrackEditorModal()">×</button>
   </div>
-</div>
-
-
-
-<div class="project-modal-backdrop hidden" id="project-confirm-modal">
-  <div class="project-modal-card project-modal-card-small" role="dialog" aria-modal="true" aria-labelledby="project-confirm-title">
-    <div class="project-modal-header">
-      <div><h2 id="project-confirm-title">确认操作</h2></div>
-      <button type="button" class="ui-icon-button project-modal-close" onclick="closeProjectConfirmModal(false)" aria-label="关闭">×</button>
-    </div>
-    <p class="project-confirm-copy" id="project-confirm-copy"></p>
+  <form id="track-editor-form" class="project-modal-form">
+    <input type="hidden" name="track_id">
+    <label class="ui-field ui-label">主线名称<input name="name" required maxlength="100" autocomplete="off" placeholder="例如：毕业设计、六级备考、暑期实习" class="ui-control"></label>
+    <label class="ui-field ui-label">一句话目标<textarea name="objective" maxlength="240" rows="3" placeholder="这条主线希望持续推进什么？" class="ui-control"></textarea></label>
+    <label class="ui-field ui-label">目标日期（可选）<input name="due_date" type="date" class="ui-control"></label>
+    <p class="ui-error project-modal-error" id="track-editor-error" role="alert"></p>
     <div class="project-modal-actions">
-      <button type="button" class="ui-button ui-button--secondary project-button-secondary" onclick="closeProjectConfirmModal(false)">取消</button>
-      <button type="button" class="ui-button ui-button--danger project-button-danger" id="project-confirm-submit">确认</button>
+      <button type="button" class="ui-button ui-button--secondary" onclick="closeTrackEditorModal()">取消</button>
+      <button type="submit" class="ui-button ui-button--primary">保存主线</button>
     </div>
-  </div>
-</div>
-
+  </form>
+</dialog>

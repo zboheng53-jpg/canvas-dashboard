@@ -320,6 +320,15 @@
     border-radius: 8px !important;
   }
 
+  .add-todo-form .new-todo-tag-select {
+    flex: 1 1 auto !important;
+    min-width: 84px !important;
+    max-width: none !important;
+    height: 38px !important;
+    font-size: 12px !important;
+    border-radius: 8px !important;
+  }
+
   .add-todo-form button {
     height: 38px !important;
     padding: 0 16px !important;
