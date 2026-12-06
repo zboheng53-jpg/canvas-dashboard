@@ -452,14 +452,14 @@ def _tags_by_id(username):
     return {t["id"]: t for t in _tags_list(username) if "id" in t}
 
 
-def _tag_create(username, name, color=None):
+def _tag_create(username, name, color=None, *, actor="web"):
     clean_name = str(name or "").strip()
     if not clean_name or len(clean_name) > 24:
         raise ValueError("标签名称须为 1–24 字")
     if color is not None and color not in TAG_COLORS:
         raise ValueError("无效的标签颜色")
     if _tag_store and hasattr(_tag_store, "create_tag"):
-        return _tag_store.create_tag(username, clean_name, color=color or "indigo")
+        return _tag_store.create_tag(username, clean_name, color=color or "indigo", actor=actor)
     created = {}
     now_iso = datetime.now(CST).isoformat()
     norm = _normalize_tag_name(clean_name)
@@ -486,23 +486,24 @@ def _tag_create(username, name, color=None):
         return data
 
     locked_json_update(_tags_file(username), {"next_id": 1, "tags": []}, mutate)
+    agent_ledger.record_entity_event(username, "tag", "created", str(created["id"]), {"name": created["name"], "color": created.get("color")}, actor=actor)
     return created
 
 
-def _tag_get_or_create(username, name, color=None):
+def _tag_get_or_create(username, name, color=None, *, actor="web"):
     clean_name = str(name or "").strip()
     if not clean_name or len(clean_name) > 24:
         raise ValueError("标签名称须为 1–24 字")
     if _tag_store and hasattr(_tag_store, "get_or_create_tag"):
-        return _tag_store.get_or_create_tag(username, clean_name, color=color or "indigo")
+        return _tag_store.get_or_create_tag(username, clean_name, color=color or "indigo", actor=actor)
     norm = _normalize_tag_name(clean_name)
     existing = next((t for t in _tags_list(username) if _normalize_tag_name(t.get("name")) == norm), None)
     if existing:
         return existing
-    return _tag_create(username, clean_name, color=color)
+    return _tag_create(username, clean_name, color=color, actor=actor)
 
 
-def _tag_rename(username, tag_id, name, color=None):
+def _tag_rename(username, tag_id, name, color=None, *, actor="web"):
     clean_name = str(name or "").strip()
     if not clean_name or len(clean_name) > 24:
         raise ValueError("标签名称须为 1–24 字")
@@ -511,10 +512,11 @@ def _tag_rename(username, tag_id, name, color=None):
     if _tag_store and hasattr(_tag_store, "rename_tag"):
         fn = _tag_store.rename_tag
         sig = inspect.signature(fn)
+        kwargs = {"actor": actor} if "actor" in sig.parameters else {}
         if "color" in sig.parameters:
-            tag = fn(username, tag_id, clean_name, color=color)
+            tag = fn(username, tag_id, clean_name, color=color, **kwargs)
         else:
-            tag = fn(username, tag_id, clean_name)
+            tag = fn(username, tag_id, clean_name, **kwargs)
         if tag is None:
             raise LookupError("未找到指定标签")
         return tag
@@ -540,12 +542,13 @@ def _tag_rename(username, tag_id, name, color=None):
     locked_json_update(_tags_file(username), {"next_id": 1, "tags": []}, mutate)
     if not updated:
         raise LookupError("未找到指定标签")
+    agent_ledger.record_entity_event(username, "tag", "updated", str(updated["id"]), {"name": updated["name"], "color": updated.get("color")}, actor=actor)
     return updated
 
 
-def _tag_delete(username, tag_id):
+def _tag_delete(username, tag_id, *, actor="web"):
     if _tag_store and hasattr(_tag_store, "delete_tag"):
-        deleted = _tag_store.delete_tag(username, tag_id)
+        deleted = _tag_store.delete_tag(username, tag_id, actor=actor)
         if not deleted:
             raise LookupError("未找到指定标签")
         return True
@@ -580,6 +583,7 @@ def _tag_delete(username, tag_id):
                     s["tag_id"] = None
             return store
         locked_json_update(series_path, recurring_todo_store._empty_store(), clear_series)
+    agent_ledger.record_entity_event(username, "tag", "deleted", str(tag_id), {}, actor=actor)
     return True
 
 
@@ -593,43 +597,57 @@ def _tracks_by_id(username):
     return {t["id"]: t for t in _load_tracks(username) if "id" in t}
 
 
-def _track_create(username, payload):
+def _track_create(username, payload, *, actor="web"):
     if hasattr(project_store, "create_track"):
-        return project_store.create_track(username, payload)
-    return project_store.create_project(username, payload)
+        return project_store.create_track(username, payload, actor=actor)
+    track = project_store.create_project(username, payload)
+    agent_ledger.record_entity_event(username, "track", "created", str(track["id"]), {"name": track.get("name"), "status": track.get("status")}, actor=actor)
+    return track
 
 
-def _track_update(username, track_id, changes):
+def _track_update(username, track_id, changes, *, actor="web"):
     if hasattr(project_store, "update_track"):
-        return project_store.update_track(username, track_id, changes)
-    return project_store.update_project(username, track_id, changes)
+        return project_store.update_track(username, track_id, changes, actor=actor)
+    track = project_store.update_project(username, track_id, changes)
+    if track is not None:
+        agent_ledger.record_entity_event(username, "track", "updated", str(track["id"]), {"name": track.get("name"), "status": track.get("status")}, actor=actor)
+    return track
 
 
-def _track_pause(username, track_id):
+def _track_pause(username, track_id, *, actor="web"):
     if hasattr(project_store, "pause_track"):
-        return project_store.pause_track(username, track_id)
-    return project_store.archive_project(username, track_id)
+        return project_store.pause_track(username, track_id, actor=actor)
+    track = project_store.archive_project(username, track_id)
+    if track is not None:
+        agent_ledger.record_entity_event(username, "track", "paused", str(track["id"]), {"name": track.get("name"), "status": track.get("status")}, actor=actor)
+    return track
 
 
-def _track_complete(username, track_id):
+def _track_complete(username, track_id, *, actor="web"):
     if hasattr(project_store, "complete_track"):
-        return project_store.complete_track(username, track_id)
-    return project_store.complete_project(username, track_id)
+        return project_store.complete_track(username, track_id, actor=actor)
+    track = project_store.complete_project(username, track_id)
+    if track is not None:
+        agent_ledger.record_entity_event(username, "track", "completed", str(track["id"]), {"name": track.get("name"), "status": track.get("status")}, actor=actor)
+    return track
 
 
-def _track_reopen(username, track_id):
+def _track_reopen(username, track_id, *, actor="web"):
     if hasattr(project_store, "reopen_track"):
-        return project_store.reopen_track(username, track_id)
-    return project_store.reopen_project(username, track_id)
+        return project_store.reopen_track(username, track_id, actor=actor)
+    track = project_store.reopen_project(username, track_id)
+    if track is not None:
+        agent_ledger.record_entity_event(username, "track", "reopened", str(track["id"]), {"name": track.get("name"), "status": track.get("status")}, actor=actor)
+    return track
 
 
 def _track_reviews_fallback_path(username):
     return user_paths.user_dir(username) / "track_reviews_fallback.json"
 
 
-def _track_review(username, track_id):
+def _track_review(username, track_id, *, actor="web"):
     if hasattr(project_store, "review_track"):
-        return project_store.review_track(username, track_id)
+        return project_store.review_track(username, track_id, actor=actor)
     now_iso = datetime.now(CST).isoformat()
     track = next((t for t in _load_tracks(username) if t.get("id") == track_id and not t.get("deleted_at")), None)
     if track is None:
@@ -640,6 +658,7 @@ def _track_review(username, track_id):
         lambda data: {**(data if isinstance(data, dict) else {}), str(track_id): now_iso},
     )
     track["last_reviewed_at"] = now_iso
+    agent_ledger.record_entity_event(username, "track", "reviewed", str(track["id"]), {"name": track.get("name"), "status": track.get("status")}, actor=actor)
     return track
 
 
@@ -1194,7 +1213,7 @@ def _find_task(username, prefs, identifier):
     if source in platform_sync.PLATFORMS:
         return next((task for task in _platform_tasks(username)
                      if agent_ledger.assignment_id(task["source"], task["id"]) == identifier), None)
-    if _can_access_personal(prefs) and source in ("custom", "recurring"):
+    if _can_access_personal(prefs) and source in ("custom", "recurring", "project"):
         return workspace._get_workspace_action(username, identifier)
     return None
 
@@ -1580,7 +1599,7 @@ def _upsert_schedule(username, args, actor):
     }
 
 
-def _resolve_task_tag_id(username, args):
+def _resolve_task_tag_id(username, args, *, actor="web"):
     if "tag_id" in args:
         tid = args["tag_id"]
         if tid is None or tid == 0:
@@ -1592,7 +1611,7 @@ def _resolve_task_tag_id(username, args):
         tag_name = args["tag"]
         if tag_name is None or not str(tag_name).strip():
             return None
-        return _tag_get_or_create(username, tag_name)["id"]
+        return _tag_get_or_create(username, tag_name, actor=actor)["id"]
     return ...
 
 
@@ -1602,15 +1621,18 @@ def _resolve_task_track_id(username, args):
     track_id = args["track_id"]
     if track_id is None or track_id == 0:
         return None
-    if track_id not in _tracks_by_id(username):
+    track = _tracks_by_id(username).get(track_id)
+    if track is None:
         raise LookupError("未找到指定长期主线")
+    if track.get("status") != "active":
+        raise ValueError("所属主线未处于进行中")
     return track_id
 
 
 def _create_custom_task(username, prefs, args, actor):
     title = short_title(args["title"])
     due_date = _parse_due_date_input(args.get("due_at"))
-    resolved_tag_id = _resolve_task_tag_id(username, args)
+    resolved_tag_id = _resolve_task_tag_id(username, args, actor=actor)
     tag_id = None if resolved_tag_id is ... else resolved_tag_id
     resolved_track_id = _resolve_task_track_id(username, args)
     track_id = None if resolved_track_id is ... else resolved_track_id
@@ -1643,8 +1665,22 @@ def _create_custom_task(username, prefs, args, actor):
             created.update(existing)
             return current
         now_iso = workspace._todo_timestamp()
+        todo_id = workspace._next_todo_id(username, current)
+        track_order = None
+        extra_track = {}
+        if track_id is not None:
+            existing_orders = [
+                t.get("track_order") or 0
+                for t in current
+                if t.get("track_id") == track_id and t.get("track_order") is not None
+            ]
+            track_order = max(existing_orders, default=-1) + 1
+            extra_track = {
+                "uid": f"project-task-{track_id}-{todo_id}@canvas-dashboard",
+                "legacy_ref": f"project:{track_id}:{todo_id}",
+            }
         todo = {
-            "id": workspace._next_todo_id(username, current),
+            "id": todo_id,
             "done": False,
             "created_at": now_iso,
             "updated_at": now_iso,
@@ -1654,9 +1690,11 @@ def _create_custom_task(username, prefs, args, actor):
             "subtasks": [],
             "tag_id": tag_id,
             "track_id": track_id,
+            "track_order": track_order,
             "tracking_state": "active",
             "snooze_until": None,
             "last_reviewed_at": None,
+            **extra_track,
             **payload,
             "request_fingerprint": fingerprint(payload),
         }
@@ -1737,10 +1775,10 @@ def _update_task_record(username, prefs, args, actor):
             platform_tracking=_platform_tracking_maps(username),
         )
 
-    if source == "custom":
+    if source in ("custom", "project"):
         if args.get("status") == "ignored":
             raise ValueError("个人待办不支持 ignored 状态，可使用 tracking_state='someday' 搁置或 delete_task 删除")
-        resolved_tag_id = _resolve_task_tag_id(username, args)
+        resolved_tag_id = _resolve_task_tag_id(username, args, actor=actor)
         resolved_track_id = _resolve_task_track_id(username, args)
         changes = {}
         if "title" in args:
@@ -1766,15 +1804,30 @@ def _update_task_record(username, prefs, args, actor):
             raise ValueError("请至少提供一项要更新的字段")
 
         updated_todo = {}
+        custom_ref = task.get("alt_ref") or identifier
 
         def update_todos(current):
             current = workspace._normalize_todos(current)
             for todo in current:
-                if workspace._custom_action_ref(todo) == identifier:
+                if workspace._custom_action_ref(todo) == custom_ref or todo.get("legacy_ref") == identifier:
                     check_version(todo, changes)
+                    prev_track_id = todo.get("track_id")
                     for k, v in changes.items():
                         if k != "expected_updated_at":
                             todo[k] = v
+                    if "track_id" in changes:
+                        new_track_id = changes["track_id"]
+                        if new_track_id is not None and new_track_id != prev_track_id:
+                            existing_orders = [
+                                t.get("track_order") or 0
+                                for t in current
+                                if t.get("id") != todo.get("id") and t.get("track_id") == new_track_id and t.get("track_order") is not None
+                            ]
+                            todo["track_order"] = max(existing_orders, default=-1) + 1
+                            todo.setdefault("uid", f"project-task-{new_track_id}-{todo['id']}@canvas-dashboard")
+                            todo.setdefault("legacy_ref", f"project:{new_track_id}:{todo['id']}")
+                        elif new_track_id is None:
+                            todo["track_order"] = None
                     if "done" in changes:
                         todo["completed_at"] = workspace._todo_timestamp() if changes["done"] else None
                     if t_state is not None:
@@ -1796,11 +1849,14 @@ def _update_task_record(username, prefs, args, actor):
         locked_json_update(workspace._todos_file(username), [], update_todos)
         if not updated_todo:
             raise LookupError("未找到此个人待办")
+        if changes.get("done") is True and updated_todo.get("track_id") and hasattr(project_store, "touch_track_progress"):
+            project_store.touch_track_progress(username, updated_todo["track_id"], updated_todo.get("completed_at"))
+        canon_ref = workspace._custom_action_ref(updated_todo)
         agent_ledger.record_entity_event(
             username,
             "custom_todo",
             "updated",
-            identifier,
+            canon_ref,
             {
                 "title": updated_todo.get("text"),
                 "due_at": updated_todo.get("due_date"),
@@ -1815,7 +1871,7 @@ def _update_task_record(username, prefs, args, actor):
         tags_map = _tags_by_id(username)
         tracks_map = _tracks_by_id(username)
         return _public_task(
-            {**updated_todo, "ref": identifier, "title": updated_todo.get("text", ""), "source": "custom"},
+            {**updated_todo, "ref": canon_ref, "title": updated_todo.get("text", ""), "source": "custom"},
             prefs,
             username=username,
             tags_map=tags_map,
@@ -1827,12 +1883,12 @@ def _update_task_record(username, prefs, args, actor):
         orig_due = task["original_due_date"]
         if "status" in args:
             if args["status"] == "completed":
-                recurring_todo_store.complete_occurrence(username, series_id, orig_due, True)
+                recurring_todo_store.complete_occurrence(username, series_id, orig_due, True, actor=actor)
             elif args["status"] == "pending":
-                recurring_todo_store.complete_occurrence(username, series_id, orig_due, False)
-                recurring_todo_store.skip_occurrence(username, series_id, orig_due, False)
+                recurring_todo_store.complete_occurrence(username, series_id, orig_due, False, actor=actor)
+                recurring_todo_store.skip_occurrence(username, series_id, orig_due, False, actor=actor)
             elif args["status"] == "ignored":
-                recurring_todo_store.skip_occurrence(username, series_id, orig_due, True)
+                recurring_todo_store.skip_occurrence(username, series_id, orig_due, True, actor=actor)
         occ_changes = {}
         if "title" in args:
             occ_changes["title"] = short_title(args["title"])
@@ -1840,38 +1896,19 @@ def _update_task_record(username, prefs, args, actor):
             occ_changes["details"] = action_fields({"details": args["details"]})["details"]
         if "due_at" in args:
             occ_changes["due_date"] = _parse_due_date_input(args["due_at"])
+        resolved_tag_id = _resolve_task_tag_id(username, args, actor=actor)
+        if resolved_tag_id is not ...:
+            occ_changes["tag_id"] = resolved_tag_id
+        if t_state is not None:
+            occ_changes["tracking_state"] = t_state
+        elif snooze_clean is not ... and snooze_clean is not None:
+            occ_changes["tracking_state"] = "snoozed"
+        if snooze_clean is not ...:
+            occ_changes["snooze_until"] = snooze_clean
+        if review:
+            occ_changes["review"] = True
         if occ_changes:
-            recurring_todo_store.update_occurrence(username, series_id, orig_due, occ_changes)
-        resolved_tag_id = _resolve_task_tag_id(username, args)
-        if resolved_tag_id is not ... or t_state is not None or snooze_clean is not ... or review:
-            def patch_series_meta(store):
-                for s in (store or {}).get("series", []):
-                    if s.get("id") == series_id and not s.get("deleted_at"):
-                        if resolved_tag_id is not ...:
-                            s["tag_id"] = resolved_tag_id
-                        occ = s.setdefault("occurrences", {}).setdefault(orig_due, {})
-                        if t_state is not None:
-                            occ["tracking_state"] = t_state
-                        elif snooze_clean is not ... and snooze_clean is not None:
-                            occ["tracking_state"] = "snoozed"
-                        if snooze_clean is not ...:
-                            occ["snooze_until"] = snooze_clean
-                        if occ.get("tracking_state") in ("active", "someday"):
-                            occ["snooze_until"] = None
-                        if review:
-                            occ["last_reviewed_at"] = now_iso
-                        s["updated_at"] = now_iso
-                        break
-                return store
-            locked_json_update(recurring_todo_store._store_file(username), recurring_todo_store._empty_store(), patch_series_meta)
-        agent_ledger.record_entity_event(
-            username,
-            "recurring_todo",
-            "updated",
-            identifier,
-            {"title": occ_changes.get("title") or task.get("title"), "status": args.get("status")},
-            actor=actor,
-        )
+            recurring_todo_store.update_occurrence(username, series_id, orig_due, occ_changes, actor=actor)
         refreshed = _find_task(username, prefs, identifier)
         return _public_task(refreshed, prefs, username=username, tags_map=_tags_by_id(username), tracks_map=_tracks_by_id(username))
 
@@ -1885,16 +1922,17 @@ def _delete_custom_task(username, prefs, identifier, actor):
     source = task["source"]
     if source in platform_sync.PLATFORMS:
         raise PermissionError("学校平台作业不可删除；如需忽略请使用 update_assignment/update_task 设置 status='ignored'")
-    if source != "custom":
+    if source not in ("custom", "project"):
         raise ValueError("仅支持删除个人待办；重复待办请使用 update_task 设置 status='ignored' 跳过本期")
 
     removed = {}
+    custom_ref = task.get("alt_ref") or identifier
 
     def mutate(current):
         current = workspace._normalize_todos(current)
         kept = []
         for todo in current:
-            if workspace._custom_action_ref(todo) == identifier and not removed:
+            if (workspace._custom_action_ref(todo) == custom_ref or todo.get("legacy_ref") == identifier) and not removed:
                 removed.update(todo)
                 continue
             kept.append(todo)
@@ -1903,15 +1941,16 @@ def _delete_custom_task(username, prefs, identifier, actor):
     locked_json_update(workspace._todos_file(username), [], mutate)
     if not removed:
         raise LookupError("未找到此个人待办")
+    canon_ref = workspace._custom_action_ref(removed)
     agent_ledger.record_entity_event(
         username,
         "custom_todo",
         "deleted",
-        identifier,
+        canon_ref,
         {"title": removed.get("text")},
         actor=actor,
     )
-    return {"ok": True, "deleted": True, "id": identifier}
+    return {"ok": True, "deleted": True, "id": canon_ref}
 
 
 def _manage_track(username, args, actor):
@@ -1923,7 +1962,7 @@ def _manage_track(username, args, actor):
         payload = {"name": name, "objective": (args.get("objective") or "").strip()[:240]}
         if "due_date" in args:
             payload["due_date"] = _parse_iso_date_str(args["due_date"], "due_date") if args["due_date"] else None
-        track = _track_create(username, payload)
+        track = _track_create(username, payload, actor=actor)
     else:
         track_id = args.get("id")
         if not isinstance(track_id, int):
@@ -1943,36 +1982,20 @@ def _manage_track(username, args, actor):
                 changes["expected_updated_at"] = args["expected_updated_at"]
             if not changes:
                 raise ValueError("请提供要更新的主线字段")
-            track = _track_update(username, track_id, changes)
+            track = _track_update(username, track_id, changes, actor=actor)
         elif action == "pause":
-            track = _track_pause(username, track_id)
+            track = _track_pause(username, track_id, actor=actor)
         elif action == "complete":
-            track = _track_complete(username, track_id)
+            track = _track_complete(username, track_id, actor=actor)
         elif action == "reopen":
-            track = _track_reopen(username, track_id)
+            track = _track_reopen(username, track_id, actor=actor)
         elif action == "review":
-            track = _track_review(username, track_id)
+            track = _track_review(username, track_id, actor=actor)
         else:
             raise ValueError("未知主线操作")
         if track is None:
             raise LookupError("未找到指定主线")
 
-    ledger_action = {
-        "create": "created",
-        "update": "updated",
-        "pause": "paused",
-        "complete": "completed",
-        "reopen": "reopened",
-        "review": "reviewed",
-    }[action]
-    agent_ledger.record_entity_event(
-        username,
-        "track",
-        ledger_action,
-        str(track["id"]),
-        {"name": track.get("name"), "status": track.get("status")},
-        actor=actor,
-    )
     active_count = sum(1 for t in _load_tracks(username) if t.get("status") == "active" and not t.get("deleted_at"))
     result = {"ok": True, "action": action, "track": track, "active_track_count": active_count}
     if active_count > 5:
@@ -1985,8 +2008,7 @@ def _manage_tag(username, args, actor):
     if action == "create":
         if "name" not in args:
             raise ValueError("创建标签必须提供 name")
-        tag = _tag_create(username, args["name"], color=args.get("color"))
-        agent_ledger.record_entity_event(username, "tag", "created", str(tag["id"]), {"name": tag["name"], "color": tag.get("color")}, actor=actor)
+        tag = _tag_create(username, args["name"], color=args.get("color"), actor=actor)
         return {"ok": True, "action": "create", "tag": tag}
     tag_id = args.get("id")
     if not isinstance(tag_id, int):
@@ -1994,12 +2016,10 @@ def _manage_tag(username, args, actor):
     if action == "rename":
         if "name" not in args:
             raise ValueError("重命名标签必须提供 name")
-        tag = _tag_rename(username, tag_id, args["name"], color=args.get("color"))
-        agent_ledger.record_entity_event(username, "tag", "renamed", str(tag["id"]), {"name": tag["name"], "color": tag.get("color")}, actor=actor)
+        tag = _tag_rename(username, tag_id, args["name"], color=args.get("color"), actor=actor)
         return {"ok": True, "action": "rename", "tag": tag}
     if action == "delete":
-        _tag_delete(username, tag_id)
-        agent_ledger.record_entity_event(username, "tag", "deleted", str(tag_id), {}, actor=actor)
+        _tag_delete(username, tag_id, actor=actor)
         return {"ok": True, "action": "delete", "id": tag_id}
     raise ValueError("未知标签操作")
 
