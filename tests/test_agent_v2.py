@@ -521,17 +521,28 @@ def test_full_collaborate_crud_overview_signals_conflicts_and_actor_ledger(works
     assert surfaced_row["days_since_review"] == 0
     assert surfaced_row["created_at"] is not None
 
-    # 6. delete_schedule + delete_task + manage_tag(delete)
+    # 6. Track-linked task update (completion touches track progress) and deletion, plus delete_schedule & manage_tag(delete)
+    assert tool(client, full_tok, "update_task", {"id": t1["id"], "status": "completed", "review": True}).status_code == 200
+    ov_after_complete = tool(client, full_tok, "get_overview").get_json()
+    tr1_after = next(tr for tr in ov_after_complete["tracks_summary"] if tr["id"] == track_ids[0])
+    assert tr1_after["completed_count"] == 1
+    assert tr1_after["last_progress_at"] is not None
+
+    t_track_del = tool(client, full_tok, "create_task", {"title": "待删主线步骤", "track_id": track_ids[0]}).get_json()
+    assert tool(client, full_tok, "delete_task", {"id": t_track_del["id"]}).status_code == 200
+
     assert tool(client, full_tok, "delete_schedule", {"kind": "one_off", "id": sched_data["item"]["id"]}).status_code == 200
     assert len(schedule_store.load_courses("alice")["courses"]) == 1
     assert tool(client, full_tok, "delete_task", {"id": t_future["id"]}).status_code == 200
     assert tool(client, full_tok, "manage_tag", {"action": "delete", "id": tag_id}).status_code == 200
 
-    # 7. list_changes carries actor=f"agent:{token_id}" for all PA-originated writes
+    # 7. list_changes carries actor=f"agent:{token_id}" (no actor="web" leaks) and no duplicate tag/track events
     changes = tool(client, full_tok, "list_changes", {"cursor": cursor}).get_json()
     assert changes["has_changes"] is True
     tok_id = ov["token_id"]
     assert tok_id and all(ev["actor"] == f"agent:{tok_id}" for ev in changes["events"])
+    assert sum(1 for ev in changes["events"] if ev["type"] == "tag_created") == 1
+    assert sum(1 for ev in changes["events"] if ev["type"] == "track_created") == 6
     ev_types = {ev["type"] for ev in changes["events"]}
     assert {"tag_created", "track_created", "custom_todo_created", "schedule_item_created", "schedule_item_deleted"} <= ev_types
 
