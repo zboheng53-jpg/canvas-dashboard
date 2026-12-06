@@ -212,6 +212,7 @@ function renderProjectOverview(data, isLegacy = false) {
                 <div class="track-rail-badges">
                   ${dueText ? `<span class="track-rail-due">${pEscape(dueText)}</span>` : ""}
                   <span class="proj-overview-all-progress">${done}/${total}</span>
+                  <button type="button" class="ui-icon-button icon-btn track-quick-add-toggle" title="添加下一步" aria-label="为 ${pEscape(track.name)} 添加下一步" aria-expanded="false" aria-controls="track-quick-add-${track.id}" onclick="toggleTrackQuickAdd(${track.id}, this)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14m-7-7h14"></path></svg></button>
                 </div>
               </div>
               ${total > 0 ? `
@@ -231,9 +232,9 @@ function renderProjectOverview(data, isLegacy = false) {
                         <button type="button" class="ui-button ui-button--text ui-button--sm track-step-schedule-btn" title="排进日程" aria-label="排进日程：${pEscape(step.title)}" onclick='scheduleTrackStep(${stepTitleArg})'>排进日程</button>
                       </div>`;
                   }).join("")}
-                </div>` : `<p class="track-rail-no-steps">暂无待办步骤，在下方直接添加下一步</p>`}
-              <form class="track-quick-add-form" onsubmit="submitTrackQuickAdd(event, ${track.id})">
-                <input type="text" class="ui-control track-quick-add-input" name="step_title" maxlength="40" placeholder="+ 添加下一步…" autocomplete="off" aria-label="为 ${pEscape(track.name)} 添加下一步">
+                </div>` : `<p class="track-rail-no-steps">暂无待办步骤，点击右上角 ＋ 添加下一步</p>`}
+              <form class="track-quick-add-form hidden" id="track-quick-add-${track.id}" onsubmit="submitTrackQuickAdd(event, ${track.id})">
+                <input type="text" class="ui-control track-quick-add-input" name="step_title" maxlength="40" placeholder="+ 添加下一步…" autocomplete="off" aria-label="为 ${pEscape(track.name)} 添加下一步" onkeydown="handleTrackQuickAddKeydown(event, ${track.id})">
                 <button type="submit" class="ui-button ui-button--secondary ui-button--sm track-quick-add-btn">添加</button>
               </form>
             </article>`;
@@ -585,11 +586,36 @@ function openTrackStepDetail(ref, trackId, stepId) {
 }
 window.openTrackStepDetail = openTrackStepDetail;
 
+function toggleTrackQuickAdd(trackId, btn, forceOpen) {
+  const form = document.getElementById(`track-quick-add-${trackId}`);
+  if (!form) return;
+  const toggleBtn = btn || document.querySelector(`[aria-controls="track-quick-add-${trackId}"]`);
+  const shouldOpen = typeof forceOpen === "boolean" ? forceOpen : form.classList.contains("hidden");
+  form.classList.toggle("hidden", !shouldOpen);
+  if (toggleBtn) toggleBtn.setAttribute("aria-expanded", String(shouldOpen));
+  if (shouldOpen) {
+    const input = form.querySelector(".track-quick-add-input");
+    if (input) input.focus();
+  }
+}
+window.toggleTrackQuickAdd = toggleTrackQuickAdd;
+
+function handleTrackQuickAddKeydown(event, trackId) {
+  if (event.key !== "Escape") return;
+  event.preventDefault();
+  event.stopPropagation();
+  toggleTrackQuickAdd(trackId, null, false);
+  const toggleBtn = document.querySelector(`[aria-controls="track-quick-add-${trackId}"]`);
+  if (toggleBtn) toggleBtn.focus();
+}
+window.handleTrackQuickAddKeydown = handleTrackQuickAddKeydown;
+
 async function submitTrackQuickAdd(event, trackId) {
   event.preventDefault();
   const form = event.currentTarget;
   const input = form.querySelector("[name=step_title]");
   const submit = form.querySelector("[type=submit]");
+  const isRailQuickAdd = form.classList.contains("track-quick-add-form");
   const title = input?.value.trim() || "";
   if (!title) return;
   if (submit) submit.disabled = true;
@@ -597,6 +623,7 @@ async function submitTrackQuickAdd(event, trackId) {
   const reqId = (typeof crypto !== "undefined" && crypto.randomUUID)
     ? crypto.randomUUID()
     : `track-step-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  let succeeded = false;
   try {
     const track = trackById(trackId);
     if (track?.isLegacyTrack) {
@@ -610,8 +637,10 @@ async function submitTrackQuickAdd(event, trackId) {
         body: JSON.stringify({ text: title, track_id: Number(trackId), request_id: reqId }),
       });
     }
+    succeeded = true;
     if (input) input.value = "";
     await refreshProjectSurfaces();
+    if (isRailQuickAdd) toggleTrackQuickAdd(trackId, null, false);
     window.uiToast?.show(`已添加步骤「${title}」`, { tone: "success" });
   } catch (error) {
     window.uiToast?.show(error.message || "添加步骤失败", { tone: "danger" });
@@ -619,7 +648,7 @@ async function submitTrackQuickAdd(event, trackId) {
     if (submit) submit.disabled = false;
     if (input) {
       input.disabled = false;
-      input.focus();
+      if (!isRailQuickAdd || !succeeded) input.focus();
     }
   }
 }

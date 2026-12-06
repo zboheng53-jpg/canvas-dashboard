@@ -85,11 +85,23 @@ def test_today_workspace_browser(live_app, browser):
         expect(proj_rows.first).not_to_contain_text("天未推进")
         expect(proj_rows.first).to_contain_text("2/8")
 
-        # ---- Verification B: Inline next 1-2 steps & quick-add, no materials flood ----
+        # ---- Verification B: Inline next 1-2 steps & collapsed quick-add, no materials flood ----
         expect(proj_rows.first.locator(".track-step-row")).to_have_count(2)
         expect(proj_rows.first).to_contain_text("撰写绪论与研究背景")
         expect(proj_rows.first).to_contain_text("整理前期仿真数据")
+        expect(proj_rows.first.locator(".track-quick-add-form")).to_be_hidden()
+        expect(proj_rows.first.locator(".track-quick-add-input")).to_be_hidden()
+        quick_toggle = proj_rows.first.locator(".track-quick-add-toggle")
+        expect(quick_toggle).to_be_visible()
+        expect(quick_toggle).to_have_attribute("aria-expanded", "false")
+        quick_toggle.click()
+        expect(quick_toggle).to_have_attribute("aria-expanded", "true")
+        expect(proj_rows.first.locator(".track-quick-add-form")).to_be_visible()
         expect(proj_rows.first.locator(".track-quick-add-input")).to_be_visible()
+        expect(proj_rows.first.locator(".track-quick-add-input")).to_be_focused()
+        proj_rows.first.locator(".track-quick-add-input").press("Escape")
+        expect(quick_toggle).to_have_attribute("aria-expanded", "false")
+        expect(proj_rows.first.locator(".track-quick-add-form")).to_be_hidden()
         expect(page.locator("#project-overview-content").get_by_text("实验对比分析")).to_have_count(0)
         expect(page.locator("#project-overview-content").get_by_text("导师给出的参考文献与实验要求")).to_have_count(0)
 

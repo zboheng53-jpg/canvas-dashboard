@@ -2256,7 +2256,7 @@ def test_frontend_shared_contract_tags_tracks_tomorrow_deferred_and_agent_tiers(
     expect(page.locator('.todo-group[data-group-key="deferred"]')).to_contain_text("阅读论文笔记")
     page.get_by_role("button", name="关闭事项详情").click()
 
-    # 4. Right-rail Track card: no stale badge, inline quick-add, schedule-slot action
+    # 4. Right-rail Track card: no stale badge, collapsed quick-add toggle, schedule-slot action
     rail_tracks = page.locator("#project-overview-content")
     expect(rail_tracks).to_contain_text("毕设主线")
     expect(rail_tracks).not_to_contain_text("天未推进")
@@ -2264,9 +2264,18 @@ def test_frontend_shared_contract_tags_tracks_tomorrow_deferred_and_agent_tiers(
     expect(page.locator("#schedule-item-modal")).to_be_visible()
     expect(page.locator("#schedule-form-title")).to_have_value("搭建实验环境")
     page.locator("#schedule-item-modal .schedule-modal-close").click()
+    expect(rail_tracks.locator(".track-quick-add-form")).to_be_hidden()
+    expect(rail_tracks.locator(".track-quick-add-input")).to_be_hidden()
+    toggle_btn = rail_tracks.locator(".track-quick-add-toggle").first
+    expect(toggle_btn).to_have_attribute("aria-expanded", "false")
+    toggle_btn.click()
+    expect(toggle_btn).to_have_attribute("aria-expanded", "true")
+    expect(rail_tracks.locator(".track-quick-add-input")).to_be_visible()
+    expect(rail_tracks.locator(".track-quick-add-input")).to_be_focused()
     rail_tracks.locator(".track-quick-add-input").fill("新增轨道步骤")
     rail_tracks.locator(".track-quick-add-btn").click()
     expect(rail_tracks).to_contain_text("新增轨道步骤")
+    expect(rail_tracks.locator(".track-quick-add-input")).to_be_hidden()
 
     # 5. Right-rail Tomorrow preview
     schedule_rail = page.locator("#today-schedule-content")
