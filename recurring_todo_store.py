@@ -11,13 +11,35 @@ from storage import locked_json_update, read_json_file
 from action_contract import (
     ActionConflictError,
     ActionValidationError,
+    action_fields,
+    apply_tracking_fields,
     check_version,
     fingerprint,
+    is_deferred,
     replay,
     short_title,
 )
 
 CST = ZoneInfo("Asia/Shanghai")
+
+
+def _emit_ledger(username, action, entity_id, payload, actor="web"):
+    try:
+        import agent_ledger
+        emit = getattr(agent_ledger, "record_entity_event", None)
+        if emit:
+            emit(username, "recurring_todo", action, entity_id, payload, actor=actor)
+    except Exception:
+        pass
+
+
+def _validate_tag_id(username, tag_id):
+    if tag_id is None:
+        return None
+    import tag_store
+    if tag_store.get_tag(username, tag_id) is None:
+        raise ActionValidationError("标签不存在")
+    return tag_id
 
 
 def _store_file(username):
@@ -76,24 +98,32 @@ def _validate_series_payload(payload):
     if len(details) > 12000:
         raise ActionValidationError("详情最多 12000 字")
 
-    return {
+    fields = action_fields(payload)
+    result = {
         "title": title,
         "details": details,
         "first_due_date": first_due_date.isoformat(),
         "interval_weeks": int(interval_weeks),
         "end_date": end_date,
     }
+    if "tag_id" in fields:
+        result["tag_id"] = fields["tag_id"]
+    return result
 
 
-def create_series(username, payload):
+def create_series(username, payload, *, actor="web"):
     clean = _validate_series_payload(payload)
+    if "tag_id" in clean:
+        _validate_tag_id(username, clean["tag_id"])
     created = {}
+    replayed = {"value": False}
 
     def update(store):
         store.setdefault("series", [])
         existing = replay(store["series"], payload)
         if existing:
             created.update(existing)
+            replayed["value"] = True
             return store
 
         series_id = max(store.get("next_series_id", 1), max((s.get("id", 0) for s in store["series"]), default=0) + 1)
@@ -107,6 +137,7 @@ def create_series(username, payload):
             "first_due_date": clean["first_due_date"],
             "interval_weeks": clean["interval_weeks"],
             "end_date": clean["end_date"],
+            "tag_id": clean.get("tag_id"),
             "stopped_at": None,
             "created_at": now,
             "updated_at": now,
@@ -126,11 +157,16 @@ def create_series(username, payload):
         return store
 
     locked_json_update(_store_file(username), _empty_store(), update)
+    if not replayed["value"]:
+        _emit_ledger(username, "created", created["id"], created, actor=actor)
     return created
 
 
-def update_series_rule(username, series_id, changes, expected_updated_at=None):
+def update_series_rule(username, series_id, changes, expected_updated_at=None, *, actor="web"):
     series_id = int(series_id)
+    validated = action_fields(changes)
+    if "tag_id" in validated:
+        _validate_tag_id(username, validated["tag_id"])
     updated = {}
 
     def update(store):
@@ -147,6 +183,8 @@ def update_series_rule(username, series_id, changes, expected_updated_at=None):
                 if len(det) > 12000:
                     raise ActionValidationError("详情最多 12000 字")
                 s["details"] = det
+            if "tag_id" in validated:
+                s["tag_id"] = validated["tag_id"]
 
             if "interval_weeks" in changes or "end_date" in changes:
                 new_interval = changes.get("interval_weeks", s.get("interval_weeks", 1))
@@ -183,10 +221,11 @@ def update_series_rule(username, series_id, changes, expected_updated_at=None):
     locked_json_update(_store_file(username), _empty_store(), update)
     if not updated:
         raise ActionValidationError("未找到指定重复待办系列")
+    _emit_ledger(username, "updated", series_id, updated, actor=actor)
     return updated
 
 
-def stop_series(username, series_id, stop_date=None):
+def stop_series(username, series_id, stop_date=None, *, actor="web"):
     series_id = int(series_id)
     if not stop_date:
         stop_date = datetime.now(CST).date().isoformat()
@@ -204,10 +243,11 @@ def stop_series(username, series_id, stop_date=None):
     locked_json_update(_store_file(username), _empty_store(), update)
     if not updated:
         raise ActionValidationError("未找到指定重复待办系列")
+    _emit_ledger(username, "stopped", series_id, updated, actor=actor)
     return updated
 
 
-def delete_series(username, series_id):
+def delete_series(username, series_id, *, actor="web"):
     series_id = int(series_id)
     found = {"value": False}
 
@@ -221,10 +261,12 @@ def delete_series(username, series_id):
         return store
 
     locked_json_update(_store_file(username), _empty_store(), update)
+    if found["value"]:
+        _emit_ledger(username, "deleted", series_id, {"id": series_id}, actor=actor)
     return found["value"]
 
 
-def complete_occurrence(username, series_id, orig_due_date, done):
+def complete_occurrence(username, series_id, orig_due_date, done, *, actor="web"):
     series_id = int(series_id)
     orig_due_date = date.fromisoformat(orig_due_date).isoformat()
     updated = {}
@@ -254,10 +296,17 @@ def complete_occurrence(username, series_id, orig_due_date, done):
     locked_json_update(_store_file(username), _empty_store(), update)
     if not updated:
         raise ActionValidationError("未找到指定的重复待办或该期次不可操作")
+    _emit_ledger(
+        username,
+        "completed" if done else "reopened",
+        f"{series_id}:{orig_due_date}",
+        updated["occurrence"],
+        actor=actor,
+    )
     return updated
 
 
-def skip_occurrence(username, series_id, orig_due_date, skip=True):
+def skip_occurrence(username, series_id, orig_due_date, skip=True, *, actor="web"):
     series_id = int(series_id)
     orig_due_date = date.fromisoformat(orig_due_date).isoformat()
     updated = {}
@@ -287,12 +336,22 @@ def skip_occurrence(username, series_id, orig_due_date, skip=True):
     locked_json_update(_store_file(username), _empty_store(), update)
     if not updated:
         raise ActionValidationError("未找到指定的重复待办或该期次不可操作")
+    _emit_ledger(
+        username,
+        "skipped" if skip else "unskipped",
+        f"{series_id}:{orig_due_date}",
+        updated["occurrence"],
+        actor=actor,
+    )
     return updated
 
 
-def update_occurrence(username, series_id, orig_due_date, changes):
+def update_occurrence(username, series_id, orig_due_date, changes, *, actor="web"):
     series_id = int(series_id)
     orig_due_date = date.fromisoformat(orig_due_date).isoformat()
+    validated = action_fields(changes)
+    if "tag_id" in validated:
+        _validate_tag_id(username, validated["tag_id"])
     updated = {}
 
     def update(store):
@@ -304,6 +363,7 @@ def update_occurrence(username, series_id, orig_due_date, changes):
             if occ.get("status") == "deleted":
                 raise ActionValidationError("已完成且已过截止的本次事项已永久删除")
 
+            now = _now_iso()
             if "title" in changes:
                 occ["title"] = short_title(changes["title"]) if changes["title"] else None
             if "details" in changes:
@@ -311,9 +371,13 @@ def update_occurrence(username, series_id, orig_due_date, changes):
             if "due_date" in changes:
                 due_val = changes["due_date"]
                 occ["due_date"] = date.fromisoformat(due_val).isoformat() if due_val else None
+            if "tag_id" in validated:
+                s["tag_id"] = validated["tag_id"]
+            if any(k in validated for k in ("tracking_state", "snooze_until", "review")):
+                apply_tracking_fields(occ, validated, now)
 
-            occ["updated_at"] = _now_iso()
-            s["updated_at"] = occ["updated_at"]
+            occ["updated_at"] = now
+            s["updated_at"] = now
             updated.update({"series": s, "occurrence": occ})
             break
         return store
@@ -321,6 +385,13 @@ def update_occurrence(username, series_id, orig_due_date, changes):
     locked_json_update(_store_file(username), _empty_store(), update)
     if not updated:
         raise ActionValidationError("未找到指定的重复待办或该期次不可操作")
+    _emit_ledger(
+        username,
+        "updated",
+        f"{series_id}:{orig_due_date}",
+        updated["occurrence"],
+        actor=actor,
+    )
     return updated
 
 
@@ -362,6 +433,10 @@ def expand_occurrences(series, start_bound, end_bound, max_count=100):
         effective_title = occ_meta.get("title") or series["title"]
         effective_details = occ_meta.get("details") if occ_meta.get("details") is not None else series.get("details", "")
 
+        t_state = occ_meta.get("tracking_state") or "active"
+        snooze_until = occ_meta.get("snooze_until")
+        last_reviewed_at = occ_meta.get("last_reviewed_at")
+
         item = {
             "id": f"recurring_{series['id']}_{current_iso}",
             "series_id": series["id"],
@@ -383,6 +458,11 @@ def expand_occurrences(series, start_bound, end_bound, max_count=100):
             "status": status,
             "commitment": "obligation",
             "active": not bool(series.get("deleted_at")),
+            "tag_id": series.get("tag_id"),
+            "tracking_state": t_state,
+            "snooze_until": snooze_until,
+            "last_reviewed_at": last_reviewed_at,
+            "is_deferred": is_deferred(t_state, snooze_until),
             "completed_at": occ_meta.get("completed_at"),
             "skipped_at": occ_meta.get("skipped_at"),
             "series_created_at": series.get("created_at"),
@@ -495,6 +575,10 @@ def _occurrence_view(series, orig_due_date):
     effective_title = occ_meta.get("title") or series["title"]
     effective_details = occ_meta.get("details") if occ_meta.get("details") is not None else series.get("details", "")
 
+    t_state = occ_meta.get("tracking_state") or "active"
+    snooze_until = occ_meta.get("snooze_until")
+    last_reviewed_at = occ_meta.get("last_reviewed_at")
+
     return {
         "id": f"recurring_{series['id']}_{orig_due_date}",
         "series_id": series["id"],
@@ -520,6 +604,11 @@ def _occurrence_view(series, orig_due_date):
         "editable": True,
         "deletable": True,
         "can_complete": True,
+        "tag_id": series.get("tag_id"),
+        "tracking_state": t_state,
+        "snooze_until": snooze_until,
+        "last_reviewed_at": last_reviewed_at,
+        "is_deferred": is_deferred(t_state, snooze_until),
         "completed_at": occ_meta.get("completed_at"),
         "skipped_at": occ_meta.get("skipped_at"),
         "updated_at": occ_meta.get("updated_at") or series.get("updated_at"),

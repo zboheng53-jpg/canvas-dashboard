@@ -109,7 +109,7 @@ def test_legacy_title_and_due_are_preserved_until_explicit_edit(workspace):
     assert c.get("/api/projects/todos").get_json()["count"] == 1
     c.put("/api/actions/project:1:7", json={"title": "完成听力练习", "details": long_title, "commitment": "growth", "planned_on": tomorrow, "due_date": None}, headers=h)
     action = c.get("/api/actions/project:1:7").get_json()["action"]
-    assert action["original_name"] == long_title and action["id"] == 7
+    assert action["original_name"] == long_title and action["task_id"] == 7 and action["legacy_ref"] == "project:1:7"
     assert action["due_date"] is None and f"原计划日期：{tomorrow}" in action["details"]
     assert c.get("/api/projects/todos").get_json()["count"] == 0
 
@@ -148,8 +148,8 @@ def test_agent_uses_same_actions_aggregate_and_account_boundary(workspace):
     assert c.post("/api/custom/todos", headers=h, json={"text": "日常准备"}).status_code == 200
     assert c.put("/api/agent/settings-v2", headers=h, json={"include_personal": True}).status_code == 200
     v2_tasks = c.post("/api/agent/v2/tools/list_tasks", headers=bearer, json={}).get_json()
-    assert v2_tasks["total"] == 1
-    assert v2_tasks["tasks"][0]["title"] == "日常准备"
+    assert v2_tasks["total"] == 2
+    assert {"日常准备", "完成听力练习"} == {t["title"] for t in v2_tasks["tasks"]}
     with c.session_transaction() as sess:
         sess["username"] = "bob"
     assert c.get(f"/api/actions/{ref}").status_code == 404
