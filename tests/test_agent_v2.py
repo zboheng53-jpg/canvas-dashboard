@@ -306,3 +306,232 @@ def test_legacy_mcp_v1_and_exports_are_removed(workspace):
         assert client.get(path).status_code == 404
     assert client.post("/api/agent/token", headers=headers).status_code == 404
 
+
+def test_prompts_remove_daily_briefing_and_add_review_and_triage_and_harness(workspace):
+    client, headers = workspace
+    token = issue(client, headers, name="PA", mode="full_collaborate")["token"]
+
+    prompts = client.post("/mcp", headers=bearer(token), json={"jsonrpc": "2.0", "id": 1, "method": "prompts/list"}).get_json()["result"]["prompts"]
+    prompt_names = {p["name"] for p in prompts}
+    assert prompt_names == {"onboarding", "review_and_triage", "poll_changes"}
+    assert "daily_briefing" not in prompt_names
+
+    err = client.post("/mcp", headers=bearer(token), json={"jsonrpc": "2.0", "id": 2, "method": "prompts/get", "params": {"name": "daily_briefing"}}).get_json()
+    assert "error" in err
+
+    review_prompt = client.post("/mcp", headers=bearer(token), json={"jsonrpc": "2.0", "id": 3, "method": "prompts/get", "params": {"name": "review_and_triage"}}).get_json()["result"]
+    review_text = review_prompt["messages"][0]["content"]["text"]
+    assert "days_overdue" in review_text and "days_since_review" in review_text
+
+    guide = client.get("/api/agent/v2/guide", headers=bearer(token)).get_json()
+    assert guide["tier"] == "full_collaborate"
+    assert "upsert_schedule" in guide["guide_markdown"]
+    assert "Single Source of Truth" in guide["instructions"]
+    assert "actor" in guide["instructions"]
+    assert "每日简报=" not in guide["instructions"]
+
+
+def test_three_tier_permissions_and_personal_access_boundaries(workspace):
+    client, headers = workspace
+    client.post("/api/custom/todos", headers=headers, json={"text": "个人待办A"})
+
+    read_tok = issue(client, headers, name="ReadPA", mode="read")["token"]
+    acad_tok = issue(client, headers, name="AcadPA", mode="academic_collaborate")["token"]
+    full_tok = issue(client, headers, name="FullPA", mode="full_collaborate")["token"]
+
+    # include_personal=False by default: read & academic_collaborate cannot see personal tasks, full_collaborate CAN
+    assert tool(client, read_tok, "list_tasks", {"source": "custom"}).get_json()["tasks"] == []
+    assert tool(client, acad_tok, "list_tasks", {"source": "custom"}).get_json()["tasks"] == []
+    full_custom = tool(client, full_tok, "list_tasks", {"source": "custom"}).get_json()["tasks"]
+    assert [t["title"] for t in full_custom] == ["个人待办A"]
+
+    # read & academic_collaborate blocked from full_collaborate tools
+    for tok in (read_tok, acad_tok):
+        assert tool(client, tok, "create_task", {"title": "越权"}).status_code == 403
+        assert tool(client, tok, "manage_tag", {"action": "create", "name": "越权"}).status_code == 403
+        assert tool(client, tok, "manage_track", {"action": "create", "name": "越权"}).status_code == 403
+        assert tool(client, tok, "upsert_schedule", {"kind": "one_off", "title": "越权", "date": "2026-12-10", "start_time": "10:00", "end_time": "11:00"}).status_code == 403
+
+    # Legacy v2 token (scopes=["read", "write"], no tier) resolves as academic_collaborate, NOT full_collaborate
+    raw_legacy = "cda_legacyv2collab12345678901234"
+    tok_file = user_paths.user_dir("alice") / "agent_token.json"
+    stored = read_json_file(tok_file, {})
+    stored["tokens"].append({
+        "id": "cda_tok_legacy_collab",
+        "name": "LegacyCollab",
+        "token_hash": agent_auth._token_hash(raw_legacy),
+        "account_id": agent_auth.auth.session_identity("alice")[0],
+        "created_at": "2026-10-01T00:00:00+08:00",
+        "expires_at": None,
+        "scopes": ["read", "write"],
+        "protocol": 2,
+        "verified_at": "2026-10-01T00:05:00+08:00",
+        "last_used_at": None,
+        "revoked": False,
+    })
+    write_json_file(tok_file, stored)
+    agent_auth.rebuild_token_index()
+
+    legacy_guide = client.get("/api/agent/v2/guide", headers=bearer(raw_legacy)).get_json()
+    assert legacy_guide["tier"] == "academic_collaborate"
+    assert "update_assignment" in legacy_guide["tools"]
+    assert "create_task" not in legacy_guide["tools"]
+    assert tool(client, raw_legacy, "create_task", {"title": "不应允许"}).status_code == 403
+
+
+def test_full_collaborate_crud_overview_signals_conflicts_and_actor_ledger(workspace):
+    import schedule_store
+
+    client, headers = workspace
+    now = datetime.now(platform_sync.CST)
+    today = now.date()
+    tomorrow = today + timedelta(days=1)
+
+    # Seed a course on today's weekday for conflict detection
+    schedule_store.save_courses(
+        "alice",
+        "2026秋",
+        today.isoformat(),
+        [{
+            "id": "AUTO101",
+            "name": "自动控制原理",
+            "location": "北229",
+            "sessions": [{"weekday": today.weekday(), "weeks": [1], "start_time": "14:00", "end_time": "15:35", "location": "北229"}],
+        }],
+        now.isoformat(),
+    )
+
+    # Seed a platform assignment
+    write_json_file(user_paths.user_dir("alice") / "canvas_cache.json", [
+        {"id": "canvas:hw1", "title": "控制实验1", "course": "自动控制原理", "due_ts": (now - timedelta(days=2)).isoformat()},
+    ])
+
+    issued = issue(client, headers, name="FullPA", mode="full_collaborate")
+    full_tok = issued["token"]
+    cursor = tool(client, full_tok, "list_changes").get_json()["cursor"]
+
+    # 1. Tags: create, rename, reuse
+    tag_res = tool(client, full_tok, "manage_tag", {"action": "create", "name": "竞赛", "color": "emerald"})
+    assert tag_res.status_code == 200
+    tag_id = tag_res.get_json()["tag"]["id"]
+    assert tool(client, full_tok, "manage_tag", {"action": "rename", "id": tag_id, "name": "数模竞赛"}).status_code == 200
+
+    # 2. Tracks: create >5 triggers soft_limit_warning
+    track_ids = []
+    for i in range(1, 7):
+        tr = tool(client, full_tok, "manage_track", {
+            "action": "create",
+            "name": f"主线{i}",
+            "objective": f"目标{i}",
+            "due_date": (today + timedelta(days=30)).isoformat(),
+        })
+        assert tr.status_code == 200
+        tr_json = tr.get_json()
+        track_ids.append(tr_json["track"]["id"])
+        if i == 6:
+            assert "soft_limit_warning" in tr_json
+    assert tool(client, full_tok, "manage_track", {"action": "pause", "id": track_ids[5]}).status_code == 200
+    assert tool(client, full_tok, "manage_track", {"action": "review", "id": track_ids[0]}).status_code == 200
+
+    # 3. Tasks: create_task + idempotency + update_task + tracking_state + platform tracking + delete_task
+    t1_res = tool(client, full_tok, "create_task", {
+        "title": "写数模初稿",
+        "due_at": today.isoformat(),
+        "tag": "数模竞赛",
+        "track_id": track_ids[0],
+        "details": "先搭模型框架",
+        "request_id": "task-req-1",
+    })
+    assert t1_res.status_code == 200
+    t1 = t1_res.get_json()
+    assert t1["tag_id"] == tag_id and t1["tag_name"] == "数模竞赛"
+    assert t1["track_id"] == track_ids[0] and t1["track_name"] == "主线1"
+
+    # Idempotent replay
+    t1_replay = tool(client, full_tok, "create_task", {
+        "title": "写数模初稿",
+        "due_at": today.isoformat(),
+        "tag": "数模竞赛",
+        "track_id": track_ids[0],
+        "details": "先搭模型框架",
+        "request_id": "task-req-1",
+    }).get_json()
+    assert t1_replay["id"] == t1["id"]
+
+    # Create a snoozed task (future -> deferred) and a surfaced snoozed task (today -> surfaced_from_snooze)
+    t_future = tool(client, full_tok, "create_task", {"title": "未来暂缓项"}).get_json()
+    tool(client, full_tok, "update_task", {"id": t_future["id"], "tracking_state": "snoozed", "snooze_until": (today + timedelta(days=3)).isoformat()})
+    t_surfaced = tool(client, full_tok, "create_task", {"title": "今日唤醒项"}).get_json()
+    tool(client, full_tok, "update_task", {"id": t_surfaced["id"], "tracking_state": "snoozed", "snooze_until": today.isoformat(), "review": True})
+
+    # Conflict check on expected_updated_at
+    assert tool(client, full_tok, "update_task", {"id": t_surfaced["id"], "title": "过期写入", "expected_updated_at": "wrong-ts"}).status_code == 409
+
+    # Platform assignment tracking update works, delete_task on platform assignment is blocked (403)
+    assert tool(client, full_tok, "update_task", {"id": "canvas:hw1", "tracking_state": "someday", "review": True}).status_code == 200
+    assert tool(client, full_tok, "delete_task", {"id": "canvas:hw1"}).status_code == 403
+
+    # 4. Schedule: upsert_schedule requires start_time & end_time (DDL rejected), detects conflict with course, delete_schedule leaves courses intact
+    assert tool(client, full_tok, "upsert_schedule", {"kind": "one_off", "title": "纯DDL", "date": today.isoformat()}).status_code == 400
+    assert tool(client, full_tok, "upsert_schedule", {"kind": "one_off", "title": "逆序时间", "date": today.isoformat(), "start_time": "15:00", "end_time": "14:00"}).status_code == 400
+
+    sched = tool(client, full_tok, "upsert_schedule", {
+        "kind": "one_off",
+        "title": "数模讨论",
+        "date": today.isoformat(),
+        "start_time": "14:30",
+        "end_time": "16:00",
+        "location": "图书馆",
+        "notes": "带笔记本",
+        "request_id": "sched-1",
+    })
+    assert sched.status_code == 200
+    sched_data = sched.get_json()
+    assert sched_data["overlap"] is True
+    assert any(c["kind"] == "course" and c["title"] == "自动控制原理" for c in sched_data["conflicts"])
+
+    sched_tmr = tool(client, full_tok, "upsert_schedule", {
+        "kind": "one_off",
+        "title": "明日自习",
+        "date": tomorrow.isoformat(),
+        "start_time": "09:00",
+        "end_time": "11:00",
+        "notes": "完成初稿",
+    }).get_json()
+
+    # get_timetable exposes id, kind, updated_at, notes and tomorrow=True
+    tt = tool(client, full_tok, "get_timetable", {"tomorrow": True}).get_json()
+    assert len(tt["days"]) == 1
+    personal_tmr = tt["days"][0]["time_blocks"][0]
+    assert personal_tmr["id"] == sched_tmr["item"]["id"]
+    assert personal_tmr["kind"] == "one_off"
+    assert personal_tmr["updated_at"] is not None
+    assert personal_tmr["notes"] == "完成初稿"
+
+    # 5. get_overview contains today+tomorrow, deferred, surfaced_from_snooze, tracks_summary, custom_tags, and objective signals
+    ov = tool(client, full_tok, "get_overview").get_json()
+    assert len(ov["days"]) == 2
+    assert len(ov["tomorrow_schedule"]) == 1
+    assert [t["name"] for t in ov["custom_tags"]] == ["数模竞赛"]
+    assert any(t["id"] == t_future["id"] for t in ov["tasks_summary"]["deferred"])
+    assert any(t["id"] == "canvas:hw1" for t in ov["tasks_summary"]["deferred"])
+    assert any(t["id"] == t_surfaced["id"] for t in ov["tasks_summary"]["surfaced_from_snooze"])
+    assert any(tr["id"] == track_ids[0] and tr["days_since_review"] == 0 for tr in ov["tracks_summary"])
+    surfaced_row = next(t for t in ov["tasks_summary"]["surfaced_from_snooze"] if t["id"] == t_surfaced["id"])
+    assert surfaced_row["days_since_review"] == 0
+    assert surfaced_row["created_at"] is not None
+
+    # 6. delete_schedule + delete_task + manage_tag(delete)
+    assert tool(client, full_tok, "delete_schedule", {"kind": "one_off", "id": sched_data["item"]["id"]}).status_code == 200
+    assert len(schedule_store.load_courses("alice")["courses"]) == 1
+    assert tool(client, full_tok, "delete_task", {"id": t_future["id"]}).status_code == 200
+    assert tool(client, full_tok, "manage_tag", {"action": "delete", "id": tag_id}).status_code == 200
+
+    # 7. list_changes carries actor=f"agent:{token_id}" for all PA-originated writes
+    changes = tool(client, full_tok, "list_changes", {"cursor": cursor}).get_json()
+    assert changes["has_changes"] is True
+    tok_id = ov["token_id"]
+    assert tok_id and all(ev["actor"] == f"agent:{tok_id}" for ev in changes["events"])
+    ev_types = {ev["type"] for ev in changes["events"]}
+    assert {"tag_created", "track_created", "custom_todo_created", "schedule_item_created", "schedule_item_deleted"} <= ev_types
+

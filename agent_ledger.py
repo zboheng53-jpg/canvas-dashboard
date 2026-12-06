@@ -7,6 +7,28 @@ from storage import locked_json_update, read_json_file
 
 MAX_EVENTS = 512
 
+ENTITY_TYPES = frozenset({
+    "custom_todo",
+    "recurring_todo",
+    "track",
+    "tag",
+    "schedule_item",
+    "timetable",
+    "platform_assignment",
+    "preferences",
+})
+
+_ENTITY_SOURCE = {
+    "custom_todo": "custom",
+    "recurring_todo": "recurring",
+    "track": "track",
+    "tag": "tag",
+    "schedule_item": "schedule",
+    "timetable": "timetable",
+    "platform_assignment": "platform",
+    "preferences": "system",
+}
+
 
 def _path(username):
     return user_paths.user_dir(username) / "agent_changes.json"
@@ -62,13 +84,14 @@ def _ensure_state(state):
     return state
 
 
-def record(username, source, status, *, successful=False, attempt=False):
+def record(username, source, status, *, successful=False, attempt=False, actor="system"):
     # Snapshot before taking the ledger lock. The status stamp rejects out-of-order attempts.
     snapshot = _snapshot(username, source) if successful else None
     stamp = max((status.get(field) or "" for field in (
         "last_attempt_at", "connected_at", "disconnected_at"
     )), default="")
     health = _health(status)
+    clean_actor = str(actor or "system")
 
     def apply(raw_state):
         state = _ensure_state(raw_state)
@@ -83,7 +106,7 @@ def record(username, source, status, *, successful=False, attempt=False):
             state["sequence"] += 1
             state["events"].append({
                 "seq": state["sequence"], "type": kind, "source": source,
-                "at": datetime.now(timezone.utc).isoformat(), **fields,
+                "at": datetime.now(timezone.utc).isoformat(), "actor": clean_actor, **fields,
             })
 
         prior_health = state["health"].get(source)
@@ -128,7 +151,7 @@ def record(username, source, status, *, successful=False, attempt=False):
     locked_json_update(_path(username), _empty(), apply)
 
 
-def record_local_state(username, source, raw_id, *, action=None, note=None, item_meta=None):
+def record_local_state(username, source, raw_id, *, action=None, note=None, item_meta=None, actor="web"):
     """Record user or Agent local status/note updates so polling PAs stay in sync."""
     action_to_event = {
         "complete": "assignment_completed",
@@ -142,6 +165,7 @@ def record_local_state(username, source, raw_id, *, action=None, note=None, item
         return
     item_id = assignment_id(source, raw_id)
     meta = item_meta if isinstance(item_meta, dict) else {}
+    clean_actor = str(actor or "web")
 
     def apply(raw_state):
         state = _ensure_state(raw_state)
@@ -159,7 +183,7 @@ def record_local_state(username, source, raw_id, *, action=None, note=None, item
             state["sequence"] += 1
             state["events"].append({
                 "seq": state["sequence"], "type": kind, "source": source,
-                "at": datetime.now(timezone.utc).isoformat(), **base, **extra,
+                "at": datetime.now(timezone.utc).isoformat(), "actor": clean_actor, **base, **extra,
             })
 
         if event_kind:
@@ -172,9 +196,49 @@ def record_local_state(username, source, raw_id, *, action=None, note=None, item
     locked_json_update(_path(username), _empty(), apply)
 
 
-def record_preferences_updated(username, changed_fields=None):
+def record_entity_event(username, entity_type, action, entity_id, payload=None, *, actor="web"):
+    """Record a full-entity change event with actor attribution in the account change ledger."""
+    if entity_type not in ENTITY_TYPES:
+        raise ValueError(f"Unsupported ledger entity_type: {entity_type}")
+    clean_action = str(action or "").strip()
+    if not clean_action:
+        raise ValueError("Ledger action is required")
+    clean_actor = str(actor or "web")
+    data = dict(payload) if isinstance(payload, dict) else {}
+    source = str(data.pop("source", None) or _ENTITY_SOURCE[entity_type])
+    event_type = clean_action if clean_action.startswith(f"{entity_type}_") else f"{entity_type}_{clean_action}"
+    emitted = {}
+
+    def apply(raw_state):
+        state = _ensure_state(raw_state)
+        state["epoch"] = state["epoch"] or uuid4().hex
+        state["sequence"] += 1
+        event = {
+            **data,
+            "seq": state["sequence"],
+            "type": event_type,
+            "entity_type": entity_type,
+            "action": clean_action,
+            "id": str(entity_id),
+            "entity_id": str(entity_id),
+            "source": source,
+            "at": datetime.now(timezone.utc).isoformat(),
+            "actor": clean_actor,
+        }
+        state["events"].append(event)
+        state["events"] = state["events"][-MAX_EVENTS:]
+        emitted.clear()
+        emitted.update(event)
+        return state
+
+    locked_json_update(_path(username), _empty(), apply)
+    return emitted
+
+
+def record_preferences_updated(username, changed_fields=None, *, actor="web"):
     """Bump preferences version and emit a change event so polling PAs reload rules."""
     fields = sorted(str(f) for f in (changed_fields or ()))
+    clean_actor = str(actor or "web")
 
     def apply(raw_state):
         state = _ensure_state(raw_state)
@@ -186,6 +250,7 @@ def record_preferences_updated(username, changed_fields=None):
             "type": "preferences_updated",
             "source": "system",
             "at": datetime.now(timezone.utc).isoformat(),
+            "actor": clean_actor,
             "preferences_version": state["preferences_version"],
             "changed_fields": fields,
         })

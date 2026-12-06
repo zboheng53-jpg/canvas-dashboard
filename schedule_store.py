@@ -10,28 +10,42 @@ def _courses_file(username): return user_paths.user_dir(username) / "course_sche
 def _items_file(username): return user_paths.user_dir(username) / "schedule_items.json"
 
 
+def _emit_ledger(username, entity_type, action, entity_id, payload=None, *, actor="web"):
+    try:
+        import agent_ledger
+        emit = getattr(agent_ledger, "record_entity_event", None)
+        if emit:
+            emit(username, entity_type, action, entity_id, payload, actor=actor)
+    except Exception:
+        pass
+
+
 def load_courses(username):
     return read_json_file(_courses_file(username), {"term": "", "semester_start": "", "updated_at": None, "courses": []})
 
 
-def save_courses(username, term, semester_start, courses, updated_at):
+def save_courses(username, term, semester_start, courses, updated_at, *, actor="web"):
     if not courses:
         return False
     default = {"term": "", "semester_start": "", "updated_at": None, "courses": []}
     payload = {"term": term, "semester_start": semester_start, "updated_at": updated_at, "courses": courses}
     locked_json_update(_courses_file(username), default, lambda _data: payload)
+    _emit_ledger(username, "timetable", "updated", "courses", {
+        "term": term, "semester_start": semester_start, "course_count": len(courses),
+    }, actor=actor)
     return True
 
 
-def clear_courses(username):
+def clear_courses(username, *, actor="web"):
     default = {"term": "", "semester_start": "", "updated_at": None, "courses": []}
     locked_json_update(_courses_file(username), default, lambda _data: {"term": "", "semester_start": "", "updated_at": None, "courses": []})
+    _emit_ledger(username, "timetable", "cleared", "courses", {}, actor=actor)
     return True
 
 
-def delete_course(username, course_identifier):
+def delete_course(username, course_identifier, *, actor="web"):
     default = {"term": "", "semester_start": "", "updated_at": None, "courses": []}
-    found = {"value": False}
+    found = {"value": False, "course_name": None}
     target = str(course_identifier)
     def update(data):
         courses = data.get("courses", [])
@@ -41,6 +55,7 @@ def delete_course(username, course_identifier):
             cname = str(course.get("name") or "")
             if not found["value"] and (cid == target or cname == target or str(idx) == target):
                 found["value"] = True
+                found["course_name"] = cname or cid
                 continue
             new_courses.append(course)
         data["courses"] = new_courses
@@ -50,6 +65,8 @@ def delete_course(username, course_identifier):
             data["updated_at"] = None
         return data
     locked_json_update(_courses_file(username), default, update)
+    if found["value"]:
+        _emit_ledger(username, "timetable", "course_deleted", target, {"course": found["course_name"]}, actor=actor)
     return found["value"]
 
 
@@ -72,9 +89,10 @@ def _next_id(items):
     return max((int(item.get("id", 0)) for item in items if str(item.get("id", "")).isdigit()), default=0) + 1
 
 
-def create_item(username, kind, item):
+def create_item(username, kind, item, *, actor="web"):
     key = "recurring" if kind == "recurring" else "one_off"
     created = {}
+    was_created = {"value": False}
     def update(data):
         data.setdefault("recurring", []); data.setdefault("one_off", [])
         # Match idempotency keys issued by the old standalone schedule API.
@@ -90,12 +108,24 @@ def create_item(username, kind, item):
         entry["request_fingerprint"] = fingerprint(request_payload)
         data[key].append(entry)
         created.update(entry)
+        was_created["value"] = True
         return data
     locked_json_update(_items_file(username), {"recurring": [], "one_off": []}, update)
-    return _item_view(created)
+    view = _item_view(created)
+    if was_created["value"]:
+        _emit_ledger(username, "schedule_item", "created", f"{key}:{view['id']}", {
+            "kind": key,
+            "title": view.get("title"),
+            "date": view.get("date"),
+            "weekday": view.get("weekday"),
+            "start_time": view.get("start_time"),
+            "end_time": view.get("end_time"),
+            "location": view.get("location"),
+        }, actor=actor)
+    return view
 
 
-def update_item(username, kind, item_id, changes):
+def update_item(username, kind, item_id, changes, *, actor="web"):
     key = "recurring" if kind == "recurring" else "one_off"; updated = {}
     def update(data):
         for item in data.get(key, []):
@@ -107,15 +137,40 @@ def update_item(username, kind, item_id, changes):
                 break
         return data
     locked_json_update(_items_file(username), {"recurring": [], "one_off": []}, update)
-    return _item_view(updated) if updated else None
+    if not updated:
+        return None
+    view = _item_view(updated)
+    _emit_ledger(username, "schedule_item", "updated", f"{key}:{item_id}", {
+        "kind": key,
+        "title": view.get("title"),
+        "date": view.get("date"),
+        "weekday": view.get("weekday"),
+        "start_time": view.get("start_time"),
+        "end_time": view.get("end_time"),
+        "location": view.get("location"),
+    }, actor=actor)
+    return view
 
 
-def delete_item(username, kind, item_id):
-    key = "recurring" if kind == "recurring" else "one_off"; found = {"value": False}
+def delete_item(username, kind, item_id, *, actor="web"):
+    key = "recurring" if kind == "recurring" else "one_off"; found = {"value": False, "title": None}
     def update(data):
-        original = data.get(key, []); data[key] = [item for item in original if item.get("id") != item_id]
-        found["value"] = len(original) != len(data[key]); return data
+        original = data.get(key, [])
+        remaining = []
+        for item in original:
+            if item.get("id") == item_id and not found["value"]:
+                found["value"] = True
+                found["title"] = item.get("title") or "日程"
+                continue
+            remaining.append(item)
+        data[key] = remaining
+        return data
     locked_json_update(_items_file(username), {"recurring": [], "one_off": []}, update)
+    if found["value"]:
+        _emit_ledger(username, "schedule_item", "deleted", f"{key}:{item_id}", {
+            "kind": key,
+            "title": found["title"],
+        }, actor=actor)
     return found["value"]
 
 

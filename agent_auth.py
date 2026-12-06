@@ -15,8 +15,33 @@ from user_paths import DATA_DIR, user_dir
 CST = timezone(timedelta(hours=8))
 TOKEN_PREFIX = "cda_"
 LAST_USED_THROTTLE_SECONDS = 300  # Only update last_used_at once per 5 minutes per token
-VALID_SCOPES = frozenset({"read", "write", "delete"})
+VALID_SCOPES = frozenset({"read", "academic_write", "write", "delete"})
 DEFAULT_NEW_TOKEN_SCOPES = ["read"]
+V2_TIER_SCOPES = {
+    "read": ["read"],
+    "academic_collaborate": ["read", "academic_write"],
+    "full_collaborate": ["read", "academic_write", "write"],
+}
+V2_MODE_ALIASES = {
+    "read": "read",
+    "collaborate": "academic_collaborate",
+    "academic_collaborate": "academic_collaborate",
+    "full_collaborate": "full_collaborate",
+}
+
+
+def resolve_v2_tier(scopes: list[str] | set[str] | tuple[str, ...] | None, tier: str | None = None) -> str:
+    """Resolve a v2 token's effective tier without silently escalating legacy tokens."""
+    if isinstance(tier, str):
+        cleaned = tier.strip()
+        if cleaned in V2_MODE_ALIASES:
+            return V2_MODE_ALIASES[cleaned]
+    scope_set = set(scopes or ())
+    if "academic_write" in scope_set and "write" in scope_set:
+        return "full_collaborate"
+    if "academic_write" in scope_set or "write" in scope_set:
+        return "academic_collaborate"
+    return "read"
 
 
 def _token_file(username: str) -> Path:
@@ -137,16 +162,17 @@ def create_token(
     expires_in_days: int | None = None,
     *,
     protocol: int = 1,
+    tier: str | None = None,
 ) -> str:
     """Generate a new high-entropy Agent API token with specific scopes and optional expiration."""
     with auth.account_operation(username):
         account = auth.account_metadata(username)
         if not account or account.get("status") != "active":
             raise ValueError("account is not active")
-        return _create_token(username, name, scopes, expires_in_days, protocol)
+        return _create_token(username, name, scopes, expires_in_days, protocol, tier=tier)
 
 
-def _create_token(username, name, scopes, expires_in_days, protocol):
+def _create_token(username, name, scopes, expires_in_days, protocol, *, tier=None):
     raw_token = f"{TOKEN_PREFIX}{secrets.token_urlsafe(32)}"
     thash = _token_hash(raw_token)
     now = datetime.now(CST)
@@ -172,8 +198,16 @@ def _create_token(username, name, scopes, expires_in_days, protocol):
         expires_at = (now + timedelta(days=expires_in_days)).isoformat()
 
 
+    extra_v2 = {}
     if protocol == 2:
-        valid_scopes = ["read", "write"] if "write" in valid_scopes else ["read"]
+        if tier is not None:
+            resolved_tier = V2_MODE_ALIASES.get(str(tier).strip())
+            if not resolved_tier:
+                raise ValueError("无效的连接权限档位")
+        else:
+            resolved_tier = resolve_v2_tier(valid_scopes)
+        valid_scopes = list(V2_TIER_SCOPES[resolved_tier])
+        extra_v2 = {"protocol": 2, "tier": resolved_tier, "verified_at": None}
 
     token_id = f"cda_tok_{secrets.token_hex(6)}"
     token_entry = {
@@ -184,7 +218,7 @@ def _create_token(username, name, scopes, expires_in_days, protocol):
         "created_at": now_iso,
         "expires_at": expires_at,
         "scopes": valid_scopes,
-        **({"protocol": 2, "verified_at": None} if protocol == 2 else {}),
+        **extra_v2,
         "last_used_at": None,
         "revoked": False,
     }
@@ -286,17 +320,24 @@ def get_token_info(username: str) -> dict:
             except (TypeError, ValueError):
                 is_expired = True
 
-        tokens_list.append({
+        proto = t.get("protocol", 1)
+        raw_scopes = t.get("scopes", ["read"])
+        resolved_tier = resolve_v2_tier(raw_scopes, t.get("tier")) if proto == 2 else None
+        effective_scopes = list(V2_TIER_SCOPES[resolved_tier]) if proto == 2 else raw_scopes
+        entry = {
             "id": t.get("id"),
             "name": t.get("name", "Agent Token"),
-            "protocol": t.get("protocol", 1),
+            "protocol": proto,
             "verified_at": t.get("verified_at"),
             "created_at": t.get("created_at"),
             "expires_at": t.get("expires_at"),
             "is_expired": is_expired,
-            "scopes": t.get("scopes", ["read"]),
+            "scopes": effective_scopes,
             "last_used_at": t.get("last_used_at"),
-        })
+        }
+        if proto == 2:
+            entry["tier"] = resolved_tier
+        tokens_list.append(entry)
 
     has_active = any(not t["is_expired"] for t in tokens_list)
     first_active = next((t for t in tokens_list if not t["is_expired"]), None)
@@ -413,14 +454,20 @@ def resolve_token(token: str) -> dict | None:
                 return None
             locked_json_update(token_file, {}, touch)
 
+    proto = matched_tok.get("protocol", 1)
+    raw_scopes = matched_tok.get("scopes", ["read"])
+    resolved_tier = resolve_v2_tier(raw_scopes, matched_tok.get("tier")) if proto == 2 else None
+    effective_scopes = list(V2_TIER_SCOPES[resolved_tier]) if proto == 2 else list(raw_scopes)
+
     return {
         "username": username,
         "token_id": matched_tok.get("id", token_id),
-        "protocol": matched_tok.get("protocol", 1),
+        "protocol": proto,
+        "tier": resolved_tier,
         "verified_at": matched_tok.get("verified_at"),
         "account_identity": (account["account_id"], account["session_version"]),
         "name": matched_tok.get("name", "Agent Token"),
-        "scopes": list(matched_tok.get("scopes", ["read"])),
+        "scopes": effective_scopes,
         "token_hash_prefix": computed_hash[:16],
     }
 

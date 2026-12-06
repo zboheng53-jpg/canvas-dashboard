@@ -1,7 +1,7 @@
 """Shared helpers for platform item state and todo responses."""
 from __future__ import annotations
 
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from pathlib import Path
 from typing import Callable
 
@@ -10,6 +10,8 @@ from storage import locked_json_update, read_json_file, write_json_file
 STATE_KEYS = ("hidden", "highlighted", "deleted", "completed")
 DEFAULT_STATE = {"hidden": [], "highlighted": [], "deleted": [], "completed": [], "overrides": {}}
 VALID_STATE_ACTIONS = {"hide", "unhide", "highlight", "unhighlight", "delete", "undelete", "complete", "uncomplete"}
+VALID_TRACKING_STATES = frozenset({"active", "snoozed", "someday"})
+_KNOWN_PLATFORMS = frozenset({"canvas", "haoke", "zhixuemeng", "zhihuishu", "ketangpai", "tongjioj"})
 
 
 CST = timezone(timedelta(hours=8))
@@ -36,6 +38,29 @@ def _parse_due_datetime(raw: str | None) -> datetime | None:
         return None
 
 
+def _normalize_tracking_entry(raw_entry) -> dict | None:
+    if not isinstance(raw_entry, dict):
+        return None
+    t_state = raw_entry.get("tracking_state")
+    if t_state not in VALID_TRACKING_STATES:
+        t_state = "active"
+    snooze = raw_entry.get("snooze_until")
+    if t_state == "snoozed" and isinstance(snooze, str) and snooze.strip():
+        snooze = snooze.strip()
+    else:
+        snooze = None
+    reviewed = raw_entry.get("last_reviewed_at")
+    reviewed = reviewed.strip() if isinstance(reviewed, str) and reviewed.strip() else None
+    entry = {
+        "tracking_state": t_state,
+        "snooze_until": snooze,
+        "last_reviewed_at": reviewed,
+    }
+    if t_state == "active" and snooze is None and reviewed is None:
+        return None
+    return entry
+
+
 def normalize_state(state: dict | None, id_type: Callable = str) -> dict:
     raw = state or {}
     normalized = {
@@ -54,6 +79,14 @@ def normalize_state(state: dict | None, id_type: Callable = str) -> dict:
         normalized["completed_items"] = raw["completed_items"]
     if raw.get("expired_deleted"):
         normalized["expired_deleted"] = [id_type(item) for item in raw["expired_deleted"]]
+    if isinstance(raw.get("tracking"), dict):
+        tracking = {}
+        for item_id, entry in raw["tracking"].items():
+            clean = _normalize_tracking_entry(entry)
+            if clean is not None:
+                tracking[str(item_id)] = clean
+        if tracking:
+            normalized["tracking"] = tracking
     return normalized
 
 
@@ -77,13 +110,15 @@ class PlatformStateStore:
                 normalized["deleted"] = list(dict.fromkeys(normalized["deleted"] + sorted(permanent)))
             if old.get("notes"):
                 normalized["notes"] = old["notes"]
+            if old.get("tracking") and "tracking" not in normalized:
+                normalized["tracking"] = old["tracking"]
             if old.get("completed_items"):
                 completed_ids = {str(item_id) for item_id in normalized["completed"]}
                 normalized["completed_items"] = {key: value for key, value in old["completed_items"].items() if key in completed_ids}
             return normalized
         return locked_json_update(self._state_path(username), DEFAULT_STATE.copy(), apply)
 
-    def update(self, username: str, action: str, item_id, *, note=None, exclusive=False) -> dict:
+    def update(self, username: str, action: str, item_id, *, note=None, exclusive=False, actor: str = "web") -> dict:
         item_id = self._id_type(item_id)
         snapshot = None
         path = self._state_path(username)
@@ -153,7 +188,7 @@ class PlatformStateStore:
             return state
 
         result = locked_json_update(self._state_path(username), DEFAULT_STATE.copy(), apply_update)
-        if source_name in {"canvas", "haoke", "zhixuemeng", "zhihuishu", "ketangpai", "tongjioj"} and (
+        if source_name in _KNOWN_PLATFORMS and (
             changed_meta["action"] or changed_meta["note"] is not None
         ):
             try:
@@ -165,7 +200,97 @@ class PlatformStateStore:
                     action=changed_meta["action"],
                     note=changed_meta["note"],
                     item_meta=changed_meta["item"],
+                    actor=actor,
                 )
+            except Exception:
+                pass
+        return result
+
+    def set_tracking(
+        self,
+        username: str,
+        item_id,
+        *,
+        tracking_state: str | None = None,
+        snooze_until: str | None = None,
+        review: bool = False,
+        actor: str = "web",
+    ) -> dict:
+        item_id = self._id_type(item_id)
+        key = str(item_id)
+        if tracking_state is not None and tracking_state not in VALID_TRACKING_STATES:
+            raise ValueError("无效的跟踪状态，仅支持 active、snoozed 或 someday")
+        clean_snooze = None
+        if snooze_until is not None:
+            raw_snooze = str(snooze_until).strip()
+            if raw_snooze:
+                try:
+                    parsed = date.fromisoformat(raw_snooze)
+                except ValueError:
+                    raise ValueError("暂缓日期须使用 YYYY-MM-DD") from None
+                if parsed.isoformat() != raw_snooze:
+                    raise ValueError("暂缓日期须使用 YYYY-MM-DD")
+                clean_snooze = raw_snooze
+            else:
+                clean_snooze = ""
+        if tracking_state == "snoozed" and not clean_snooze:
+            raise ValueError("暂缓状态必须提供 snooze_until（YYYY-MM-DD）")
+
+        path = self._state_path(username)
+        source_name = path.name[:-len("_state.json")] if path.name.endswith("_state.json") else None
+        change_info = {"changed": False, "entry": None}
+
+        def apply_update(raw_state):
+            state = normalize_state(raw_state, self._id_type)
+            if item_id in state.get("expired_deleted", []):
+                return state
+            tracking = dict(state.get("tracking") or {})
+            prev = tracking.get(key) or {
+                "tracking_state": "active",
+                "snooze_until": None,
+                "last_reviewed_at": None,
+            }
+            new_state = tracking_state if tracking_state is not None else prev.get("tracking_state", "active")
+            if tracking_state is None and clean_snooze:
+                new_state = "snoozed"
+            if new_state == "snoozed":
+                new_snooze = clean_snooze if clean_snooze else prev.get("snooze_until")
+                if not new_snooze:
+                    raise ValueError("暂缓状态必须提供 snooze_until（YYYY-MM-DD）")
+            else:
+                new_snooze = None
+            new_reviewed = datetime.now(CST).isoformat() if review else prev.get("last_reviewed_at")
+            entry = {
+                "tracking_state": new_state,
+                "snooze_until": new_snooze,
+                "last_reviewed_at": new_reviewed,
+            }
+            change_info["changed"] = entry != prev
+            change_info["entry"] = entry
+            if new_state == "active" and new_snooze is None and new_reviewed is None:
+                tracking.pop(key, None)
+            else:
+                tracking[key] = entry
+            if tracking:
+                state["tracking"] = tracking
+            else:
+                state.pop("tracking", None)
+            return state
+
+        result = locked_json_update(path, DEFAULT_STATE.copy(), apply_update)
+        if source_name in _KNOWN_PLATFORMS and change_info["changed"] and change_info["entry"]:
+            try:
+                import agent_ledger
+                emit = getattr(agent_ledger, "record_entity_event", None)
+                if emit:
+                    emit(
+                        username,
+                        "platform_assignment",
+                        "tracking_updated",
+                        agent_ledger.assignment_id(source_name, item_id),
+                        {"source": source_name, **change_info["entry"]},
+                        actor=actor,
+                    )
             except Exception:
                 pass
         return result
@@ -264,6 +389,7 @@ def build_platform_todos_response(
 
     deleted = set(state["deleted"])
     completed = set(state["completed"])
+    tracking_map = input_state.get("tracking", {}) if isinstance(input_state.get("tracking"), dict) else {}
     for item in items:
         override = state["overrides"].get(str(item.get("id")), {})
         if override:
@@ -286,10 +412,17 @@ def build_platform_todos_response(
         if item.get("id") in completed:
             item["done"] = True
             item["local_completed"] = True
+        track_entry = tracking_map.get(str(item.get("id")))
+        if isinstance(track_entry, dict):
+            item["tracking_state"] = track_entry.get("tracking_state", "active")
+            item["snooze_until"] = track_entry.get("snooze_until")
+            item["last_reviewed_at"] = track_entry.get("last_reviewed_at")
     response["data"] = [item for item in items if item.get("id") not in deleted]
     response["hidden"] = state["hidden"]
     response["highlighted"] = state["highlighted"]
     response["deleted"] = state["deleted"]
     response["completed"] = state["completed"]
     response["overrides"] = state["overrides"]
+    if tracking_map:
+        response["tracking"] = tracking_map
     return response

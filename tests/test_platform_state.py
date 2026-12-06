@@ -125,3 +125,44 @@ def test_cached_dates_are_normalized_without_mutating_upstream():
     assert raw['data'][0]['due_str'] == '12-31 16:30'
     cleared = build_platform_todos_response(raw, {'overrides': {'1': {'due_ts': None}}})
     assert cleared['data'][0]['due_str'] == '—'
+
+
+def test_platform_state_tracking_snooze_someday_review_and_actor(isolated_data):
+    import agent_ledger
+    import user_paths
+
+    store = PlatformStateStore(lambda u: user_paths.user_dir(u) / "canvas_state.json", str, cache_filename="canvas_cache.json")
+
+    # Snoozed requires valid YYYY-MM-DD
+    try:
+        store.set_tracking("alice", "canvas:1", tracking_state="snoozed")
+        assert False, "Expected ValueError"
+    except ValueError:
+        pass
+
+    state = store.set_tracking("alice", "canvas:1", tracking_state="snoozed", snooze_until="2026-07-15", review=True, actor="agent:tok_1")
+    entry = state["tracking"]["canvas:1"]
+    assert entry["tracking_state"] == "snoozed"
+    assert entry["snooze_until"] == "2026-07-15"
+    assert entry["last_reviewed_at"] is not None
+
+    # Save preserves tracking
+    saved = store.save("alice", {"hidden": [], "highlighted": [], "deleted": [], "completed": [], "overrides": {}})
+    assert saved["tracking"]["canvas:1"]["tracking_state"] == "snoozed"
+
+    # Someday clears snooze_until
+    state2 = store.set_tracking("alice", "canvas:1", tracking_state="someday", actor="web")
+    assert state2["tracking"]["canvas:1"]["tracking_state"] == "someday"
+    assert state2["tracking"]["canvas:1"]["snooze_until"] is None
+    assert state2["tracking"]["canvas:1"]["last_reviewed_at"] is not None
+
+    # build_platform_todos_response projects tracking fields when present
+    resp = build_platform_todos_response({"ok": True, "data": [{"id": "canvas:1", "title": "HW"}]}, state2)
+    assert resp["data"][0]["tracking_state"] == "someday"
+    assert resp["data"][0]["last_reviewed_at"] is not None
+
+    # Update passes actor through to agent_ledger
+    store.update("alice", "complete", "canvas:1", note="done", actor="agent:tok_1")
+    events = agent_ledger.changes("alice", "initial:0")["events"]
+    assert any(e["type"] == "platform_assignment_tracking_updated" and e["actor"] == "agent:tok_1" for e in events)
+    assert any(e["type"] == "assignment_completed" and e["actor"] == "agent:tok_1" for e in events)
