@@ -1760,6 +1760,8 @@ def test_frontend_today_and_overdue_visual_consistency(live_app, browser, width,
     expect(due_badge).not_to_contain_text("计划")
 
     # 同一天的自定义与项目日期使用相同的胶囊尺寸和文字排版。
+    expect(page.locator(".todo-row.is-today .editable-due")).to_be_visible()
+    expect(page.locator(".todo-row.is-today .project-due-editable")).to_be_visible()
     date_styles = page.evaluate("""() => [
         document.querySelector('.todo-row.is-today .editable-due'),
         document.querySelector('.todo-row.is-today .project-due-editable')
