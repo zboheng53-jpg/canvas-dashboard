@@ -68,6 +68,7 @@ def require_agent_auth(scope_or_func=None, *, protocol=2):
                     scopes = set(token_ctx.get("scopes", ["read"]))
                     request.agent_username = username
                     request.agent_scopes = scopes
+                    request.agent_tier = token_ctx.get("tier")
                     request.agent_token_verified = bool(token_ctx["verified_at"])
                     request.agent_token_id = token_ctx.get("token_id")
 
@@ -83,6 +84,7 @@ def require_agent_auth(scope_or_func=None, *, protocol=2):
                     if req_scope not in scopes:
                         scope_desc = {
                             "read": "只读 (read)",
+                            "academic_write": "学业轻协作 (academic_write)",
                             "write": "写入 (write)",
                             "delete": "删除 (delete)",
                         }.get(req_scope, req_scope)
