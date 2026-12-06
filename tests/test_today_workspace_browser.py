@@ -77,18 +77,19 @@ def test_today_workspace_browser(live_app, browser):
         page.reload()
         page.wait_for_selector(".dashboard-shell")
 
-        # ---- Verification A: Homepage one project row ----
+        # ---- Verification A: Homepage one track card ----
         overview_projects = page.locator("#project-overview-content")
-        proj_rows = overview_projects.locator(".proj-summary-row")
+        proj_rows = overview_projects.locator(".track-rail-item")
         expect(proj_rows).to_have_count(1)
         expect(proj_rows.first).to_contain_text("毕业设计论文")
-        expect(proj_rows.first).not_to_contain_text("撰写绪论与研究背景")
+        expect(proj_rows.first).not_to_contain_text("天未推进")
         expect(proj_rows.first).to_contain_text("2/8")
-        expect(proj_rows.first).to_have_accessible_name("毕业设计论文")
 
-        # ---- Verification B: No steps/materials flood on homepage ----
-        # Only the earliest dated pending task is shown next to the project.
-        expect(proj_rows.first.locator(".proj-overview-step")).to_have_text("核心算法实现")
+        # ---- Verification B: Inline next 1-2 steps & quick-add, no materials flood ----
+        expect(proj_rows.first.locator(".track-step-row")).to_have_count(2)
+        expect(proj_rows.first).to_contain_text("撰写绪论与研究背景")
+        expect(proj_rows.first).to_contain_text("整理前期仿真数据")
+        expect(proj_rows.first.locator(".track-quick-add-input")).to_be_visible()
         expect(page.locator("#project-overview-content").get_by_text("实验对比分析")).to_have_count(0)
         expect(page.locator("#project-overview-content").get_by_text("导师给出的参考文献与实验要求")).to_have_count(0)
 
@@ -114,42 +115,41 @@ def test_today_workspace_browser(live_app, browser):
         expect(page.locator('#dashboard-right-rail #today-schedule-card')).to_be_visible()
         assert page.locator('#today-schedule-card').bounding_box()['y'] > page.locator('#long-term-projects-card').bounding_box()['y']
 
-        # ---- Verification E: Project Detail ----
-        # Click project row on homepage to open project detail
-        proj_rows.first.click()
-        detail = page.locator("#project-detail")
-        expect(detail).to_be_visible()
-        expect(detail.locator("h2")).to_have_text("毕业设计论文")
+        # ---- Verification E: Track Drawer Detail ----
+        proj_rows.first.locator(".track-rail-name-btn").click()
+        drawer = page.locator("#track-drawer-dialog")
+        expect(drawer).to_be_visible()
+        detail = page.locator("#track-drawer-detail")
+        expect(detail.locator(".track-detail-title")).to_have_text("毕业设计论文")
 
-        detail.get_by_role("button", name="撰写绪论与研究背景").click()
+        detail.locator(".track-drawer-step-title", has_text="撰写绪论与研究背景").click()
         modal = page.locator("#action-detail-dialog")
         expect(modal).to_contain_text("包含国内外现状分析、主要创新点与论文结构安排。")
         modal.get_by_role("button", name="关闭事项详情").click()
 
-        # Task groups list shows all steps directly
-        groups = page.locator("#project-detail .project-groups")
-        expect(groups).to_be_visible()
-        expect(groups.get_by_text("核心算法实现")).to_be_visible()
-        expect(groups.get_by_text("实验对比分析")).to_be_visible()
+        # Steps list shows all pending steps directly
+        expect(detail.locator(".track-drawer-steps").first).to_be_visible()
+        expect(detail.get_by_text("核心算法实现")).to_be_visible()
+        expect(detail.get_by_text("实验对比分析")).to_be_visible()
 
         # Completed tasks all in one collapsed section
-        history = page.locator("#project-detail .project-task-group .project-completed-tasks")
+        history = detail.locator(".track-drawer-completed")
         expect(history).to_be_visible()
         assert history.get_attribute("open") is None
+        page.get_by_role("button", name="关闭长期主线").click()
 
         # ---- Verification F: Missed planned step stays in TODAY ----
-        page.locator('[data-dashboard-view="overview"]').click()
         expect(page.locator("#dashboard-view-overview")).to_be_visible()
 
-        # Missed plan stays in today group with "原计划" label
+        # Missed plan stays in today group
         today_group = page.locator("#todo-list .todo-group").filter(has=page.get_by_role("heading", name="今天", exact=True))
         expect(today_group).to_be_visible()
         expect(today_group.get_by_text("整理前期仿真数据")).to_be_visible()
 
-        # Completing the current step promotes the earliest missed plan.
-        page.locator('[data-dashboard-view="projects"]').click()
-        detail.get_by_role("checkbox", name="完成撰写绪论与研究背景").check()
-        expect(page.locator(".project-progress-pill")).to_contain_text("3/8")
+        # Completing the current step updates drawer progress.
+        proj_rows.first.locator(".track-rail-name-btn").click()
+        detail.get_by_role("checkbox", name="完成步骤：撰写绪论与研究背景").check()
+        expect(detail.locator(".track-detail-meta-row")).to_contain_text("3/8")
 
     finally:
         page.close()

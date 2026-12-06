@@ -5,6 +5,7 @@ import json
 import os
 import re
 from datetime import datetime, timedelta
+from urllib.parse import unquote
 
 import pytest
 
@@ -338,11 +339,9 @@ def test_frontend_overview_rich_content_uses_internal_scroll_regions(live_app, b
             objective: '完成真实数据、交互流程和视觉验收',
             due_date: '2026-09-01'
           })).project;
-          const group = (await json(`/api/projects/${project.id}/groups`, 'POST', {name:'本周重点'})).group;
           for (let index = 1; index <= 6; index += 1) {
             await json(`/api/projects/${project.id}/tasks`, 'POST', {
               name: `项目任务 ${index}`,
-              group_id: group.id,
               due_date: `2026-07-${String(9 + index).padStart(2, '0')}`,
               highlighted: index === 1
             });
@@ -363,9 +362,9 @@ def test_frontend_overview_rich_content_uses_internal_scroll_regions(live_app, b
 
     expect(page.locator("#todo-list .todo-row").filter(has_text="设计验收待办")).to_have_count(10)
     expect(page.locator("#project-overview-content")).to_contain_text("毕业设计冲刺")
-    expect(page.locator("#project-overview-content .proj-overview-step")).to_have_text("项目任务 1")
-    expect(page.locator("#project-overview-content .proj-summary-row")).to_have_count(1)
-    expect(page.locator("#project-overview-content")).not_to_contain_text("项目任务 2")
+    expect(page.locator("#project-overview-content .track-step-row").first).to_contain_text("项目任务 1")
+    expect(page.locator("#project-overview-content .track-rail-item")).to_have_count(1)
+    expect(page.locator("#project-overview-content")).not_to_contain_text("项目任务 3")
     expect(page.locator("#dashboard-view-overview #todo-list")).to_be_visible()
     expect(page.locator("#today-schedule-content .period-event--one_off")).to_have_count(14)
     expect(page.locator("#today-schedule-content")).to_contain_text("今日日程 14")
@@ -387,7 +386,7 @@ def test_frontend_overview_rich_content_uses_internal_scroll_regions(live_app, b
 
     project_content.evaluate(
         """element => {
-          const project = element.querySelector('.proj-summary-row');
+          const project = element.querySelector('.track-rail-item');
           for (let index = 0; index < 20; index += 1) element.append(project.cloneNode(true));
         }"""
     )
@@ -454,7 +453,7 @@ def test_frontend_console_navigation_groups_features_without_overview_duplicates
     expect(page.locator(".sidebar-nav-group")).to_have_count(4)
     expect(page.locator(".sidebar-section-label")).to_have_text(["工作区", "计划", "管理", "帮助"])
     expect(page.locator("[data-dashboard-view] .sidebar-label")).to_have_text(
-        ["今日总览", "长期项目", "日程与课表", "连接与同步", "日历订阅", "Agent 接入", "偏好设置", "上手指南"]
+        ["今日总览", "日程与课表", "连接与同步", "日历订阅", "Agent 接入", "偏好设置", "上手指南"]
     )
     expect(page.locator("#dashboard-view-overview .login-trigger")).to_have_count(0)
     expect(page.locator("#dashboard-view-overview .account-row")).to_have_count(0)
@@ -470,7 +469,7 @@ def test_frontend_console_navigation_groups_features_without_overview_duplicates
     expect(page.locator("#schedule-timetable-grid")).to_be_visible()
     expect(page.locator("#schedule-week-label")).to_be_visible()
 
-    for view_name in ("overview", "projects", "schedule", "connections", "calendar", "agent", "settings", "guide"):
+    for view_name in ("overview", "schedule", "connections", "calendar", "agent", "settings", "guide"):
         button = page.locator(f'[data-dashboard-view="{view_name}"]')
         button.click()
         expect(page.locator(f'[data-view-panel="{view_name}"]')).to_be_visible()
@@ -551,11 +550,11 @@ def test_frontend_source_filters_and_focus_views(live_app, browser):
     page.evaluate("switchDashboardView('overview')")
     browser_env.wait_for_layout_settled(page)
     overview_width = page.locator(".workspace-main").bounding_box()["width"]
-    page.locator('[data-dashboard-view="projects"]').click()
-    expect(page.locator("#dashboard-view-projects")).to_be_visible()
+    page.locator('[data-dashboard-view="connections"]').click()
+    expect(page.locator("#dashboard-view-connections")).to_be_visible()
     browser_env.wait_for_layout_settled(page)
-    projects_width = page.locator(".workspace-main").bounding_box()["width"]
-    assert projects_width > overview_width + 300
+    focus_width = page.locator(".workspace-main").bounding_box()["width"]
+    assert focus_width > overview_width + 300
 
     page.locator('[data-dashboard-view="schedule"]').click()
     expect(page.locator("#dashboard-view-schedule")).to_be_visible()
@@ -631,8 +630,8 @@ def test_frontend_v2_mobile_menu_placeholders_and_stacked_modules(live_app, brow
     menu.click()
     expect(menu).to_have_attribute("aria-expanded", "true")
     expect(sidebar).to_have_attribute("aria-hidden", "false")
-    page.locator('[data-dashboard-view="projects"]').click()
-    expect(page.locator("#dashboard-view-projects")).to_be_visible()
+    page.locator('[data-dashboard-view="schedule"]').click()
+    expect(page.locator("#dashboard-view-schedule")).to_be_visible()
     expect(page.locator("#dashboard-view-overview")).to_be_hidden()
     expect(page.locator("#dashboard-right-rail")).to_be_hidden()
     expect(menu).to_have_attribute("aria-expanded", "false")
@@ -834,35 +833,42 @@ def test_frontend_timetable_login_opens_vnc_directly(live_app, browser):
 def test_frontend_projects_create_without_automatic_main_and_preserve_failed_edit(live_app, browser):
     page = browser.new_page(viewport={"width": 390, "height": 844})
     register_dashboard_user(page, live_app, "projectsv2")
-    expect(page.locator("#project-overview-content")).to_contain_text("暂无长期项目")
-    page.get_by_role("button", name="新建项目").last.click()
-    expect(page.locator("#dashboard-view-projects")).to_be_visible()
-    expect(page.locator("#project-editor-modal")).to_be_visible()
-    page.fill('#project-editor-form [name="name"]', "毕业设计")
-    page.fill('#project-editor-form [name="objective"]', "完成可演示的自动化系统")
-    page.locator('#project-editor-form [type="submit"]').click()
-    expect(page.locator("#project-manager-list")).to_contain_text("毕业设计")
-    expect(page.locator("#project-detail")).to_contain_text("完成可演示的自动化系统")
-    expect(page.locator("#project-detail")).not_to_contain_text("置顶")
-    expect(page.locator("#project-manager-list")).not_to_contain_text("置顶")
+    expect(page.locator("#project-overview-content")).to_contain_text("暂无长期主线")
+    page.locator("#project-overview-content").get_by_role("button", name="新建主线", exact=True).click()
+    expect(page.locator("#track-editor-dialog")).to_be_visible()
+    page.fill('#track-editor-form [name="name"]', "毕业设计")
+    page.fill('#track-editor-form [name="objective"]', "完成可演示的自动化系统")
+    page.locator('#track-editor-form [type="submit"]').click()
+    expect(page.locator("#project-overview-content")).to_contain_text("毕业设计")
+    expect(page.locator("#project-overview-content")).not_to_contain_text("天未推进")
 
+    page.locator("#project-overview-content .track-rail-name-btn", has_text="毕业设计").click()
+    expect(page.locator("#track-drawer-dialog")).to_be_visible()
+    expect(page.locator("#track-drawer-detail")).to_contain_text("完成可演示的自动化系统")
+
+    page.route(
+        "**/api/tracks/*",
+        lambda route: route.abort()
+        if route.request.method == "PUT"
+        else route.continue_(),
+    )
     page.route(
         "**/api/projects/*",
         lambda route: route.abort()
         if route.request.method == "PUT"
         else route.continue_(),
     )
-    page.evaluate("openProjectModal(selectedProjectId)")
-    page.fill('#project-editor-form [name="name"]', "保留的项目名称")
-    page.locator('#project-editor-form [type="submit"]').click()
-    expect(page.locator('#project-editor-form [name="name"]')).to_have_value("保留的项目名称")
-    expect(page.locator("#project-editor-error")).to_contain_text("当前输入已保留")
+    page.evaluate("openTrackEditorModal(selectedProjectId)")
+    page.fill('#track-editor-form [name="name"]', "保留的主线名称")
+    page.locator('#track-editor-form [type="submit"]').click()
+    expect(page.locator('#track-editor-form [name="name"]')).to_have_value("保留的主线名称")
+    expect(page.locator("#track-editor-error")).to_contain_text("当前输入已保留")
 
 
 def test_frontend_project_main_card_groups_tasks_and_todo_jump(live_app, browser):
     page = browser.new_page(viewport={"width": 1440, "height": 1000})
     register_dashboard_user(page, live_app, "projectflow")
-    seeded = page.evaluate("""
+    page.evaluate("""
       async () => {
         const json = async (url, method = 'GET', body = null) => {
           const response = await fetch(url, {
@@ -877,25 +883,20 @@ def test_frontend_project_main_card_groups_tasks_and_todo_jump(live_app, browser
           objective:'能够完成数学建模数据处理',
           due_date:'2026-09-01'
         })).project;
-        const group = (await json(`/api/projects/${project.id}/groups`, 'POST', {name:'数据处理'})).group;
-        const nextTask = (await json(`/api/projects/${project.id}/tasks`, 'POST', {
+        await json(`/api/projects/${project.id}/tasks`, 'POST', {
           name:'完成 NumPy 数组练习',
-          group_id:group.id,
           due_date:'2026-07-10',
           highlighted:true
-        })).task;
+        });
         await json(`/api/projects/${project.id}/tasks`, 'POST', {name:'复习 pandas', due_date:'2026-07-11', commitment:'obligation'});
         await json(`/api/projects/${project.id}/tasks`, 'POST', {name:'无日期任务'});
         await json(`/api/projects/${project.id}/tasks`, 'POST', {name:'另一项无日期任务'});
-        await Promise.all([loadProjectOverview(), fetchProjectTodos(), loadProjects(project.id)]);
-        return {projectId: project.id, taskId: nextTask.id};
+        await Promise.all([loadProjectOverview(), fetchProjectTodos()]);
       }
     """)
 
     expect(page.locator("#project-overview-content")).to_contain_text("Python 学习")
-    expect(page.locator("#project-overview-content .proj-overview-step")).to_have_text("完成 NumPy 数组练习")
-    # 总览页右栏只放纯粹概览，不展示展开的子任务打勾列表
-    expect(page.locator("#project-overview-content .proj-tasks")).to_have_count(0)
+    expect(page.locator("#project-overview-content .track-step-title-btn").first).to_contain_text("完成 NumPy 数组练习")
 
     page.select_option("#todo-source-select", "project")
     expect(page.locator("#todo-list .todo-row")).to_have_count(2)
@@ -904,50 +905,39 @@ def test_frontend_project_main_card_groups_tasks_and_todo_jump(live_app, browser
     expect(project_task).to_be_visible()
     expect(project_task.locator(".item-desktop-actions .btn-delete")).to_have_count(1)
     project_task.locator(".project-todo-link").click()
-    expect(page.locator("#dashboard-view-projects")).to_be_visible()
-    expect(page.locator("#project-detail")).to_contain_text("Python 学习")
-    expect(page.locator("#project-detail")).to_contain_text("数据处理")
+    expect(page.locator("#track-drawer-dialog")).to_be_visible()
+    expect(page.locator("#track-drawer-detail")).to_contain_text("Python 学习")
 
-    page.locator('#project-detail').get_by_role('checkbox', name='完成完成 NumPy 数组练习', exact=True).check()
-    history = page.locator('#project-detail .project-finished-groups')
-    expect(history).to_contain_text('已完成')
+    page.locator('#track-drawer-detail').get_by_role('checkbox', name='完成步骤：完成 NumPy 数组练习', exact=True).check()
+    history = page.locator('#track-drawer-detail .track-drawer-completed')
+    expect(history).to_contain_text('已完成步骤')
     expect(history).not_to_have_attribute('open', '')
     history.locator('> summary').click()
-    expect(history.locator('.project-task-group .project-task-item')).to_have_count(1)
+    expect(history.locator('.track-drawer-step-row')).to_have_count(1)
     expect(history).to_contain_text('完成 NumPy 数组练习')
-    completed = page.locator('#project-detail .project-completed-tasks')
-    if page.locator('.project-order-management > summary').count():
-        page.locator('.project-order-management > summary').click()
-    if completed.count():
-        expect(completed.first).to_contain_text('已完成 1 项')
-        if completed.first.get_attribute('open') is None:
-            completed.first.locator('> summary').click()
-        expect(completed.first).to_have_attribute('open', '')
-        expect(completed.first.locator('.project-completed-clear-btn')).to_be_visible()
-
-    # 打开编辑弹窗验证删除按钮可见
-    task_item = page.locator(f'#project-detail .project-task-item[data-task-id="{seeded["taskId"]}"]')
-    if task_item.count():
-        task_item.locator('.project-task-action-btn[title="编辑"]').click()
-        expect(page.locator("#project-task-modal")).to_be_visible()
-        expect(page.locator("#project-task-delete-btn")).to_be_visible()
-        page.locator('#project-task-modal .project-modal-close').click()
 
 
 @pytest.mark.parametrize("width", [375, 390, 768])
 def test_frontend_projects_narrow_screen_has_no_horizontal_overflow(live_app, browser, width):
     page = browser.new_page(viewport={"width": width, "height": 844})
     register_dashboard_user(page, live_app, f"projectmobile{width}")
-    # Wait for the async overview action; the header icon only opens the workspace.
-    page.locator("#project-overview-content").get_by_role("button", name="新建项目", exact=True).click()
-    page.fill('#project-editor-form [name="name"]', "窄屏长期项目")
-    page.locator('#project-editor-form [type="submit"]').click()
-    expect(page.locator("#dashboard-view-projects")).to_be_visible()
+    page.locator("#project-overview-content").get_by_role("button", name="新建主线", exact=True).click()
+    page.fill('#track-editor-form [name="name"]', "窄屏长期主线")
+    page.locator('#track-editor-form [type="submit"]').click()
+    expect(page.locator("#project-overview-content")).to_contain_text("窄屏长期主线")
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
 
 
 def test_frontend_right_rail_distinguishes_loading_failures_from_empty_states(live_app, browser):
     page = browser.new_page(viewport={"width": 1440, "height": 1000})
+    page.route(
+        "**/api/tracks/overview",
+        lambda route: route.fulfill(
+            status=503,
+            content_type="application/json",
+            body='{"ok":false,"error":"unavailable"}',
+        ),
+    )
     page.route(
         "**/api/projects/overview",
         lambda route: route.fulfill(
@@ -967,7 +957,7 @@ def test_frontend_right_rail_distinguishes_loading_failures_from_empty_states(li
 
     register_dashboard_user(page, live_app, "railerrorsv2")
 
-    expect(page.locator("#project-overview-content")).to_contain_text("长期项目加载失败")
+    expect(page.locator("#project-overview-content")).to_contain_text("长期主线加载失败")
     expect(page.locator("#today-schedule-content")).to_contain_text("日程加载失败")
 
 
@@ -1490,16 +1480,19 @@ def test_frontend_agent_v2_preferences_and_cutover_status(live_app, browser):
     assert primary_box is not None and secondary_box is not None
     assert secondary_box["x"] > primary_box["x"]
 
-    # Connection name starts empty and both permission options stay visible and unselected until user chooses
+    # Connection name starts empty and all three permission options stay visible and unselected until user chooses
     name_input = page.locator("#agent-token-name-input")
     read_radio = page.locator("#agent-mode-read")
-    collab_radio = page.locator("#agent-mode-collaborate")
+    academic_radio = page.locator("#agent-mode-academic-collaborate")
+    full_radio = page.locator("#agent-mode-full-collaborate")
     expect(name_input).to_be_visible()
     expect(name_input).to_have_value("")
     expect(read_radio).to_be_visible()
-    expect(collab_radio).to_be_visible()
+    expect(academic_radio).to_be_visible()
+    expect(full_radio).to_be_visible()
     expect(read_radio).not_to_be_checked()
-    expect(collab_radio).not_to_be_checked()
+    expect(academic_radio).not_to_be_checked()
+    expect(full_radio).not_to_be_checked()
     expect(page.locator("#agent-token-mode-select")).to_have_count(0)
     expect(page.locator("#dashboard-view-agent")).not_to_contain_text("Muse")
 
@@ -1511,7 +1504,7 @@ def test_frontend_agent_v2_preferences_and_cutover_status(live_app, browser):
     page.locator("#agent-include-personal").check()
     expect(page.locator("#agent-preferences-feedback")).to_contain_text("已开启")
     name_input.fill("主力电脑")
-    collab_radio.check()
+    academic_radio.check()
     expect(page.locator("#agent-mode-error")).to_be_hidden()
 
     page.locator("#agent-token-create").click()
@@ -1523,7 +1516,7 @@ def test_frontend_agent_v2_preferences_and_cutover_status(live_app, browser):
     expect(page.locator("#agent-token-copy-secret")).to_be_visible()
     expect(page.locator("#agent-url-copy")).to_be_visible()
     expect(page.locator("#agent-tokens-list")).to_contain_text("主力电脑")
-    expect(page.locator("#agent-tokens-list")).to_contain_text("可标完成")
+    expect(page.locator("#agent-tokens-list")).to_contain_text("学业轻协作")
     expect(page.locator("#agent-tokens-list")).to_contain_text("等待发给 AI")
 
     token = page.locator("#agent-token-input").input_value()
@@ -2006,4 +1999,283 @@ def test_frontend_connection_status_contrast_and_todo_action_column_alignment(li
     assert styles["connected"]["color"] != styles["disconnected"]["color"]
     assert styles["connected"]["dotBg"] != styles["disconnected"]["dotBg"]
     assert styles["disconnected"]["dotBorderWidth"] != "0px"
+    page.close()
+
+
+def test_frontend_shared_contract_tags_tracks_tomorrow_deferred_and_agent_tiers(live_app, browser):
+    """Verify all 5 frontend UI contracts against the shared API contract."""
+    page = browser.new_page(viewport={"width": 1440, "height": 960}, reduced_motion="reduce")
+    register_dashboard_user(page, live_app, "contractui")
+    today_str = page.evaluate("workspaceTodayISO()")
+    tomorrow_str = page.evaluate("workspaceTomorrowISO()")
+
+    state = {
+        "tags": [{"id": 1, "name": "科研", "color": "emerald"}],
+        "next_tag_id": 2,
+        "tracks": [
+            {
+                "id": 10,
+                "name": "毕设主线",
+                "objective": "完成系统设计与验收",
+                "due_date": "2026-09-01",
+                "status": "active",
+                "stale_days": 14,
+                "completed_count": 1,
+                "pending_count": 1,
+                "total_count": 2,
+                "tasks": [
+                    {"id": 101, "title": "搭建实验环境", "done": False, "track_id": 10, "track_order": 0, "ref": "custom:101"},
+                    {"id": 103, "title": "确定课题方向", "done": True, "track_id": 10, "track_order": 1, "ref": "custom:103"},
+                ],
+            }
+        ],
+        "todos": [
+            {
+                "id": 101,
+                "text": "搭建实验环境",
+                "due_date": None,
+                "highlighted": False,
+                "done": False,
+                "track_id": 10,
+                "track_name": "毕设主线",
+                "tracking_state": "active",
+                "subtasks": [],
+                "ref": "custom:101",
+            },
+            {
+                "id": 201,
+                "text": "阅读论文笔记",
+                "due_date": today_str,
+                "tag_id": 1,
+                "tag_name": "科研",
+                "tag_color": "emerald",
+                "highlighted": False,
+                "done": False,
+                "tracking_state": "active",
+                "subtasks": [],
+                "ref": "custom:201",
+            },
+            {
+                "id": 202,
+                "text": "暂缓的设备采购",
+                "due_date": None,
+                "highlighted": False,
+                "done": False,
+                "tracking_state": "someday",
+                "is_deferred": True,
+                "subtasks": [],
+                "ref": "custom:202",
+            },
+        ],
+        "next_todo_id": 300,
+        "tokens": [],
+    }
+
+    def json_reply(route, body, status=200):
+        route.fulfill(status=status, content_type="application/json", body=json.dumps(body))
+
+    def handle_tags(route):
+        req = route.request
+        if req.method == "GET":
+            json_reply(route, {"ok": True, "tags": state["tags"]})
+        elif req.method == "POST":
+            payload = req.post_data_json or {}
+            tag = {"id": state["next_tag_id"], "name": payload["name"], "color": payload.get("color", "indigo")}
+            state["next_tag_id"] += 1
+            state["tags"].append(tag)
+            json_reply(route, {"ok": True, "tag": tag})
+        else:
+            route.continue_()
+
+    def handle_tracks_overview(route):
+        active = [t for t in state["tracks"] if t["status"] == "active"]
+        json_reply(route, {
+            "ok": True,
+            "active_track_count": len(active),
+            "active_tracks": active,
+            "paused_count": 0,
+            "completed_count": 0,
+        })
+
+    def handle_tracks(route):
+        req = route.request
+        if req.method == "GET":
+            json_reply(route, {"ok": True, "tracks": state["tracks"]})
+        else:
+            route.continue_()
+
+    def handle_custom_todos(route):
+        req = route.request
+        if req.method == "GET":
+            json_reply(route, {"ok": True, "today": today_str, "data": state["todos"]})
+        elif req.method == "POST":
+            payload = req.post_data_json or {}
+            tid = state["next_todo_id"]
+            state["next_todo_id"] += 1
+            tag = next((t for t in state["tags"] if t["id"] == payload.get("tag_id")), None)
+            track = next((tr for tr in state["tracks"] if tr["id"] == payload.get("track_id")), None)
+            todo = {
+                "id": tid,
+                "text": payload["text"],
+                "due_date": payload.get("due_date") or None,
+                "tag_id": tag["id"] if tag else None,
+                "tag_name": tag["name"] if tag else None,
+                "tag_color": tag["color"] if tag else None,
+                "track_id": track["id"] if track else None,
+                "track_name": track["name"] if track else None,
+                "highlighted": False,
+                "done": False,
+                "tracking_state": "active",
+                "subtasks": [],
+                "ref": f"custom:{tid}",
+            }
+            state["todos"].append(todo)
+            if track:
+                track["tasks"].append({"id": tid, "title": todo["text"], "done": False, "track_id": track["id"], "track_order": 9, "ref": todo["ref"]})
+                track["next_tasks"] = [t for t in track["tasks"] if not t.get("done")][:2]
+                track["pending_count"] += 1
+                track["total_count"] += 1
+            json_reply(route, {"ok": True, "todo": todo})
+        else:
+            route.continue_()
+
+    def handle_action_item(route):
+        req = route.request
+        ref = unquote(req.url.split("/api/actions/")[-1].split("?")[0])
+        todo = next((t for t in state["todos"] if t["ref"] == ref or f"custom:{t['id']}" == ref), None)
+        if not todo:
+            json_reply(route, {"ok": False, "error": "not found"}, status=404)
+            return
+        if req.method == "GET":
+            json_reply(route, {
+                "ok": True,
+                "action": {
+                    "ref": todo["ref"],
+                    "source": "custom",
+                    "id": todo["id"],
+                    "title": todo["text"],
+                    "details": "",
+                    "due_date": todo["due_date"],
+                    "tag_id": todo.get("tag_id"),
+                    "tag_name": todo.get("tag_name"),
+                    "track_id": todo.get("track_id"),
+                    "track_name": todo.get("track_name"),
+                    "tracking_state": todo.get("tracking_state", "active"),
+                    "snooze_until": todo.get("snooze_until"),
+                    "editable": True,
+                    "done": todo["done"],
+                },
+            })
+        elif req.method == "PUT":
+            payload = req.post_data_json or {}
+            if "tag_id" in payload:
+                tag = next((t for t in state["tags"] if t["id"] == payload["tag_id"]), None)
+                todo["tag_id"] = tag["id"] if tag else None
+                todo["tag_name"] = tag["name"] if tag else None
+                todo["tag_color"] = tag["color"] if tag else None
+            if "track_id" in payload:
+                track = next((tr for tr in state["tracks"] if tr["id"] == payload["track_id"]), None)
+                todo["track_id"] = track["id"] if track else None
+                todo["track_name"] = track["name"] if track else None
+            if "tracking_state" in payload:
+                todo["tracking_state"] = payload["tracking_state"]
+                todo["snooze_until"] = payload.get("snooze_until")
+                todo["is_deferred"] = todo["tracking_state"] in ("someday", "snoozed")
+            json_reply(route, {"ok": True, "action": {"ref": todo["ref"]}})
+
+    def handle_agenda(route):
+        json_reply(route, {
+            "ok": True,
+            "start": today_str,
+            "end": tomorrow_str,
+            "days": [
+                {"date": today_str, "timed": [{"kind": "course", "title": "自动控制原理", "start_time": "10:00", "end_time": "11:35", "location": "中法 C405"}], "deadlines": [], "planned": []},
+                {"date": tomorrow_str, "timed": [{"kind": "one_off", "title": "明天实验准备", "start_time": "15:00", "end_time": "16:00", "location": "实验室"}], "deadlines": [], "planned": []},
+            ],
+        })
+
+    def handle_agent_settings(route):
+        json_reply(route, {
+            "ok": True,
+            "url": f"{live_app}/mcp",
+            "guide_url": f"{live_app}/api/agent/v2/guide",
+            "preferences": {"onboarded": False, "include_personal": False},
+            "tokens": state["tokens"],
+        })
+
+    def handle_agent_token(route):
+        payload = route.request.post_data_json or {}
+        tok = {
+            "id": "tok-1",
+            "name": payload.get("name", "学习连接"),
+            "mode": payload.get("mode", "read"),
+            "tier": payload.get("mode", "read"),
+            "created_at": "2026-07-25T10:00:00+08:00",
+            "verified_at": None,
+        }
+        state["tokens"].append(tok)
+        json_reply(route, {"ok": True, "token": "cda_mock_token", "connect_card": "connect", "url": f"{live_app}/mcp", "guide_url": f"{live_app}/api/agent/v2/guide"})
+
+    page.route("**/api/tags", handle_tags)
+    page.route("**/api/tracks/overview", handle_tracks_overview)
+    page.route("**/api/tracks", handle_tracks)
+    page.route("**/api/custom/todos", handle_custom_todos)
+    page.route("**/api/actions/*", handle_action_item)
+    page.route("**/api/agenda*", handle_agenda)
+    page.route("**/api/agent/settings-v2", handle_agent_settings)
+    page.route("**/api/agent/token-v2", handle_agent_token)
+
+    page.evaluate("refreshWorkspaceSurfaces()")
+
+    # 1. Custom tags pill & tag strip filter
+    tagged_row = page.locator(".todo-row", has_text="阅读论文笔记")
+    expect(tagged_row.locator('.ui-source-tag--tagged[data-tag-color="emerald"]')).to_have_text("科研")
+    expect(page.locator("#todo-tag-filters")).to_contain_text("科研")
+    # Undated non-highlighted track step stays out of left nodate bucket
+    expect(page.locator("#todo-list .todo-row", has_text="搭建实验环境")).to_have_count(0)
+
+    # 2. Deferred group folded by default
+    deferred_group = page.locator('.todo-group[data-group-key="deferred"]')
+    expect(deferred_group).to_be_visible()
+    expect(deferred_group.locator(".todo-group-heading")).to_have_attribute("aria-expanded", "false")
+    expect(deferred_group).to_contain_text("暂缓与搁置")
+    deferred_group.locator(".todo-group-heading").click()
+    expect(deferred_group).to_contain_text("暂缓的设备采购")
+
+    # 3. Action detail dialog controls: tag_id, track_id, tracking_state
+    tagged_row.locator(".btn-detail").click()
+    detail_dialog = page.locator("#action-detail-dialog")
+    expect(detail_dialog).to_be_visible()
+    expect(detail_dialog.locator('select[name="tag_id"]')).to_be_visible()
+    expect(detail_dialog.locator('select[name="track_id"]')).to_be_visible()
+    detail_dialog.locator('select[name="tracking_state"]').select_option("snoozed")
+    expect(detail_dialog.locator('input[name="snooze_until"]')).to_be_visible()
+    detail_dialog.get_by_role("button", name="保存归类与状态").click()
+    expect(page.locator('.todo-group[data-group-key="deferred"]')).to_contain_text("阅读论文笔记")
+    page.get_by_role("button", name="关闭事项详情").click()
+
+    # 4. Right-rail Track card: no stale badge, inline quick-add, schedule-slot action
+    rail_tracks = page.locator("#project-overview-content")
+    expect(rail_tracks).to_contain_text("毕设主线")
+    expect(rail_tracks).not_to_contain_text("天未推进")
+    rail_tracks.locator(".track-step-schedule-btn").first.click()
+    expect(page.locator("#schedule-item-modal")).to_be_visible()
+    expect(page.locator("#schedule-form-title")).to_have_value("搭建实验环境")
+    page.locator("#schedule-item-modal .schedule-modal-close").click()
+    rail_tracks.locator(".track-quick-add-input").fill("新增轨道步骤")
+    rail_tracks.locator(".track-quick-add-btn").click()
+    expect(rail_tracks).to_contain_text("新增轨道步骤")
+
+    # 5. Right-rail Tomorrow preview
+    schedule_rail = page.locator("#today-schedule-content")
+    expect(schedule_rail).to_contain_text("明日预告")
+    expect(schedule_rail).to_contain_text("明天实验准备")
+
+    # 6. Agent 3-tier mode cards
+    page.locator('[data-dashboard-view="agent"]').click()
+    expect(page.locator("#agent-mode-full-collaborate")).to_be_visible()
+    page.locator("#agent-mode-full-collaborate").check()
+    page.fill("#agent-token-name-input", "日常 PA")
+    page.locator("#agent-token-create").click()
+    expect(page.locator("#agent-tokens-list")).to_contain_text("全协作")
     page.close()

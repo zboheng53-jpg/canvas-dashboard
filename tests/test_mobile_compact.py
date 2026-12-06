@@ -38,7 +38,7 @@ def test_mobile_overview_has_aligned_readable_content(live_app, browser, test_no
     page.evaluate("switchDashboardView('settings')")
     page.locator(f'[data-appearance-theme="{theme}"]').click()
     page.evaluate("switchDashboardView('overview')")
-    expect(page.locator('#project-overview-content .proj-summary-row')).to_have_count(1)
+    expect(page.locator('#project-overview-content .track-rail-item')).to_have_count(1)
     expect(page.locator('#project-overview-content')).to_contain_text('手机项目')
     expect(page.locator('#project-overview-content .project-task-item')).to_have_count(0)
     expect(page.locator('.todo-row', has_text=long_title)).to_be_visible()
@@ -67,7 +67,7 @@ def test_mobile_overview_has_aligned_readable_content(live_app, browser, test_no
     title = page.locator('.todo-row', has_text=long_title).locator('.item-title')
     if width <= 430:
         assert title.bounding_box()['height'] >= 40
-    expect(page.locator('.mobile-bottom-nav .mobile-nav-item')).to_have_count(4)
+    expect(page.locator('.mobile-bottom-nav .mobile-nav-item')).to_have_count(3)
     expect(page.locator('.weather-detail')).to_be_hidden()
     expect(page.locator('.opt1-time')).to_be_hidden()
     page.wait_for_function("""() => {
@@ -93,8 +93,8 @@ def test_mobile_project_tasks_keep_title_space_and_working_actions(live_app, bro
         'details': '保留完整项目资料',
     })
     page.reload()
-    page.locator('[data-mobile-tab="projects"]').click()
-    current = page.locator(f'.project-task-item[data-task-id="{task["id"]}"]')
+    page.locator('#project-overview-content .track-rail-name-btn', has_text='手机项目入口').click()
+    current = page.locator(f'#track-drawer-detail .track-drawer-step-row[data-step-id="{task["id"]}"]')
     expect(current).to_be_visible()
     current.scroll_into_view_if_needed()
     browser_env.wait_for_layout_settled(page)
@@ -103,16 +103,13 @@ def test_mobile_project_tasks_keep_title_space_and_working_actions(live_app, bro
     modal = page.locator("#action-detail-dialog")
     expect(modal).to_contain_text("保留完整项目资料")
     modal.get_by_role("button", name="关闭事项详情").click()
-    current.get_by_role('button', name='编辑', exact=True).click()
-    expect(page.locator('#project-task-modal')).to_be_visible()
-    assert page.locator('#project-task-modal .project-modal-card').bounding_box()['width'] <= width
-    page.locator('#project-task-modal .project-modal-close').click()
     current.get_by_role("checkbox").check()
-    history = page.locator('#project-detail .project-finished-groups')
-    expect(history).to_contain_text('已完成')
+    history = page.locator('#track-drawer-detail .track-drawer-completed')
+    expect(history).to_contain_text('已完成步骤')
     expect(history).not_to_have_attribute('open', '')
-    expect(history.locator('.project-task-item.is-done')).to_have_count(1)
+    expect(history.locator('.track-drawer-step-row')).to_have_count(1)
     assert project_store.load_projects(username)[0]['tasks'][0]['done'] is True
+    page.get_by_role("button", name="关闭长期主线").click()
     page.locator('[data-mobile-tab="schedule"]').click()
     expect(page.locator('.period-day')).to_have_count(7)
     expect(page.locator('.period-cell:visible')).to_have_count(3)

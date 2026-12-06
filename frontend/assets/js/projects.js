@@ -1,17 +1,18 @@
-/* Long-term projects V2: overview, project workspace, and todo linkage. */
+/* Lightweight Long-Term Tracks: right-rail overview, inline next steps, and Track Drawer/Editor dialogs. */
 let projectRecords = [];
 let selectedProjectId = null;
-let lastViewedProjectId = null;
-let projectModalOpener = null;
-let activeProjectModal = null;
-let projectConfirmAction = null;
-let projectDragId = null;
-let projectGroupDragId = null;
-let projectTaskDragId = null;
-let lastProjectProgress = {};
-const inFlightProjectTasks = new Set();
+let activeTrackTab = "active";
+let trackEditorDirty = false;
+const inFlightTrackSteps = new Set();
 
-function getProjectsTodayISO() {
+const pEscape = (value) => String(value ?? "")
+  .replaceAll("&", "&amp;")
+  .replaceAll("<", "&lt;")
+  .replaceAll(">", "&gt;")
+  .replaceAll('"', "&quot;")
+  .replaceAll("'", "&#039;");
+
+function getTracksTodayISO() {
   if (window.customToday) return window.customToday;
   if (typeof window.getShanghaiTodayISO === "function") return window.getShanghaiTodayISO();
   if (typeof workspaceTodayISO === "function") return workspaceTodayISO();
@@ -23,17 +24,10 @@ function getProjectsTodayISO() {
   }).format(new Date());
 }
 
-const pEscape = (value) => String(value ?? "")
-  .replaceAll("&", "&amp;")
-  .replaceAll("<", "&lt;")
-  .replaceAll(">", "&gt;")
-  .replaceAll('"', "&quot;")
-  .replaceAll("'", "&#039;");
-
 function setProjectStatus(message, error = false) {
   const status = document.getElementById("project-manager-status");
   if (!status) return;
-  status.textContent = message;
+  status.textContent = message || "";
   const semantic = error
     ? "danger"
     : !message
@@ -41,1075 +35,113 @@ function setProjectStatus(message, error = false) {
       : message.startsWith("正在")
         ? "info"
         : "success";
-  applyFeedbackSemantic(status, semantic);
+  if (typeof applyFeedbackSemantic === "function") {
+    applyFeedbackSemantic(status, semantic);
+  }
 }
 
-async function projectRequest(url, options = {}) {
-  if (options.body) options.headers = {"Content-Type": "application/json", ...options.headers};
-  const response = await fetch(url, options);
+async function trackRequest(url, options = {}) {
+  const opts = { ...options };
+  if (opts.body && (!opts.headers || !opts.headers["Content-Type"])) {
+    opts.headers = { "Content-Type": "application/json", ...opts.headers };
+  }
+  const response = await fetch(url, opts);
   const data = await response.json().catch(() => ({}));
-  if (!response.ok || !data.ok) {
-    throw new Error(data.error || "操作失败，请稍后重试");
+  if (!response.ok || data.ok === false) {
+    const err = new Error(data.error || "操作失败，请稍后重试");
+    err.status = response.status;
+    throw err;
   }
   return data;
 }
 
+async function trackRequestWithFallback(primaryUrl, fallbackUrl, options = {}) {
+  try {
+    const data = await trackRequest(primaryUrl, options);
+    return { data, usedFallback: false };
+  } catch (error) {
+    if (error.status === 404 && fallbackUrl) {
+      const data = await trackRequest(fallbackUrl, options);
+      return { data, usedFallback: true };
+    }
+    throw error;
+  }
+}
+
+function normalizeTrackStatus(rawStatus) {
+  if (rawStatus === "archived" || rawStatus === "paused") return "paused";
+  if (rawStatus === "completed") return "completed";
+  return "active";
+}
+
+function normalizeTrackStep(step, trackId, isLegacy = false) {
+  const id = step.id ?? step.task_id;
+  const title = step.title ?? step.text ?? step.name ?? "";
+  return {
+    ...step,
+    id,
+    title,
+    done: Boolean(step.done),
+    due_date: step.due_date || null,
+    highlighted: Boolean(step.highlighted ?? step.flagged),
+    track_id: step.track_id ?? trackId,
+    track_order: step.track_order ?? step.sort_order ?? 0,
+    ref: step.ref || (id != null ? (isLegacy ? `project:${trackId}:${id}` : `custom:${id}`) : ""),
+  };
+}
+
+function normalizeTrackRecord(track, isLegacy = false) {
+  const rawSteps = Array.isArray(track.tasks)
+    ? track.tasks
+    : (Array.isArray(track.steps) ? track.steps : (Array.isArray(track.next_tasks) ? track.next_tasks : []));
+  const tasks = rawSteps.map((step) => normalizeTrackStep(step, track.id, isLegacy));
+  const completedCount = track.completed_count ?? tasks.filter((s) => s.done).length;
+  const pendingCount = track.pending_count ?? tasks.filter((s) => !s.done).length;
+  const totalCount = track.total_count ?? (completedCount + pendingCount);
+  return {
+    ...track,
+    isLegacyTrack: isLegacy,
+    status: normalizeTrackStatus(track.status),
+    tasks,
+    completed_count: completedCount,
+    pending_count: pendingCount,
+    total_count: totalCount,
+  };
+}
+
+function trackById(trackId) {
+  return projectRecords.find((t) => Number(t.id) === Number(trackId));
+}
+
 function projectById(projectId) {
-  return projectRecords.find((project) => project.id === Number(projectId));
+  return trackById(projectId);
 }
 
-function projectDueText(project) {
-  if (!project.due_date) return "";
-  if (project.due_state === "overdue") return `已逾期 ${project.due_days} 天`;
-  if (project.due_state === "today") return "今天截止";
-  return `距离截止 ${project.due_days} 天`;
-}
+window.getTrackOptions = () => projectRecords.filter((t) => t.status === "active");
 
-function projectTimestamp(value) {
-  return value ? value.slice(0, 10) : "";
-}
-
-function projectGroupName(project, groupId) {
-  if (groupId === null || groupId === undefined) return "未分组";
-  return project.groups.find((group) => group.id === groupId)?.name || "未分组";
-}
-
-function taskMeta(project, task) {
-  const parts = [];
-  if (task.group_id !== null) parts.push(projectGroupName(project, task.group_id));
-  if (task.due_date) parts.push(task.due_date);
-  return parts.join(" · ");
-}
-
-function openTrackedModal(modalId, focusSelector) {
-  const modal = document.getElementById(modalId);
-  if (!modal) return;
-  modal.dataset.dirty = "false";
-  if (window.uiDialog && typeof window.uiDialog.open === "function") {
-    activeProjectModal = modal;
-    window.uiDialog.open(modal, focusSelector);
-    return;
+async function confirmTrackAction({ title, message, confirmLabel = "确认", cancelLabel = "取消", tone = "danger" }) {
+  if (typeof window.uiConfirm === "function") {
+    return await window.uiConfirm({ title, message, confirmLabel, cancelLabel, tone });
   }
-  projectModalOpener = document.activeElement;
-  activeProjectModal = modal;
-  modal.classList.remove("hidden");
-  requestAnimationFrame(() => modal.querySelector(focusSelector)?.focus());
+  return false;
 }
 
-function closeTrackedModal(modalId, force = true) {
-  const modal = document.getElementById(modalId);
-  if (!modal) return;
-  if (window.uiDialog && typeof window.uiDialog.close === "function") {
-    if (!force && modal.dataset.dirty === "true") {
-      const error = modal.querySelector(".project-modal-error");
-      if (error) {
-        error.textContent = "有未保存的输入，请使用“取消”明确关闭。";
-        window.uiMotion?.nudgeError?.(error);
-      }
-      return;
-    }
-    window.uiDialog.close(modal, { force });
-    modal.dataset.dirty = "false";
-    if (activeProjectModal === modal) activeProjectModal = null;
-    return;
-  }
-  if (!force && modal.dataset.dirty === "true") {
-    const error = modal.querySelector(".project-modal-error");
-    if (error) error.textContent = "有未保存的输入，请使用“取消”明确关闭。";
-    return;
-  }
-  modal.classList.add("hidden");
-  modal.dataset.dirty = "false";
-  if (activeProjectModal === modal) activeProjectModal = null;
-  const opener = projectModalOpener;
-  projectModalOpener = null;
-  if (opener && document.contains(opener)) opener.focus();
+function formatTrackDueBadge(dueDate) {
+  if (!dueDate) return "";
+  return `目标 ${dueDate.slice(5)}`;
 }
 
-function markProjectModalClean(modalId) {
-  const modal = document.getElementById(modalId);
-  if (modal) modal.dataset.dirty = "false";
+function trackOverviewPendingSteps(track) {
+  const isLegacy = Boolean(track.isLegacyTrack);
+  const candidates = Array.isArray(track.next_tasks) && track.next_tasks.length
+    ? track.next_tasks.map((s) => normalizeTrackStep(s, track.id, isLegacy))
+    : (track.tasks && track.tasks.length
+      ? track.tasks
+      : (track.recent_task ? [normalizeTrackStep(track.recent_task, track.id, isLegacy)] : []));
+  return candidates.filter((s) => !s.done).slice(0, 2);
 }
 
-function openProjectModal(projectId = null) {
-  const form = document.getElementById("project-editor-form");
-  const project = projectId === null ? null : projectById(projectId);
-  form.reset();
-  form.project_id.value = project?.id || "";
-  form.name.value = project?.name || "";
-  form.objective.value = project?.objective || "";
-  form.due_date.value = project?.due_date || "";
-  document.getElementById("project-editor-title").textContent = project ? "编辑项目" : "新建项目";
-  document.getElementById("project-editor-error").textContent = "";
-  openTrackedModal("project-editor-modal", "[name=name]");
-}
-
-function closeProjectModal() {
-  closeTrackedModal("project-editor-modal");
-}
-
-function populateProjectGroupOptions(select, project, selectedGroupId) {
-  select.replaceChildren();
-  const ungrouped = document.createElement("option");
-  ungrouped.value = "";
-  ungrouped.textContent = "未分组";
-  select.append(ungrouped);
-  [...project.groups]
-    .sort((a, b) => a.sort_order - b.sort_order)
-    .forEach((group) => {
-      const option = document.createElement("option");
-      option.value = String(group.id);
-      option.textContent = group.name;
-      select.append(option);
-    });
-  select.value = selectedGroupId === null || selectedGroupId === undefined ? "" : String(selectedGroupId);
-}
-
-function openProjectTaskModal(projectId, taskId = null, groupId = null) {
-  const project = projectById(projectId);
-  if (!project) return;
-  const task = taskId === null ? null : project.tasks.find((item) => item.id === Number(taskId));
-  const form = document.getElementById("project-task-form");
-  form.reset();
-  form.project_id.value = project.id;
-  form.task_id.value = task?.id || "";
-  form.name.value = task?.name || "";
-  form.details.value = task?.details || "";
-  form.estimate_minutes.value = task?.estimate_minutes || "";
-  form.dataset.updatedAt = task?.updated_at || "";
-  form.dataset.originalName = task?.name || "";
-  form.dataset.requestId = crypto.randomUUID();
-  form.due_date.value = task?.due_date || "";
-  form.highlighted.checked = Boolean(task?.highlighted);
-  populateProjectGroupOptions(form.group_id, project, task ? task.group_id : groupId);
-  document.getElementById("project-task-title").textContent = task ? "编辑任务" : "添加任务";
-  document.getElementById("project-task-error").textContent = "";
-  const deleteBtn = document.getElementById("project-task-delete-btn");
-  if (deleteBtn) {
-    if (task) {
-      deleteBtn.classList.remove("hidden");
-      deleteBtn.onclick = () => {
-        closeProjectTaskModal();
-        confirmDeleteProjectTask(project.id, task.id);
-      };
-    } else {
-      deleteBtn.classList.add("hidden");
-      deleteBtn.onclick = null;
-    }
-  }
-  openTrackedModal("project-task-modal", "[name=name]");
-}
-
-function closeProjectTaskModal() {
-  const deleteBtn = document.getElementById("project-task-delete-btn");
-  if (deleteBtn) {
-    deleteBtn.classList.add("hidden");
-    deleteBtn.onclick = null;
-  }
-  closeTrackedModal("project-task-modal");
-}
-
-function openProjectGroupModal(projectId, groupId = null) {
-  const project = projectById(projectId);
-  if (!project) return;
-  const group = groupId === null ? null : project.groups.find((item) => item.id === Number(groupId));
-  const form = document.getElementById("project-group-form");
-  form.reset();
-  form.project_id.value = project.id;
-  form.group_id.value = group?.id || "";
-  form.name.value = group?.name || "";
-  document.getElementById("project-group-title").textContent = group ? "重命名分组" : "新建分组";
-  document.getElementById("project-group-error").textContent = "";
-  openTrackedModal("project-group-modal", "[name=name]");
-}
-
-function closeProjectGroupModal() {
-  closeTrackedModal("project-group-modal");
-}
-
-function showProjectConfirm(title, copy, label, action) {
-  document.getElementById("project-confirm-title").textContent = title;
-  document.getElementById("project-confirm-copy").textContent = copy;
-  document.getElementById("project-confirm-submit").textContent = label;
-  projectConfirmAction = action;
-  openTrackedModal("project-confirm-modal", "#project-confirm-submit");
-}
-
-function closeProjectConfirmModal(confirmed) {
-  const action = projectConfirmAction;
-  projectConfirmAction = null;
-  closeTrackedModal("project-confirm-modal", true);
-  if (confirmed && action) action();
-}
-
-async function refreshProjectSurfaces({ silentStatus = true } = {}) {
-  await Promise.all([
-    loadProjects(selectedProjectId, { silentStatus }),
-    loadProjectOverview(),
-    fetchProjectTodos(),
-    loadTodaySchedule(),
-  ]);
-  if (!document.getElementById("dashboard-view-schedule")?.classList.contains("hidden")) {
-    await loadScheduleManager({ silentStatus: true });
-  }
-}
-
-function syncProjectTabsUI(activeTabName) {
-  const tabsEl = document.querySelector(".project-tabs");
-  let activeBtn = null;
-  document.querySelectorAll(".project-tab-btn").forEach((btn) => {
-    const isActive = btn.dataset.tab === activeTabName;
-    btn.classList.toggle("active", isActive);
-    btn.setAttribute("aria-selected", String(isActive));
-    if (isActive) activeBtn = btn;
-  });
-  if (tabsEl && activeBtn) {
-    window.uiMotion?.glideIndicator?.(tabsEl, activeBtn);
-  }
-}
-
-function selectProjectIdFromContext(preferredId = null) {
-  const urlId = Number(new URLSearchParams(window.location.search).get("project"));
-  const candidates = [preferredId, urlId, selectedProjectId, lastViewedProjectId]
-    .map(Number)
-    .filter(Number.isInteger);
-  for (const id of candidates) {
-    if (projectById(id)) return id;
-  }
-  return projectRecords.find((project) => project.status === "active")?.id || null;
-}
-
-async function loadProjects(preferredId = null, { silentStatus = false } = {}) {
-  const list = document.getElementById("project-manager-list");
-  if (list) list.setAttribute("aria-busy", "true");
-  if (!silentStatus) setProjectStatus("正在加载项目…");
-  try {
-    const data = await projectRequest("/api/projects");
-    projectRecords = data.projects || [];
-    lastViewedProjectId = data.last_viewed_project_id;
-    selectedProjectId = selectProjectIdFromContext(preferredId);
-    if (preferredId && projectById(preferredId)) {
-      syncProjectTabsUI(projectById(preferredId).status);
-    }
-    renderProjectWorkspace();
-    if (!silentStatus) setProjectStatus("");
-    return true;
-  } catch (error) {
-    setProjectStatus(error.message || "项目加载失败，请稍后重试", true);
-    const detail = document.getElementById("project-detail");
-    if (detail) {
-      detail.innerHTML = `<div class="ui-empty ui-empty--danger project-detail-empty is-error"><span class="ui-empty__art" aria-hidden="true"></span><strong>项目加载失败</strong><p>请稍后重试。</p></div>`;
-    }
-    return false;
-  } finally {
-    if (list) list.setAttribute("aria-busy", "false");
-  }
-}
-
-function renderProjectWorkspace() {
-  const active = projectRecords.filter((project) => project.status === "active");
-  const completed = projectRecords.filter((project) => project.status === "completed");
-  const archived = projectRecords.filter((project) => project.status === "archived");
-
-  const activeCountEl = document.getElementById("active-project-count");
-  if (activeCountEl) activeCountEl.textContent = active.length;
-  const completedCountEl = document.getElementById("completed-project-count");
-  if (completedCountEl) completedCountEl.textContent = completed.length;
-  const archivedCountEl = document.getElementById("archived-project-count");
-  if (archivedCountEl) archivedCountEl.textContent = archived.length;
-
-  const activeTabBtn = document.querySelector(".project-tab-btn.active");
-  const activeTab = (activeTabBtn && ["active", "completed", "archived"].includes(activeTabBtn.dataset.tab)) ? activeTabBtn.dataset.tab : "active";
-  syncProjectTabsUI(activeTab);
-  const visible = projectRecords.filter((p) => p.status === activeTab);
-  if (!visible.some((p) => p.id === selectedProjectId)) selectedProjectId = visible[0]?.id || null;
-
-  if (activeTab === "active") {
-    renderProjectList("project-manager-list", active, false);
-  } else if (activeTab === "completed") {
-    renderProjectList("project-manager-list", completed, true);
-  } else if (activeTab === "archived") {
-    renderProjectList("project-manager-list", archived, true);
-  }
-
-  renderProjectDetail();
-}
-
-function switchProjectTab(tabName) {
-  syncProjectTabsUI(tabName);
-  renderProjectWorkspace();
-}
-
-function renderProjectList(containerId, values, history) {
-  const container = document.getElementById(containerId);
-  if (!container) return;
-  if (!values.length) {
-    container.innerHTML = `<div class="ui-empty ui-empty--compact project-list-empty"><strong>${history ? "暂无记录" : "还没有进行中的项目"}</strong></div>`;
-    return;
-  }
-  container.innerHTML = values.map((project) => {
-    const isSelected = project.id === selectedProjectId;
-    const historyDate = project.status === "completed"
-      ? `完成于 ${projectTimestamp(project.completed_at)}`
-      : project.status === "archived"
-        ? `暂放于 ${projectTimestamp(project.archived_at)}`
-        : projectDueText(project);
-
-    const totalTasks = (project.completed_count || 0) + (project.pending_count || 0);
-    const progressRatio = totalTasks > 0 ? Math.min(1, Math.max(0, (project.completed_count || 0) / totalTasks)) : 0;
-    return `
-      <button type="button"
-        class="ui-nav-item project-browser-item${isSelected ? " is-selected" : ""}"
-        data-project-id="${project.id}"
-        ${isSelected ? 'aria-current="true"' : ""}
-        draggable="${!history}"
-        onclick="selectProject(${project.id})"
-        ondragstart="startProjectDrag(event, ${project.id})"
-        ondragover="allowProjectDrop(event)"
-        ondrop="dropProjectBefore(event, ${project.id})">
-        <span class="project-list-name">${pEscape(project.name)}</span>
-        ${(historyDate || totalTasks > 0) ? `
-          <span class="project-list-meta">
-            <span class="project-list-date">${pEscape(historyDate || "无截止日期")}</span>
-            ${totalTasks > 0 ? `<span class="ui-count-pill project-list-progress-pill">${project.completed_count || 0}/${totalTasks}</span>` : ""}
-          </span>` : ""}
-        ${totalTasks > 0 ? `
-          <span class="ui-progress-track ui-progress-track--compact" aria-hidden="true">
-            <span class="ui-progress-fill" style="transform: scaleX(${progressRatio})"></span>
-          </span>` : ""}
-      </button>
-    `;
-  }).join("");
-}
-
-function selectProject(projectId) {
-  selectedProjectId = Number(projectId);
-  const selected = projectById(selectedProjectId);
-  const url = new URL(window.location.href);
-  url.searchParams.set("project", selectedProjectId);
-  history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
-
-  const activeTabBtn = document.querySelector(".project-tab-btn.active");
-  const activeTab = activeTabBtn?.dataset.tab || "active";
-  const listContainer = document.getElementById("project-manager-list");
-  const targetRow = listContainer?.querySelector(`.project-browser-item[data-project-id="${selectedProjectId}"]`);
-
-  if (selected && selected.status !== activeTab) {
-    switchProjectTab(selected.status);
-  } else if (targetRow && listContainer) {
-    listContainer.querySelectorAll(".project-browser-item").forEach((row) => {
-      const isMatch = row === targetRow;
-      row.classList.toggle("is-selected", isMatch);
-      if (isMatch) {
-        row.setAttribute("aria-current", "true");
-      } else {
-        row.removeAttribute("aria-current");
-      }
-    });
-    renderProjectDetail();
-  } else {
-    renderProjectWorkspace();
-  }
-  fetch(`/api/projects/${selectedProjectId}/viewed`, {method: "POST"}).catch(() => {});
-}
-
-function openProjectsView(projectId = null) {
-  if (projectId !== null) {
-    selectedProjectId = Number(projectId);
-    const url = new URL(window.location.href);
-    url.searchParams.set("project", selectedProjectId);
-    history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
-  }
-  return switchDashboardView("projects").then(() => {
-    if (projectId !== null) selectProject(projectId);
-  });
-}
-
-function openProjectDetail(projectId, create = false) {
-  if (create) {
-    openProjectsView().then(() => openProjectModal());
-    return;
-  }
-  openProjectsView(projectId);
-}
-
-function renderProjectDetail() {
-  const detail = document.getElementById("project-detail");
-  const project = projectById(selectedProjectId);
-  if (!detail) return;
-  if (!project) {
-    delete detail.dataset.renderedProjectId;
-    detail.innerHTML = `
-      <div class="ui-empty project-detail-empty">
-        <span class="ui-empty__art" aria-hidden="true">
-          <svg class="ui-empty-svg" width="72" height="64" viewBox="0 0 72 64" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <circle cx="36" cy="32" r="27" fill="var(--color-empty-halo)" stroke="var(--color-empty-halo-ring)" stroke-width="1"/>
-            <path d="M22 18V15.5C22 14.3954 22.8954 13.5 24 13.5H30.5C31.6046 13.5 32.5 14.3954 32.5 15.5V18" fill="var(--color-empty-surface)" stroke="var(--color-empty-stroke)" stroke-width="1.4"/>
-            <rect x="18" y="18" width="36" height="30" rx="6" fill="var(--color-empty-surface)" stroke="var(--color-empty-stroke)" stroke-width="1.4" stroke-dasharray="3.5 3"/>
-            <path d="M26 33H46" stroke="var(--color-empty-stroke-soft)" stroke-width="1.5" stroke-linecap="round"/>
-            <circle cx="26" cy="33" r="3.2" fill="var(--color-empty-accent)" stroke="var(--color-empty-accent)" stroke-width="1.4"/>
-            <circle cx="36" cy="33" r="3.2" fill="var(--color-empty-surface)" stroke="var(--color-empty-accent)" stroke-width="1.5"/>
-            <circle cx="46" cy="33" r="3.2" fill="var(--color-empty-surface)" stroke="var(--color-empty-accent-soft)" stroke-width="1.5"/>
-            <path d="M52.5 13.5L53.2 15.8L55.5 16.5L53.2 17.2L52.5 19.5L51.8 17.2L49.5 16.5L51.8 15.8L52.5 13.5Z" fill="var(--color-empty-accent-soft)"/>
-          </svg>
-        </span>
-        <strong>${projectRecords.some((item) => item.status === "active") ? "选择一个项目查看详情" : "暂无长期项目"}</strong>
-        <p>${projectRecords.length ? "从左侧项目列表中选择。" : "新建一个项目，开始组织长期目标。"}</p>
-        ${projectRecords.length ? "" : '<button type="button" class="ui-button ui-button--primary project-button-primary" onclick="openProjectModal()">新建项目</button>'}
-      </div>`;
-    return;
-  }
-
-  const isSameProject = detail.dataset.renderedProjectId === String(project.id);
-  const prevScrollTop = isSameProject ? detail.scrollTop : 0;
-  const isMoreMenuOpen = isSameProject && detail.querySelector(".project-more-menu[open]") !== null;
-  const openDisclosureIds = isSameProject
-    ? new Set(
-        [...detail.querySelectorAll("details[open][data-disclosure-id]")].map(
-          (el) => el.dataset.disclosureId,
-        ),
-      )
-    : new Set();
-  const existingTrack = isSameProject
-    ? detail.querySelector(".project-detail-progress-track")
-    : null;
-
-  const active = project.status === "active";
-  const allDone = project.tasks.length > 0 && project.pending_count === 0;
-  const statusLabel = project.status === "active" ? "进行中的项目" : project.status === "completed" ? "已完成的项目" : "暂放的项目";
-
-  const doneCount = project.completed_count || 0;
-  const totalTasksCount = doneCount + (project.pending_count || 0);
-  const progressRatio = totalTasksCount > 0 ? Math.min(1, Math.max(0, doneCount / totalTasksCount)) : 0;
-  const prevProgress = lastProjectProgress[project.id];
-
-  const completeProjectBtnHtml = allDone
-    ? `<button type="button" class="ui-button ui-button--primary project-button-primary" onclick="confirmCompleteProject(${project.id})">完成项目</button>`
-    : `<button type="button" class="ui-button ui-button--secondary project-button-secondary" onclick="confirmCompleteProject(${project.id})">完成项目</button>`;
-
-  detail.innerHTML = `
-    <header class="project-detail-header">
-      <div class="project-detail-title-row">
-        <div>
-          <span class="project-detail-kicker">${statusLabel}</span>
-          <div class="project-title-line">
-            <h2>${pEscape(project.name)}</h2>
-          </div>
-          <p class="project-objective">${pEscape(project.objective || "尚未填写一句话目标")}</p>
-          <div class="project-tags-row">
-            <span class="ui-status ui-status--${project.status === "active" ? "success" : project.status === "completed" ? "info" : "neutral"} project-tag-pill status-tag">${project.status === "active" ? "进行中" : project.status === "completed" ? "已完成" : "暂放"}</span>
-            ${project.due_date ? `<span class="ui-tag project-tag-pill due-tag">截止 ${project.due_date}</span>` : ""}
-            <span class="ui-count-pill project-progress-pill">进度 <span class="project-progress-done">${doneCount}</span>/${totalTasksCount}</span>
-          </div>
-        </div>
-        <div class="project-detail-actions">
-          ${active ? completeProjectBtnHtml : `<button type="button" class="ui-button ui-button--primary project-button-primary" onclick="reopenProject(${project.id})">重新开启</button>`}
-          <details class="project-more-menu"${isMoreMenuOpen ? " open" : ""}>
-            <summary aria-label="更多项目操作">•••</summary>
-            <div>
-              <button type="button" onclick="openProjectModal(${project.id})" class="ui-button ui-button--secondary"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="project-menu-icon" aria-hidden="true"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg> 编辑项目信息</button>
-              ${active ? `<button type="button" class="ui-button ui-button--secondary" onclick="confirmArchiveProject(${project.id})"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="project-menu-icon" aria-hidden="true"><polyline points="21 8 21 21 3 21 3 8"></polyline><rect x="1" y="3" width="22" height="5"></rect><line x1="10" y1="12" x2="14" y2="12"></line></svg> 暂放项目</button>` : ""}
-              <hr class="ui-menu-divider project-menu-divider">
-              <button type="button" class="ui-button ui-button--danger is-danger" onclick="deleteProjectPermanently(${project.id})">删除项目</button>
-            </div>
-          </details>
-        </div>
-      </div>
-    </header>
-    ${allDone && active ? `
-      <div class="ui-alert ui-alert--success project-all-done" role="status">
-        <div>
-          <strong>所有任务已完成</strong>
-          <p>项目不会自动完成；你可以继续添加任务或手动完成项目。</p>
-          <div class="project-all-done-actions">
-            <button type="button" onclick="openProjectTaskModal(${project.id})" class="ui-button ui-button--secondary">添加新任务</button>
-            <button type="button" onclick="confirmCompleteProject(${project.id})" class="ui-button ui-button--primary">完成项目</button>
-          </div>
-        </div>
-      </div>` : ""}
-
-    <div data-progress-slot></div>
-
-    <hr class="project-detail-divider">
-
-    <div class="project-task-toolbar">
-      <div>
-        <h3 class="project-task-heading">项目任务</h3>
-        <p class="muted">桌面端可拖拽调整分组与顺序；点击任务右侧编辑图标可修改所属分组。</p>
-      </div>
-      ${active ? `
-        <div>
-          <button type="button" class="ui-button ui-button--secondary project-button-secondary" onclick="openProjectGroupModal(${project.id})">＋ 新建分组</button>
-          <button type="button" class="ui-button ui-button--primary project-button-primary" onclick="openProjectTaskModal(${project.id})">＋ 添加任务</button>
-        </div>` : ""}
-    </div>
-
-    <div class="project-groups">
-      ${renderProjectGroups(project)}
-    </div>
-  `;
-
-  detail.dataset.renderedProjectId = String(project.id);
-
-  // Mount persistent progress track and animate ratio/number cleanly
-  const slot = detail.querySelector("[data-progress-slot]");
-  if (slot) {
-    let track = existingTrack;
-    if (!track) {
-      track = document.createElement("div");
-      track.className = "ui-progress-track project-detail-progress-track";
-      track.setAttribute("role", "progressbar");
-      track.setAttribute("aria-label", "项目完成进度");
-      track.setAttribute("aria-valuemin", "0");
-      const fill = document.createElement("div");
-      fill.className = "ui-progress-fill";
-      fill.style.transform = `scaleX(${progressRatio})`;
-      track.append(fill);
-    }
-    track.setAttribute("aria-valuemax", String(totalTasksCount || 1));
-    track.setAttribute("aria-valuenow", String(doneCount));
-    slot.replaceWith(track);
-    const fill = track.querySelector(".ui-progress-fill");
-    if (fill) {
-      if (existingTrack) {
-        requestAnimationFrame(() => {
-          fill.style.transform = `scaleX(${progressRatio})`;
-        });
-      } else {
-        fill.style.transform = `scaleX(${progressRatio})`;
-      }
-    }
-  }
-
-  const doneEl = detail.querySelector(".project-progress-done");
-  if (doneEl && isSameProject && prevProgress && prevProgress.done !== doneCount && window.uiMotion?.animateNumber) {
-    doneEl.textContent = String(prevProgress.done);
-    window.uiMotion.animateNumber(doneEl, doneCount);
-  }
-  lastProjectProgress[project.id] = { done: doneCount, ratio: progressRatio };
-
-  // Restore open disclosure IDs and enhance disclosures
-  detail.querySelectorAll("details[data-disclosure-id]").forEach((el) => {
-    if (openDisclosureIds.has(el.dataset.disclosureId)) {
-      el.open = true;
-    }
-    window.uiMotion?.enhanceDisclosure?.(el);
-  });
-
-  if (isSameProject) {
-    detail.scrollTop = prevScrollTop;
-  } else {
-    detail.scrollTop = 0;
-  }
-}
-
-function renderProjectGroups(project) {
-  const groups = [...project.groups].sort((a, b) => a.sort_order - b.sort_order);
-  const current = [], finished = [];
-  for (const group of [...groups, null]) {
-    const tasks = project.tasks.filter((t) => t.group_id === (group?.id ?? null));
-    if (!group && !tasks.length) continue;
-    const html = renderProjectGroup(project, group);
-    (tasks.length && tasks.every((t) => t.done) ? finished : current).push(html);
-  }
-  if (finished.length) {
-    current.push(
-      `<details class="project-finished-groups" data-disclosure-id="finished-groups"><summary>已完成分组 · ${finished.length}</summary><div class="project-finished-groups-body">${finished.join("")}</div></details>`,
-    );
-  }
-  return current.join("").replaceAll('class="project-group-card"', 'class="ui-card ui-card--subtle project-task-group"');
-}
-
-function renderProjectGroup(project, group) {
-  const groupId = group?.id ?? null;
-  const tasks = project.tasks
-    .filter((task) => task.group_id === groupId)
-    .sort((a, b) => a.sort_order - b.sort_order);
-  const pending = tasks.filter((task) => !task.done);
-  const completed = tasks.filter((task) => task.done);
-  const active = project.status === "active";
-  const groupAttr = groupId === null ? "" : String(groupId);
-  const disclosureId = `completed-${groupAttr || "ungrouped"}`;
-  return `
-    <section class="project-group-card"
-      data-group-id="${groupAttr}"
-      draggable="${active && group !== null}"
-      ondragstart="startProjectGroupDrag(event, ${groupId === null ? "null" : groupId})"
-      ondragover="allowProjectTaskDrop(event)"
-      ondrop="dropProjectTaskAtEnd(event, ${groupId === null ? "null" : groupId})">
-      <header class="project-group-heading">
-        <h4>${pEscape(group?.name || "未分组")}</h4>
-        ${active ? `
-          <div class="project-group-actions">
-            ${group !== null ? `
-              <button type="button" class="ui-icon-button project-task-action-btn" title="重命名分组" aria-label="重命名分组 ${pEscape(group.name)}" onclick="openProjectGroupModal(${project.id}, ${group.id})">
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg>
-              </button>
-              <button type="button" class="ui-icon-button ui-icon-button--danger project-task-action-btn is-danger" title="删除分组" aria-label="删除分组 ${pEscape(group.name)}" onclick="deleteProjectGroup(${project.id}, ${group.id})">
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
-              </button>
-            ` : ""}
-            <button type="button" class="ui-button ui-button--primary project-group-add-task-btn" onclick="openProjectTaskModal(${project.id}, null, ${groupId === null ? "null" : groupId})">＋ 添加任务</button>
-          </div>` : ""}
-      </header>
-      <div class="project-task-list">
-        ${pending.length ? pending.map((task) => renderProjectTask(project, task, active)).join("") : ""}
-      </div>
-      ${completed.length ? `
-        <details class="project-completed-tasks" data-disclosure-id="${disclosureId}">
-          <summary>
-            <span class="project-completed-summary-main">
-              <svg class="project-disclosure-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
-              <span>已完成 ${completed.length} 项</span>
-            </span>
-          </summary>
-          <div class="project-completed-body">
-            <div class="project-task-list">${completed.map((task) => renderProjectTask(project, task, active)).join("")}</div>
-            ${active ? `
-              <div class="project-completed-actions">
-                <button type="button" class="ui-button ui-button--danger ui-button--sm project-completed-clear-btn" onclick="confirmClearCompletedTasks(${project.id}, ${groupId === null ? "null" : groupId})" title="清空该分组所有已完成任务">清空已完成</button>
-              </div>` : ""}
-          </div>
-        </details>` : ""}
-    </section>
-  `;
-}
-
-function renderProjectTask(project, task, active) {
-  const groupArg = task.group_id === null ? "null" : task.group_id;
-  const dateText = task.due_date ? task.due_date.slice(5) : ""; // MM-DD
-  return `
-    <article class="ui-list-item ui-list-item--interactive ui-list-item--contained project-task-item${task.done ? " ui-list-item--muted is-done" : ""}"
-      data-task-id="${task.id}"
-      draggable="${active}"
-      ondragstart="startProjectTaskDrag(event, ${task.id})"
-      ondragover="allowProjectTaskDrop(event)"
-      ondrop="dropProjectTaskBefore(event, ${task.id}, ${groupArg})">
-      <input type="checkbox" ${task.done ? "checked" : ""} ${active ? "" : "disabled"}
-        aria-label="${task.done ? "取消完成" : "完成"}${pEscape(task.name)}"
-        onchange="toggleProjectTask(${project.id}, ${task.id}, this.checked)" class="ui-checkbox">
-      <button type="button" class="ui-button ui-button--text ui-button--start project-task-name-btn" onclick="openActionDetail('project:${project.id}:${task.id}')">
-        <span class="ui-list-item__title">${pEscape(task.name)}</span>
-      </button>
-      ${dateText ? `<span class="ui-list-item__meta project-task-date">${pEscape(dateText)}</span>` : ""}
-      ${active ? `
-        <div class="project-task-actions">
-          <button type="button" class="ui-icon-button project-task-action-btn" title="编辑" onclick="openProjectTaskModal(${project.id}, ${task.id})">
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg>
-          </button>
-          <button type="button" class="ui-icon-button project-task-action-btn${task.highlighted ? " is-active-next" : ""}" title="${task.highlighted ? "取消星标" : "加星标"}" aria-pressed="${Boolean(task.highlighted)}" onclick="toggleProjectTodoFlag(${project.id}, ${task.id}, 'project_task', ${Boolean(task.highlighted)})">★</button>
-          <button type="button" class="ui-icon-button ui-icon-button--danger project-task-action-btn is-danger" title="删除任务" onclick="confirmDeleteProjectTask(${project.id}, ${task.id})">
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
-          </button>
-        </div>` : ""}
-    </article>
-  `;
-}
-
-async function saveProjectEditor(event) {
-  event.preventDefault();
-  const form = event.currentTarget;
-  const submit = form.querySelector("[type=submit]");
-  const id = Number(form.project_id.value) || null;
-  const payload = {
-    name: form.name.value.trim(),
-    objective: form.objective.value.trim(),
-    due_date: form.due_date.value || null,
-  };
-  submit.disabled = true;
-  document.getElementById("project-editor-error").textContent = "";
-  try {
-    const data = await projectRequest(id ? `/api/projects/${id}` : "/api/projects", {
-      method: id ? "PUT" : "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify(payload),
-    });
-    selectedProjectId = data.project.id;
-    markProjectModalClean("project-editor-modal");
-    closeProjectModal();
-    setProjectStatus(id ? "项目已更新" : "项目已创建");
-    await refreshProjectSurfaces();
-  } catch (error) {
-    document.getElementById("project-editor-error").textContent = `${error.message}，当前输入已保留。`;
-  } finally {
-    submit.disabled = false;
-  }
-}
-
-async function saveProjectTaskEditor(event) {
-  event.preventDefault();
-  const form = event.currentTarget;
-  const submit = form.querySelector("[type=submit]");
-  const projectId = Number(form.project_id.value);
-  const taskId = Number(form.task_id.value) || null;
-  const payload = {
-    name: form.name.value.trim(),
-    details: form.details.value,
-    estimate_minutes: form.estimate_minutes.value ? Number(form.estimate_minutes.value) : null,
-    ...(taskId ? {expected_updated_at: form.dataset.updatedAt} : {request_id: form.dataset.requestId}),
-    group_id: form.group_id.value ? Number(form.group_id.value) : null,
-    due_date: form.due_date.value || null,
-    highlighted: form.highlighted.checked,
-  };
-  if (taskId && payload.name === form.dataset.originalName) delete payload.name;
-  submit.disabled = true;
-  document.getElementById("project-task-error").textContent = "";
-  try {
-    await projectRequest(
-      taskId ? `/api/projects/${projectId}/tasks/${taskId}` : `/api/projects/${projectId}/tasks`,
-      {
-        method: taskId ? "PUT" : "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify(payload),
-      },
-    );
-    markProjectModalClean("project-task-modal");
-    closeProjectTaskModal();
-    setProjectStatus(taskId ? "任务已更新" : "任务已添加");
-    await refreshProjectSurfaces();
-  } catch (error) {
-    document.getElementById("project-task-error").textContent = `${error.message}，当前输入已保留。`;
-  } finally {
-    submit.disabled = false;
-  }
-}
-
-async function saveProjectGroupEditor(event) {
-  event.preventDefault();
-  const form = event.currentTarget;
-  const submit = form.querySelector("[type=submit]");
-  const projectId = Number(form.project_id.value);
-  const groupId = Number(form.group_id.value) || null;
-  submit.disabled = true;
-  document.getElementById("project-group-error").textContent = "";
-  try {
-    await projectRequest(
-      groupId ? `/api/projects/${projectId}/groups/${groupId}` : `/api/projects/${projectId}/groups`,
-      {
-        method: groupId ? "PUT" : "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({name: form.name.value.trim()}),
-      },
-    );
-    markProjectModalClean("project-group-modal");
-    closeProjectGroupModal();
-    await refreshProjectSurfaces();
-  } catch (error) {
-    document.getElementById("project-group-error").textContent = `${error.message}，当前输入已保留。`;
-  } finally {
-    submit.disabled = false;
-  }
-}
-
-function confirmCompleteProject(projectId) {
-  const project = projectById(projectId);
-  if (!project) return;
-  const impact = project.pending_count
-    ? `仍有 ${project.pending_count} 项未完成任务；它们会保留原状态，但会从待办清单和日历订阅移除。`
-    : "项目中的任务都已完成。";
-  showProjectConfirm("完成项目", `${impact} 确认将“${project.name}”标记为已完成吗？`, "完成项目", async () => {
-    try {
-      await projectRequest(`/api/projects/${projectId}/complete`, {method: "POST"});
-      setProjectStatus("项目已完成");
-      await refreshProjectSurfaces();
-    } catch (error) {
-      setProjectStatus(error.message, true);
-    }
-  });
-}
-
-function confirmArchiveProject(projectId) {
-  const project = projectById(projectId);
-  if (!project) return;
-  showProjectConfirm(
-    "暂放项目",
-    `暂放表示现在不推进，以后可以继续；完成表示目标已经达成。“${project.name}”的任务状态会保留，但项目会从总览、待办清单和日历订阅移除。`,
-    "暂放项目",
-    async () => {
-      try {
-        await projectRequest(`/api/projects/${projectId}/archive`, {method: "POST"});
-        setProjectStatus("项目已暂放");
-        await refreshProjectSurfaces();
-      } catch (error) {
-        setProjectStatus(error.message, true);
-      }
-    },
-  );
-}
-
-async function reopenProject(projectId) {
-  try {
-    await projectRequest(`/api/projects/${projectId}/reopen`, {method: "POST"});
-    selectedProjectId = projectId;
-    setProjectStatus("项目已重新开启");
-    await refreshProjectSurfaces();
-  } catch (error) {
-    setProjectStatus(error.message, true);
-  }
-}
-
-async function toggleProjectTask(projectId, taskId, done, { silentUndo = false } = {}) {
-  const key = `${projectId}:${taskId}`;
-  if (inFlightProjectTasks.has(key)) return;
-  inFlightProjectTasks.add(key);
-
-  const project = projectById(projectId);
-  const task = project?.tasks.find((t) => t.id === taskId);
-  const heroCard = document.querySelector(`.project-current-step-card[data-step-task-id="${taskId}"]`);
-  const taskCheckbox = document.querySelector(`.project-task-item[data-task-id="${taskId}"] input[type="checkbox"]`);
-  const reducedMotion = Boolean(window.uiMotion?.prefersReducedMotion?.());
-  const isHeroCompletion = Boolean(done && heroCard);
-
-  if (taskCheckbox) {
-    taskCheckbox.checked = Boolean(done);
-    taskCheckbox.disabled = true;
-  }
-  if (isHeroCompletion) {
-    if (!reducedMotion) heroCard.classList.add("ui-step-exit");
-    const completeBtn = heroCard.querySelector(".project-next-action-btn-complete");
-    if (completeBtn) completeBtn.disabled = true;
-  }
-
-  try {
-    const requestPromise = projectRequest(`/api/projects/${projectId}/tasks/${taskId}`, {
-      method: "PUT",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({done}),
-    });
-    if (isHeroCompletion && !reducedMotion) {
-      await Promise.all([requestPromise, new Promise((resolve) => setTimeout(resolve, 160))]);
-    } else {
-      await requestPromise;
-    }
-    await refreshProjectSurfaces({ silentStatus: true });
-    if (done && !silentUndo && task) {
-      window.uiToast?.show(`已完成「${task.name}」`, {
-        tone: "success",
-        actionLabel: "撤销",
-        onAction: () => toggleProjectTask(projectId, taskId, false, { silentUndo: true }),
-      });
-    } else if (!done && !silentUndo && task) {
-      window.uiToast?.show(`已恢复「${task.name}」`, { tone: "info" });
-    }
-  } catch (error) {
-    if (heroCard) {
-      heroCard.classList.remove("ui-step-exit");
-      const completeBtn = heroCard.querySelector(".project-next-action-btn-complete");
-      if (completeBtn) completeBtn.disabled = false;
-    }
-    if (taskCheckbox) {
-      taskCheckbox.checked = !done;
-      taskCheckbox.disabled = false;
-    }
-    setProjectStatus("任务状态同步失败，界面已恢复", true);
-    window.uiToast?.show("任务状态同步失败，界面已恢复", { tone: "danger" });
-    await loadProjects(projectId, { silentStatus: true });
-  } finally {
-    inFlightProjectTasks.delete(key);
-  }
-}
-
-function confirmDeleteProjectTask(projectId, taskId) {
-  const project = projectById(projectId);
-  const task = project?.tasks.find((item) => item.id === taskId);
-  if (!task) return;
-  showProjectConfirm(
-    "删除任务",
-    `确定要永久删除“${task.name}”吗？此操作不可撤销，删除后将彻底消失。`,
-    "永久删除",
-    async () => {
-      try {
-        await projectRequest(`/api/projects/${projectId}/tasks/${taskId}`, {method: "DELETE", body: JSON.stringify({expected_updated_at: task.updated_at})});
-        setProjectStatus("任务已永久删除");
-        await refreshProjectSurfaces();
-        if (typeof refreshWorkspaceSurfaces === "function") await refreshWorkspaceSurfaces();
-      } catch (error) {
-        setProjectStatus(error.message, true);
-      }
-    },
-  );
-}
-
-function confirmClearCompletedTasks(projectId, groupId) {
-  const project = projectById(projectId);
-  if (!project) return;
-  const tasks = project.tasks.filter((t) => t.group_id === groupId && t.done);
-  if (!tasks.length) return;
-  const groupName = groupId === null ? "未分组" : (project.groups.find((g) => g.id === groupId)?.name || "当前分组");
-  showProjectConfirm(
-    "清空已完成任务",
-    `确定要永久删除“${groupName}”中的全部 ${tasks.length} 项已完成任务吗？此操作不可撤销。`,
-    "永久删除",
-    async () => {
-      try {
-        for (const task of tasks) {
-          await projectRequest(`/api/projects/${projectId}/tasks/${task.id}`, {method: "DELETE", body: JSON.stringify({expected_updated_at: task.updated_at})});
-        }
-        await refreshProjectSurfaces();
-        if (typeof refreshWorkspaceSurfaces === "function") await refreshWorkspaceSurfaces();
-        setProjectStatus(`已永久删除 ${tasks.length} 项已完成任务`);
-      } catch (error) {
-        setProjectStatus(error.message, true);
-      }
-    },
-  );
-}
-
-function deleteProjectGroup(projectId, groupId) {
-  const project = projectById(projectId);
-  const group = project?.groups.find((item) => item.id === groupId);
-  if (!project || !group) return;
-  const taskCount = project.tasks.filter((task) => task.group_id === groupId).length;
-  const remove = async () => {
-    try {
-      await projectRequest(`/api/projects/${projectId}/groups/${groupId}`, {method: "DELETE"});
-      await refreshProjectSurfaces();
-    } catch (error) {
-      setProjectStatus(error.message, true);
-    }
-  };
-  if (!taskCount) {
-    remove();
-    return;
-  }
-  showProjectConfirm(
-    "删除非空分组",
-    `“${group.name}”包含 ${taskCount} 项任务。删除分组后，任务会移动到“未分组”，名称、状态、日期和下一步标记均保持不变。`,
-    "删除并移动任务",
-    remove,
-  );
-}
-
-function startProjectDrag(event, projectId) {
-  projectDragId = projectId;
-  event.dataTransfer.effectAllowed = "move";
-  event.dataTransfer.setData("text/plain", `project:${projectId}`);
-}
-
-function allowProjectDrop(event) {
-  if (projectDragId !== null) event.preventDefault();
-}
-
-async function dropProjectBefore(event, targetId) {
-  if (projectDragId === null || projectDragId === targetId) return;
-  event.preventDefault();
-  const active = projectRecords.filter((project) => project.status === "active").map((project) => project.id);
-  const from = active.indexOf(projectDragId);
-  const to = active.indexOf(targetId);
-  if (from < 0 || to < 0) return;
-  active.splice(from, 1);
-  active.splice(to, 0, projectDragId);
-  projectDragId = null;
-  try {
-    await projectRequest("/api/projects/reorder", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({project_ids: active}),
-    });
-    await loadProjects(selectedProjectId);
-  } catch (error) {
-    setProjectStatus("项目排序保存失败，已恢复原顺序", true);
-    await loadProjects(selectedProjectId);
-  }
-}
-
-function startProjectGroupDrag(event, groupId) {
-  if (groupId === null) return;
-  projectGroupDragId = groupId;
-  event.dataTransfer.effectAllowed = "move";
-  event.dataTransfer.setData("text/plain", `group:${groupId}`);
-}
-
-async function dropProjectGroupBefore(event, targetGroupId) {
-  if (projectGroupDragId === null || projectGroupDragId === targetGroupId) return;
-  event.preventDefault();
-  event.stopPropagation();
-  const project = projectById(selectedProjectId);
-  const ids = [...project.groups].sort((a, b) => a.sort_order - b.sort_order).map((group) => group.id);
-  const from = ids.indexOf(projectGroupDragId);
-  const to = ids.indexOf(targetGroupId);
-  ids.splice(from, 1);
-  ids.splice(to, 0, projectGroupDragId);
-  projectGroupDragId = null;
-  try {
-    await projectRequest(`/api/projects/${project.id}/groups/reorder`, {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({group_ids: ids}),
-    });
-    await loadProjects(project.id);
-  } catch (error) {
-    setProjectStatus("分组排序保存失败，已恢复原顺序", true);
-    await loadProjects(project.id);
-  }
-}
-
-function startProjectTaskDrag(event, taskId) {
-  projectTaskDragId = taskId;
-  event.stopPropagation();
-  event.dataTransfer.effectAllowed = "move";
-  event.dataTransfer.setData("text/plain", `task:${taskId}`);
-}
-
-function allowProjectTaskDrop(event) {
-  if (projectTaskDragId !== null || projectGroupDragId !== null) event.preventDefault();
-}
-
-function projectTaskPlacements(project, draggedId, targetId, targetGroupId) {
-  const groups = [...project.groups].sort((a, b) => a.sort_order - b.sort_order).map((group) => group.id);
-  groups.push(null);
-  const buckets = new Map(groups.map((groupId) => [
-    groupId,
-    project.tasks
-      .filter((task) => task.group_id === groupId && task.id !== draggedId)
-      .sort((a, b) => a.sort_order - b.sort_order),
-  ]));
-  const dragged = project.tasks.find((task) => task.id === draggedId);
-  if (!dragged) return null;
-  const target = buckets.get(targetGroupId);
-  if (!target) return null;
-  const index = targetId === null ? target.length : Math.max(0, target.findIndex((task) => task.id === targetId));
-  target.splice(index < 0 ? target.length : index, 0, dragged);
-  return groups.flatMap((groupId) => buckets.get(groupId).map((task) => ({id: task.id, group_id: groupId})));
-}
-
-async function persistProjectTaskDrop(targetId, targetGroupId) {
-  const project = projectById(selectedProjectId);
-  if (!project || projectTaskDragId === null) return;
-  const placements = projectTaskPlacements(project, projectTaskDragId, targetId, targetGroupId);
-  projectTaskDragId = null;
-  if (!placements) return;
-  try {
-    await projectRequest(`/api/projects/${project.id}/tasks/reorder`, {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({tasks: placements}),
-    });
-    await loadProjects(project.id);
-  } catch (error) {
-    setProjectStatus("任务排序保存失败，已恢复原顺序", true);
-    await loadProjects(project.id);
-  }
-}
-
-function dropProjectTaskBefore(event, targetId, targetGroupId) {
-  if (projectTaskDragId === null || projectTaskDragId === targetId) return;
-  event.preventDefault();
-  event.stopPropagation();
-  persistProjectTaskDrop(targetId, targetGroupId);
-}
-
-function dropProjectTaskAtEnd(event, targetGroupId) {
-  if (projectGroupDragId !== null && targetGroupId !== null) {
-    dropProjectGroupBefore(event, targetGroupId);
-    return;
-  }
-  if (projectTaskDragId === null) return;
-  event.preventDefault();
-  persistProjectTaskDrop(null, targetGroupId);
-}
-
-function renderProjectOverviewState(title, copy, actionLabel = "", action = "") {
+function renderProjectOverviewState(title, copy, actionLabel = "", action = "", secondaryLabel = "", secondaryAction = "") {
   const container = document.getElementById("project-overview-content");
   if (!container) return;
   container.innerHTML = `
@@ -1127,47 +159,88 @@ function renderProjectOverviewState(title, copy, actionLabel = "", action = "") 
         </svg>
       </span>
       <div><strong>${pEscape(title)}</strong><p>${pEscape(copy)}</p></div>
-      ${actionLabel ? `<button type="button" class="ui-button ui-button--primary project-empty-create" onclick="${action}">${pEscape(actionLabel)}</button>` : ""}
+      ${(actionLabel || secondaryLabel) ? `
+        <div class="ui-empty__actions">
+          ${actionLabel ? `<button type="button" class="ui-button ui-button--primary project-empty-create" onclick="${action}">${pEscape(actionLabel)}</button>` : ""}
+          ${secondaryLabel ? `<button type="button" class="ui-button ui-button--secondary" onclick="${secondaryAction}">${pEscape(secondaryLabel)}</button>` : ""}
+        </div>` : ""}
     </div>`;
 }
 
-function renderProjectOverview(data) {
+function renderProjectOverview(data, isLegacy = false) {
   const container = document.getElementById("project-overview-content");
   if (!container) return;
-  const activeCount = Number(data.active_project_count || 0);
-  document.querySelectorAll("#active-project-count").forEach((el) => { el.textContent = activeCount; });
+
+  const rawActive = data.active_tracks || data.active_projects || [];
+  const activeTracks = rawActive.map((t) => normalizeTrackRecord(t, isLegacy));
+  const activeCount = Number(data.active_track_count ?? data.active_project_count ?? activeTracks.length);
+  const pausedCount = Number(data.paused_count ?? data.archived_count ?? 0);
+  const completedCount = Number(data.completed_count ?? 0);
+
+  document.querySelectorAll("#active-project-count").forEach((el) => { el.textContent = String(activeCount); });
   const railSub = document.getElementById("long-term-projects-sub");
-  if (railSub) railSub.textContent = activeCount ? `${activeCount} 个进行中` : "暂无项目";
+  if (railSub) railSub.textContent = activeCount ? `${activeCount} 条进行中` : "暂无主线";
 
   if (!activeCount) {
-    renderProjectOverviewState("暂无长期项目", "创建一个长期项目，开始组织接下来的行动。", "新建项目", "openProjectsView().then(() => openProjectModal())");
+    const hasHistory = pausedCount + completedCount > 0;
+    renderProjectOverviewState(
+      "暂无长期主线",
+      "建立一条长期主线，把目标拆成 1–2 个下一步。",
+      "新建主线",
+      "openTrackEditorModal()",
+      hasHistory ? `查看已暂放/已完成 (${pausedCount + completedCount})` : "",
+      hasHistory ? "openTrackDrawer(null, 'paused')" : "",
+    );
     return;
   }
 
   container.innerHTML = `
     <div class="proj proj-overview-all">
-      <div class="proj-overview-all-list">
-        ${(data.active_projects || []).map((p) => {
-          const total = (p.completed_count || 0) + (p.pending_count || 0);
-          const ratio = total > 0 ? Math.min(1, Math.max(0, (p.completed_count || 0) / total)) : 0;
-          const titleId = `project-overview-name-${p.id}`;
-          const step = p.recent_task;
-          const stepId = `project-overview-step-${p.id}`;
+      <div class="proj-overview-all-list track-rail-list">
+        ${activeTracks.map((track) => {
+          const total = track.total_count || 0;
+          const done = track.completed_count || 0;
+          const ratio = total > 0 ? Math.min(1, Math.max(0, done / total)) : 0;
+          const dueText = track.due_date ? formatTrackDueBadge(track.due_date) : "";
+          const nextSteps = trackOverviewPendingSteps(track);
           return `
-            <button type="button" class="proj-overview-all-card proj-summary-row"
-                    aria-labelledby="${titleId}" ${step ? `aria-describedby="${stepId}"` : ""}
-                    onclick="openProjectsView(${p.id})">
-              <span class="proj-overview-all-header">
-                <strong class="proj-overview-all-title" id="${titleId}">${pEscape(p.name)}</strong>
-                ${total ? `<span class="proj-overview-all-progress">${p.completed_count || 0}/${total}</span>` : ""}
-              </span>
-              ${step ? `<span class="proj-overview-step" id="${stepId}">${pEscape(step.name)}</span>` : ""}
-              ${total ? `<span class="ui-progress-track ui-progress-track--compact proj-overview-track" aria-hidden="true"><span class="ui-progress-fill" style="transform: scaleX(${ratio})"></span></span>` : ""}
-            </button>`;
+            <article class="track-rail-item" data-track-id="${track.id}">
+              <div class="track-rail-header">
+                <button type="button" class="ui-button ui-button--text ui-button--start track-rail-name-btn" onclick="openTrackDrawer(${track.id})">
+                  <span class="track-rail-name">${pEscape(track.name)}</span>
+                </button>
+                <div class="track-rail-badges">
+                  ${dueText ? `<span class="track-rail-due">${pEscape(dueText)}</span>` : ""}
+                  <span class="proj-overview-all-progress">${done}/${total}</span>
+                </div>
+              </div>
+              ${total > 0 ? `
+                <div class="ui-progress-track ui-progress-track--compact proj-overview-track" aria-hidden="true">
+                  <div class="ui-progress-fill" style="transform: scaleX(${ratio})"></div>
+                </div>` : ""}
+              ${nextSteps.length ? `
+                <div class="track-step-list">
+                  ${nextSteps.map((step) => {
+                    const stepRefArg = JSON.stringify(step.ref || "");
+                    const stepTitleArg = JSON.stringify(step.title);
+                    const stepIdArg = JSON.stringify(step.id);
+                    return `
+                      <div class="track-step-row" data-step-id="${pEscape(step.id)}">
+                        <input type="checkbox" class="ui-checkbox track-step-checkbox" aria-label="完成步骤：${pEscape(step.title)}" onchange='toggleTrackStepDone(${track.id}, ${stepIdArg}, this.checked, ${stepRefArg}, ${stepTitleArg})'>
+                        <button type="button" class="ui-button ui-button--text ui-button--start track-step-title-btn" onclick='openTrackStepDetail(${stepRefArg}, ${track.id}, ${stepIdArg})'>${pEscape(step.title)}</button>
+                        <button type="button" class="ui-button ui-button--text ui-button--sm track-step-schedule-btn" title="排进日程" aria-label="排进日程：${pEscape(step.title)}" onclick='scheduleTrackStep(${stepTitleArg})'>排进日程</button>
+                      </div>`;
+                  }).join("")}
+                </div>` : `<p class="track-rail-no-steps">暂无待办步骤，在下方直接添加下一步</p>`}
+              <form class="track-quick-add-form" onsubmit="submitTrackQuickAdd(event, ${track.id})">
+                <input type="text" class="ui-control track-quick-add-input" name="step_title" maxlength="40" placeholder="+ 添加下一步…" autocomplete="off" aria-label="为 ${pEscape(track.name)} 添加下一步">
+                <button type="submit" class="ui-button ui-button--secondary ui-button--sm track-quick-add-btn">添加</button>
+              </form>
+            </article>`;
         }).join("")}
       </div>
       <div class="proj-links">
-        <button type="button" onclick="openProjectsView()" class="ui-button ui-button--text">查看所有项目 →</button>
+        <button type="button" onclick="openTrackDrawer()" class="ui-button ui-button--text">管理全部主线 →</button>
       </div>
     </div>`;
 }
@@ -1176,10 +249,10 @@ async function loadProjectOverview() {
   const container = document.getElementById("project-overview-content");
   if (container) container.setAttribute("aria-busy", "true");
   try {
-    const data = await projectRequest("/api/projects/overview");
-    renderProjectOverview(data);
+    const { data, usedFallback } = await trackRequestWithFallback("/api/tracks/overview", "/api/projects/overview");
+    renderProjectOverview(data, usedFallback);
   } catch (error) {
-    renderProjectOverviewState("长期项目加载失败", "请稍后重试。");
+    renderProjectOverviewState("长期主线加载失败", "请稍后重试。");
   } finally {
     if (container) container.setAttribute("aria-busy", "false");
   }
@@ -1189,94 +262,618 @@ let projectTodosRequest = 0;
 async function fetchProjectTodos() {
   const requestId = ++projectTodosRequest;
   try {
-    const data = await projectRequest("/api/projects/todos");
+    const data = await trackRequest("/api/projects/todos");
     if (requestId !== projectTodosRequest) return;
     const items = data.items || [];
-    // Schedule refreshes also fetch project actions. Keep an open row/menu intact
-    // when the underlying project entries have not changed.
-    if (JSON.stringify(items) === JSON.stringify(projectItems)) return;
-    projectItems = items;
+    if (typeof projectItems !== "undefined") {
+      if (JSON.stringify(items) === JSON.stringify(projectItems)) return;
+      projectItems = items;
+    }
   } catch (error) {
     if (requestId !== projectTodosRequest) return;
-    projectItems = [];
+    if (typeof projectItems !== "undefined") projectItems = [];
     console.error("Failed to fetch project todos:", error);
   }
-  renderUnifiedList();
+  if (typeof renderUnifiedList === "function") renderUnifiedList();
 }
 
-async function toggleProjectTodoFlag(projectId, taskId, kind, current) {
-  const url = kind === "project_due"
-    ? `/api/projects/${projectId}`
-    : `/api/projects/${projectId}/tasks/${taskId}`;
-  const payload = kind === "project_due"
-    ? {due_highlighted: !current}
-    : {highlighted: !current};
+async function loadProjects(preferredId = null, { silentStatus = false } = {}) {
+  const list = document.getElementById("track-drawer-list");
+  if (list) list.setAttribute("aria-busy", "true");
+  if (!silentStatus) setProjectStatus("正在加载长期主线…");
   try {
-    await projectRequest(url, {
-      method: "PUT",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify(payload),
-    });
+    const { data, usedFallback } = await trackRequestWithFallback("/api/tracks", "/api/projects");
+    const raw = data.tracks || data.projects || [];
+    projectRecords = raw.map((t) => normalizeTrackRecord(t, usedFallback));
+    if (preferredId !== null && trackById(preferredId)) {
+      selectedProjectId = Number(preferredId);
+      activeTrackTab = trackById(preferredId).status;
+    } else if (!trackById(selectedProjectId) || trackById(selectedProjectId).status !== activeTrackTab) {
+      const inTab = projectRecords.find((t) => t.status === activeTrackTab);
+      selectedProjectId = inTab?.id ?? projectRecords[0]?.id ?? null;
+      if (selectedProjectId && trackById(selectedProjectId)) {
+        activeTrackTab = trackById(selectedProjectId).status;
+      }
+    }
+    renderTrackDrawer();
+    if (!silentStatus) setProjectStatus("");
+    return true;
+  } catch (error) {
+    setProjectStatus(error.message || "长期主线加载失败，请稍后重试", true);
+    return false;
+  } finally {
+    if (list) list.setAttribute("aria-busy", "false");
+  }
+}
+
+function syncProjectTabsUI(activeTabName) {
+  activeTrackTab = activeTabName === "archived" ? "paused" : activeTabName;
+  const tabsEl = document.querySelector(".track-drawer-tabs");
+  let activeBtn = null;
+  document.querySelectorAll(".track-drawer-tabs .project-tab-btn").forEach((btn) => {
+    const isActive = btn.dataset.tab === activeTrackTab;
+    btn.classList.toggle("active", isActive);
+    btn.setAttribute("aria-selected", String(isActive));
+    if (isActive) activeBtn = btn;
+  });
+  if (tabsEl && activeBtn && window.uiMotion?.glideIndicator) {
+    window.uiMotion.glideIndicator(tabsEl, activeBtn);
+  }
+}
+
+function switchProjectTab(tabName) {
+  syncProjectTabsUI(tabName);
+  const visible = projectRecords.filter((t) => t.status === activeTrackTab);
+  selectedProjectId = visible[0]?.id ?? null;
+  renderTrackDrawer();
+}
+
+function renderTrackDrawer() {
+  const active = projectRecords.filter((t) => t.status === "active");
+  const paused = projectRecords.filter((t) => t.status === "paused");
+  const completed = projectRecords.filter((t) => t.status === "completed");
+
+  const activeCountEl = document.getElementById("active-project-count");
+  if (activeCountEl) activeCountEl.textContent = String(active.length);
+  const pausedCountEl = document.getElementById("paused-track-count");
+  if (pausedCountEl) pausedCountEl.textContent = String(paused.length);
+  const completedCountEl = document.getElementById("completed-project-count");
+  if (completedCountEl) completedCountEl.textContent = String(completed.length);
+
+  syncProjectTabsUI(activeTrackTab);
+  const listEl = document.getElementById("track-drawer-list");
+  const detailEl = document.getElementById("track-drawer-detail");
+  if (!listEl || !detailEl) return;
+
+  const visible = projectRecords.filter((t) => t.status === activeTrackTab);
+  if (!visible.some((t) => Number(t.id) === Number(selectedProjectId))) {
+    selectedProjectId = visible[0]?.id ?? null;
+  }
+
+  if (!visible.length) {
+    const emptyCopy = activeTrackTab === "active"
+      ? "暂无进行中的主线"
+      : (activeTrackTab === "paused" ? "暂无已暂放的主线" : "暂无已完成的主线");
+    listEl.innerHTML = `<div class="ui-empty ui-empty--compact"><strong>${emptyCopy}</strong></div>`;
+  } else {
+    listEl.innerHTML = visible.map((track) => {
+      const isSelected = Number(track.id) === Number(selectedProjectId);
+      const total = track.total_count || 0;
+      const done = track.completed_count || 0;
+      return `
+        <button type="button"
+          class="ui-button ui-button--text ui-nav-item track-drawer-item${isSelected ? " is-selected" : ""}"
+          data-track-id="${track.id}"
+          ${isSelected ? 'aria-current="true"' : ""}
+          onclick="selectTrackInDrawer(${track.id})">
+          <span class="track-drawer-item-name">${pEscape(track.name)}</span>
+          <span class="ui-count-pill">${done}/${total}</span>
+        </button>`;
+    }).join("");
+  }
+
+  const selected = trackById(selectedProjectId);
+  if (!selected) {
+    detailEl.innerHTML = `
+      <div class="ui-empty ui-empty--compact">
+        <strong>${activeTrackTab === "active" ? "创建第一条长期主线" : "从左侧选择一条主线查看详情"}</strong>
+        <p>${activeTrackTab === "active" ? "用轻量主线承载需要多步推进的长期目标。" : "可随时重新开启或删除历史主线。"}</p>
+        ${activeTrackTab === "active" ? '<button type="button" class="ui-button ui-button--primary" onclick="openTrackEditorModal()">新建主线</button>' : ""}
+      </div>`;
+    return;
+  }
+
+  const isActive = selected.status === "active";
+  const steps = [...selected.tasks].sort((a, b) => (a.track_order - b.track_order) || (Number(a.id) - Number(b.id)));
+  const pendingSteps = steps.filter((s) => !s.done);
+  const completedSteps = steps.filter((s) => s.done);
+  const total = selected.total_count || steps.length;
+  const done = selected.completed_count || completedSteps.length;
+  const ratio = total > 0 ? Math.min(1, Math.max(0, done / total)) : 0;
+  const statusText = selected.status === "active" ? "进行中" : (selected.status === "paused" ? "已暂放" : "已完成");
+  const statusTone = selected.status === "active" ? "success" : (selected.status === "paused" ? "neutral" : "info");
+
+  detailEl.innerHTML = `
+    <div class="track-detail-head">
+      <div class="track-detail-head-main">
+        <div class="track-detail-meta-row">
+          <span class="ui-status ui-status--${statusTone}">${statusText}</span>
+          ${selected.due_date ? `<span class="ui-tag">目标 ${pEscape(selected.due_date)}</span>` : ""}
+          <span class="ui-count-pill">进度 ${done}/${total}</span>
+        </div>
+        <h3 class="track-detail-title">${pEscape(selected.name)}</h3>
+        ${selected.objective ? `<p class="track-detail-objective">${pEscape(selected.objective)}</p>` : ""}
+      </div>
+      <div class="track-detail-actions">
+        <button type="button" class="ui-button ui-button--secondary ui-button--sm" onclick="openTrackEditorModal(${selected.id})">编辑</button>
+        ${isActive ? `
+          <button type="button" class="ui-button ui-button--secondary ui-button--sm" onclick="pauseTrack(${selected.id})">暂放</button>
+          <button type="button" class="ui-button ui-button--primary ui-button--sm" onclick="completeTrack(${selected.id})">完成主线</button>
+        ` : `
+          <button type="button" class="ui-button ui-button--primary ui-button--sm" onclick="reopenTrack(${selected.id})">重新开启</button>
+        `}
+        <button type="button" class="ui-button ui-button--danger ui-button--sm" onclick="deleteTrack(${selected.id})">删除</button>
+      </div>
+    </div>
+
+    <div class="ui-progress-track track-detail-progress" role="progressbar" aria-label="主线完成进度" aria-valuemin="0" aria-valuemax="${total || 1}" aria-valuenow="${done}">
+      <div class="ui-progress-fill" style="transform: scaleX(${ratio})"></div>
+    </div>
+
+    ${isActive ? `
+      <form class="track-drawer-add-form" onsubmit="submitTrackQuickAdd(event, ${selected.id})">
+        <input type="text" class="ui-control" name="step_title" maxlength="40" required autocomplete="off" placeholder="+ 添加下一步骤…" aria-label="添加下一步骤">
+        <button type="submit" class="ui-button ui-button--primary ui-button--sm">添加步骤</button>
+      </form>` : ""}
+
+    <div class="track-drawer-steps">
+      ${pendingSteps.length ? pendingSteps.map((step, index) => {
+        const stepRefArg = JSON.stringify(step.ref || "");
+        const stepTitleArg = JSON.stringify(step.title);
+        const stepIdArg = JSON.stringify(step.id);
+        return `
+          <div class="ui-list-item track-drawer-step-row" data-step-id="${pEscape(step.id)}">
+            <input type="checkbox" class="ui-checkbox" ${isActive ? "" : "disabled"} aria-label="完成步骤：${pEscape(step.title)}" onchange='toggleTrackStepDone(${selected.id}, ${stepIdArg}, this.checked, ${stepRefArg}, ${stepTitleArg})'>
+            <button type="button" class="ui-button ui-button--text ui-button--start track-drawer-step-title" onclick='openTrackStepDetail(${stepRefArg}, ${selected.id}, ${stepIdArg})'>${pEscape(step.title)}</button>
+            ${step.due_date ? `<span class="track-drawer-step-due">${pEscape(step.due_date)}</span>` : ""}
+            <div class="track-drawer-step-actions">
+              ${isActive ? `
+                <button type="button" class="ui-button ui-button--text ui-button--sm" onclick='scheduleTrackStep(${stepTitleArg})' title="排进日程">排进日程</button>
+                <button type="button" class="ui-icon-button" ${index === 0 ? "disabled" : ""} onclick='moveTrackStep(${selected.id}, ${stepIdArg}, -1)' title="上移" aria-label="上移 ${pEscape(step.title)}">↑</button>
+                <button type="button" class="ui-icon-button" ${index === pendingSteps.length - 1 ? "disabled" : ""} onclick='moveTrackStep(${selected.id}, ${stepIdArg}, 1)' title="下移" aria-label="下移 ${pEscape(step.title)}">↓</button>
+                <button type="button" class="ui-icon-button ui-icon-button--danger" onclick='deleteTrackStep(${selected.id}, ${stepIdArg}, ${stepTitleArg}, ${stepRefArg})' title="删除步骤" aria-label="删除步骤 ${pEscape(step.title)}">×</button>
+              ` : ""}
+            </div>
+          </div>`;
+      }).join("") : '<p class="muted track-drawer-empty-steps">暂无待办步骤</p>'}
+    </div>
+
+    ${completedSteps.length ? `
+      <details class="track-drawer-completed">
+        <summary>已完成步骤 (${completedSteps.length})</summary>
+        <div class="track-drawer-steps is-completed">
+          ${completedSteps.map((step) => {
+            const stepRefArg = JSON.stringify(step.ref || "");
+            const stepTitleArg = JSON.stringify(step.title);
+            const stepIdArg = JSON.stringify(step.id);
+            return `
+              <div class="ui-list-item ui-list-item--muted track-drawer-step-row" data-step-id="${pEscape(step.id)}">
+                <input type="checkbox" class="ui-checkbox" checked ${isActive ? "" : "disabled"} aria-label="取消完成：${pEscape(step.title)}" onchange='toggleTrackStepDone(${selected.id}, ${stepIdArg}, this.checked, ${stepRefArg}, ${stepTitleArg})'>
+                <button type="button" class="ui-button ui-button--text ui-button--start track-drawer-step-title" onclick='openTrackStepDetail(${stepRefArg}, ${selected.id}, ${stepIdArg})'>${pEscape(step.title)}</button>
+                ${isActive ? `<button type="button" class="ui-icon-button ui-icon-button--danger" onclick='deleteTrackStep(${selected.id}, ${stepIdArg}, ${stepTitleArg}, ${stepRefArg})' title="删除步骤" aria-label="删除步骤 ${pEscape(step.title)}">×</button>` : ""}
+              </div>`;
+          }).join("")}
+        </div>
+      </details>` : ""}
+  `;
+  detailEl.querySelectorAll("details.track-drawer-completed").forEach((d) => window.uiMotion?.enhanceDisclosure?.(d));
+}
+
+function selectTrackInDrawer(trackId) {
+  selectedProjectId = Number(trackId);
+  renderTrackDrawer();
+}
+
+async function openTrackDrawer(trackId = null, tab = null) {
+  const dialog = document.getElementById("track-drawer-dialog");
+  if (!dialog) return;
+  if (tab) activeTrackTab = normalizeTrackStatus(tab);
+  if (trackId !== null && trackId !== undefined) {
+    selectedProjectId = Number(trackId);
+  }
+  if (window.uiDialog?.open) {
+    window.uiDialog.open(dialog);
+  } else if (!dialog.open) {
+    dialog.showModal();
+  }
+  await loadProjects(trackId, { silentStatus: false });
+}
+window.openTrackDrawer = openTrackDrawer;
+
+function closeTrackDrawer() {
+  const dialog = document.getElementById("track-drawer-dialog");
+  if (!dialog) return;
+  if (window.uiDialog?.close) {
+    window.uiDialog.close(dialog, { force: true });
+  } else if (dialog.open) {
+    dialog.close();
+  }
+}
+window.closeTrackDrawer = closeTrackDrawer;
+
+function openTrackEditorModal(trackId = null) {
+  const dialog = document.getElementById("track-editor-dialog");
+  const form = document.getElementById("track-editor-form");
+  if (!dialog || !form) return;
+  const track = trackId !== null ? trackById(trackId) : null;
+  form.reset();
+  form.track_id.value = track?.id || "";
+  form.name.value = track?.name || "";
+  form.objective.value = track?.objective || "";
+  form.due_date.value = track?.due_date || "";
+  trackEditorDirty = false;
+  document.getElementById("track-editor-title").textContent = track ? "编辑主线" : "新建主线";
+  document.getElementById("track-editor-error").textContent = "";
+  if (window.uiDialog?.open) {
+    window.uiDialog.open(dialog, "[name=name]");
+  } else {
+    if (!dialog.open) dialog.showModal();
+    form.name.focus();
+  }
+}
+window.openTrackEditorModal = openTrackEditorModal;
+
+function closeTrackEditorModal({ force = true } = {}) {
+  const dialog = document.getElementById("track-editor-dialog");
+  if (!dialog) return;
+  if (window.uiDialog?.close) {
+    window.uiDialog.close(dialog, { force });
+  } else if (dialog.open) {
+    dialog.close();
+  }
+  trackEditorDirty = false;
+}
+window.closeTrackEditorModal = closeTrackEditorModal;
+
+function openProjectModal(projectId = null) {
+  openTrackEditorModal(projectId);
+}
+window.openProjectModal = openProjectModal;
+
+function openProjectsView(projectId = null) {
+  return openTrackDrawer(projectId);
+}
+window.openProjectsView = openProjectsView;
+
+function openProjectDetail(projectId, create = false) {
+  if (create) {
+    openTrackEditorModal();
+    return;
+  }
+  openTrackDrawer(projectId);
+}
+window.openProjectDetail = openProjectDetail;
+
+async function refreshProjectSurfaces({ silentStatus = true } = {}) {
+  await Promise.all([
+    loadProjectOverview(),
+    fetchProjectTodos(),
+    typeof fetchCustomTodos === "function" ? fetchCustomTodos() : Promise.resolve(),
+    typeof loadTodaySchedule === "function" ? loadTodaySchedule() : Promise.resolve(),
+  ]);
+  if (document.getElementById("track-drawer-dialog")?.open) {
+    await loadProjects(selectedProjectId, { silentStatus });
+  }
+  if (!document.getElementById("dashboard-view-schedule")?.classList.contains("hidden") && typeof loadScheduleManager === "function") {
+    await loadScheduleManager({ silentStatus: true });
+  }
+}
+window.refreshProjectSurfaces = refreshProjectSurfaces;
+
+function scheduleTrackStep(title) {
+  if (typeof openScheduleItemModal === "function") {
+    openScheduleItemModal("one-off", null, { date: getTracksTodayISO(), title });
+  }
+}
+window.scheduleTrackStep = scheduleTrackStep;
+
+function openTrackStepDetail(ref, trackId, stepId) {
+  const resolvedRef = ref || `custom:${stepId}`;
+  if (typeof openActionDetail === "function") {
+    openActionDetail(resolvedRef);
+  }
+}
+window.openTrackStepDetail = openTrackStepDetail;
+
+async function submitTrackQuickAdd(event, trackId) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const input = form.querySelector("[name=step_title]");
+  const submit = form.querySelector("[type=submit]");
+  const title = input?.value.trim() || "";
+  if (!title) return;
+  if (submit) submit.disabled = true;
+  if (input) input.disabled = true;
+  const reqId = (typeof crypto !== "undefined" && crypto.randomUUID)
+    ? crypto.randomUUID()
+    : `track-step-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  try {
+    const track = trackById(trackId);
+    if (track?.isLegacyTrack) {
+      await trackRequest(`/api/projects/${trackId}/tasks`, {
+        method: "POST",
+        body: JSON.stringify({ name: title, request_id: reqId }),
+      });
+    } else {
+      await trackRequest("/api/custom/todos", {
+        method: "POST",
+        body: JSON.stringify({ text: title, track_id: Number(trackId), request_id: reqId }),
+      });
+    }
+    if (input) input.value = "";
+    await refreshProjectSurfaces();
+    window.uiToast?.show(`已添加步骤「${title}」`, { tone: "success" });
+  } catch (error) {
+    window.uiToast?.show(error.message || "添加步骤失败", { tone: "danger" });
+  } finally {
+    if (submit) submit.disabled = false;
+    if (input) {
+      input.disabled = false;
+      input.focus();
+    }
+  }
+}
+window.submitTrackQuickAdd = submitTrackQuickAdd;
+
+async function toggleTrackStepDone(trackId, stepId, done, ref = "", title = "") {
+  const lockKey = `${trackId}:${stepId}`;
+  if (inFlightTrackSteps.has(lockKey)) return;
+  inFlightTrackSteps.add(lockKey);
+  try {
+    const isLegacyStep = (ref && ref.startsWith("project:")) || Boolean(trackById(trackId)?.isLegacyTrack);
+    if (isLegacyStep) {
+      await trackRequest(`/api/projects/${trackId}/tasks/${stepId}`, {
+        method: "PUT",
+        body: JSON.stringify({ done: Boolean(done) }),
+      });
+    } else {
+      await trackRequest(`/api/custom/todos/${stepId}`, {
+        method: "PUT",
+        body: JSON.stringify({ done: Boolean(done) }),
+      });
+    }
+    await refreshProjectSurfaces();
+    if (done) {
+      window.uiToast?.show(`已完成「${title || "步骤"}」`, {
+        tone: "success",
+        actionLabel: "撤销",
+        onAction: () => toggleTrackStepDone(trackId, stepId, false, ref, title),
+      });
+    } else {
+      window.uiToast?.show(`已恢复「${title || "步骤"}」`, { tone: "info" });
+    }
+  } catch (error) {
+    window.uiToast?.show(error.message || "更新步骤失败", { tone: "danger" });
+    await refreshProjectSurfaces();
+  } finally {
+    inFlightTrackSteps.delete(lockKey);
+  }
+}
+window.toggleTrackStepDone = toggleTrackStepDone;
+
+async function moveTrackStep(trackId, stepId, delta) {
+  const track = trackById(trackId);
+  if (!track) return;
+  const pending = [...track.tasks]
+    .filter((s) => !s.done)
+    .sort((a, b) => (a.track_order - b.track_order) || (Number(a.id) - Number(b.id)));
+  const idx = pending.findIndex((s) => Number(s.id) === Number(stepId));
+  const targetIdx = idx + delta;
+  if (idx < 0 || targetIdx < 0 || targetIdx >= pending.length) return;
+  const reordered = [...pending];
+  const [moved] = reordered.splice(idx, 1);
+  reordered.splice(targetIdx, 0, moved);
+  try {
+    await Promise.all(
+      reordered.map((step, orderIndex) =>
+        trackRequest(`/api/custom/todos/${step.id}`, {
+          method: "PUT",
+          body: JSON.stringify({ track_order: orderIndex }),
+        }),
+      ),
+    );
     await refreshProjectSurfaces();
   } catch (error) {
-    setProjectStatus("标红状态同步失败", true);
+    window.uiToast?.show(error.message || "排序更新失败", { tone: "danger" });
+  }
+}
+window.moveTrackStep = moveTrackStep;
+
+async function deleteTrackStep(trackId, stepId, title = "", ref = "") {
+  const confirmed = await confirmTrackAction({
+    title: "删除步骤",
+    message: `确定永久删除「${title || "该步骤"}」吗？此操作不可撤销。`,
+    confirmLabel: "永久删除",
+    tone: "danger",
+  });
+  if (!confirmed) return;
+  try {
+    const isLegacyStep = (ref && ref.startsWith("project:")) || Boolean(trackById(trackId)?.isLegacyTrack);
+    if (isLegacyStep) {
+      await trackRequest(`/api/projects/${trackId}/tasks/${stepId}`, { method: "DELETE" });
+    } else {
+      await trackRequest(`/api/custom/todos/${stepId}`, { method: "DELETE" });
+    }
+    await refreshProjectSurfaces();
+    window.uiToast?.show(`已删除「${title || "步骤"}」`, { tone: "info" });
+  } catch (error) {
+    window.uiToast?.show(error.message || "删除步骤失败", { tone: "danger" });
+  }
+}
+window.deleteTrackStep = deleteTrackStep;
+
+async function pauseTrack(trackId) {
+  const track = trackById(trackId);
+  const confirmed = await confirmTrackAction({
+    title: "暂放主线",
+    message: `确定暂放「${track?.name || "该主线"}」吗？未完成步骤会保留，随时可以重新开启。`,
+    confirmLabel: "暂放主线",
+    tone: "warning",
+  });
+  if (!confirmed) return;
+  try {
+    await trackRequestWithFallback(`/api/tracks/${trackId}/pause`, `/api/projects/${trackId}/archive`, { method: "POST" });
+    setProjectStatus("主线已暂放");
+    activeTrackTab = "paused";
+    await refreshProjectSurfaces();
+  } catch (error) {
+    setProjectStatus(error.message, true);
+  }
+}
+window.pauseTrack = pauseTrack;
+
+async function completeTrack(trackId) {
+  const track = trackById(trackId);
+  const pendingCount = track?.pending_count || 0;
+  const impact = pendingCount ? `仍有 ${pendingCount} 项未完成步骤，完成主线后它们会保留原状态。` : "该主线的所有步骤均已完成。";
+  const confirmed = await confirmTrackAction({
+    title: "完成主线",
+    message: `${impact} 确认将「${track?.name || "该主线"}」标记为已完成吗？`,
+    confirmLabel: "完成主线",
+    tone: "primary",
+  });
+  if (!confirmed) return;
+  try {
+    await trackRequestWithFallback(`/api/tracks/${trackId}/complete`, `/api/projects/${trackId}/complete`, { method: "POST" });
+    setProjectStatus("主线已完成");
+    activeTrackTab = "completed";
+    await refreshProjectSurfaces();
+  } catch (error) {
+    setProjectStatus(error.message, true);
+  }
+}
+window.completeTrack = completeTrack;
+
+async function reopenTrack(trackId) {
+  try {
+    await trackRequestWithFallback(`/api/tracks/${trackId}/reopen`, `/api/projects/${trackId}/reopen`, { method: "POST" });
+    selectedProjectId = Number(trackId);
+    activeTrackTab = "active";
+    setProjectStatus("主线已重新开启");
+    await refreshProjectSurfaces();
+  } catch (error) {
+    setProjectStatus(error.message, true);
+  }
+}
+window.reopenTrack = reopenTrack;
+
+async function deleteTrack(trackId) {
+  const track = trackById(trackId);
+  const confirmed = await confirmTrackAction({
+    title: "删除主线",
+    message: `确定永久删除「${track?.name || "该主线"}」吗？此操作不可撤销。`,
+    confirmLabel: "永久删除",
+    tone: "danger",
+  });
+  if (!confirmed) return;
+  try {
+    await trackRequestWithFallback(`/api/tracks/${trackId}`, `/api/projects/${trackId}`, {
+      method: "DELETE",
+      body: JSON.stringify({ expected_updated_at: track?.updated_at }),
+    });
+    selectedProjectId = null;
+    setProjectStatus("主线已删除");
+    await refreshProjectSurfaces();
+  } catch (error) {
+    setProjectStatus(error.message, true);
+  }
+}
+window.deleteTrack = deleteTrack;
+
+async function saveTrackEditor(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const submit = form.querySelector("[type=submit]");
+  const errEl = document.getElementById("track-editor-error");
+  const id = Number(form.track_id.value) || null;
+  const payload = {
+    name: form.name.value.trim(),
+    objective: form.objective.value.trim(),
+    due_date: form.due_date.value || null,
+  };
+  if (submit) submit.disabled = true;
+  if (errEl) errEl.textContent = "";
+  try {
+    const { data } = await trackRequestWithFallback(
+      id ? `/api/tracks/${id}` : "/api/tracks",
+      id ? `/api/projects/${id}` : "/api/projects",
+      { method: id ? "PUT" : "POST", body: JSON.stringify(payload) },
+    );
+    const savedTrack = data.track || data.project;
+    if (savedTrack?.id) selectedProjectId = savedTrack.id;
+    trackEditorDirty = false;
+    closeTrackEditorModal({ force: true });
+    setProjectStatus(id ? "主线已更新" : "主线已创建");
+    await refreshProjectSurfaces();
+  } catch (error) {
+    if (errEl) errEl.textContent = `${error.message}，当前输入已保留。`;
+  } finally {
+    if (submit) submit.disabled = false;
+  }
+}
+
+// Legacy compatibility helpers called from todos.js for project-sourced items
+async function toggleProjectTodoFlag(projectId, taskId, kind, current) {
+  const url = kind === "project_due" ? `/api/tracks/${projectId}` : `/api/projects/${projectId}/tasks/${taskId}`;
+  const fallback = kind === "project_due" ? `/api/projects/${projectId}` : null;
+  const payload = kind === "project_due" ? { due_highlighted: !current } : { highlighted: !current };
+  try {
+    await trackRequestWithFallback(url, fallback, { method: "PUT", body: JSON.stringify(payload) });
+    await refreshProjectSurfaces();
+  } catch (error) {
+    window.uiToast?.show("标红状态同步失败", { tone: "danger" });
   }
 }
 
 async function completeProjectTodo(projectId, taskId, kind, done = true) {
   if (kind === "project_due") {
-    if (!projectById(projectId)) await loadProjects(projectId);
-    confirmCompleteProject(projectId);
+    await completeTrack(projectId);
     return;
   }
-  try {
-    await projectRequest(`/api/projects/${projectId}/tasks/${taskId}`, {
-      method: "PUT",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({done}),
-    });
-    await refreshProjectSurfaces();
-  } catch (error) {
-    setProjectStatus("任务完成状态同步失败", true);
-  }
+  await toggleTrackStepDone(projectId, taskId, done);
 }
 
 async function deleteProjectTodo(projectId, taskId, kind) {
   if (kind === "project_due") {
-    if (!projectById(projectId)) await loadProjects(projectId);
-    const project = projectById(projectId);
-    const name = project?.name || "该项目";
-    showProjectConfirm(
-      "清除截止日期",
-      `确定要清除“${name}”的项目截止日期吗？清除后此项将不再显示在待办列表中。`,
-      "清除截止日期",
-      async () => {
-        try {
-          await projectRequest(`/api/projects/${projectId}`, {
-            method: "PUT",
-            headers: {"Content-Type": "application/json"},
-            body: JSON.stringify({due_date: null}),
-          });
-          await refreshProjectSurfaces();
-        } catch (error) {
-          setProjectStatus("清除项目截止日期失败", true);
-        }
-      }
-    );
+    const track = trackById(projectId);
+    const confirmed = await confirmTrackAction({
+      title: "清除目标日期",
+      message: `确定要清除「${track?.name || "该主线"}」的目标日期吗？`,
+      confirmLabel: "清除日期",
+      tone: "warning",
+    });
+    if (!confirmed) return;
+    try {
+      await trackRequestWithFallback(`/api/tracks/${projectId}`, `/api/projects/${projectId}`, {
+        method: "PUT",
+        body: JSON.stringify({ due_date: null }),
+      });
+      await refreshProjectSurfaces();
+    } catch (error) {
+      window.uiToast?.show("清除目标日期失败", { tone: "danger" });
+    }
     return;
   }
-  if (!projectById(projectId)) await loadProjects(projectId);
-  confirmDeleteProjectTask(projectId, taskId);
+  await deleteTrackStep(projectId, taskId, "", `project:${projectId}:${taskId}`);
 }
 
 function startProjectTodoDueEdit(button) {
   const projectId = Number(button.dataset.projectId);
   const taskId = Number(button.dataset.taskId) || null;
   const kind = button.dataset.projectKind;
-  const field = 'due_date';
   const input = document.createElement("input");
   input.type = "date";
-  input.className = "inline-edit-date-input";
+  input.className = "ui-control inline-edit-date-input";
   input.value = button.dataset.dateValue ?? button.textContent.trim();
   const original = input.value;
   let saved = false;
@@ -1284,20 +881,23 @@ function startProjectTodoDueEdit(button) {
     if (saved) return;
     saved = true;
     input.replaceWith(button);
-    renderUnifiedList();
+    if (typeof renderUnifiedList === "function") renderUnifiedList();
     if (!commit || input.value === original) return;
-    const url = kind === "project_due"
-      ? `/api/projects/${projectId}`
-      : `/api/projects/${projectId}/tasks/${taskId}`;
     try {
-      await projectRequest(url, {
-        method: "PUT",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({[field]: input.value || null}),
-      });
+      if (kind === "project_due") {
+        await trackRequestWithFallback(`/api/tracks/${projectId}`, `/api/projects/${projectId}`, {
+          method: "PUT",
+          body: JSON.stringify({ due_date: input.value || null }),
+        });
+      } else {
+        await trackRequest(`/api/projects/${projectId}/tasks/${taskId}`, {
+          method: "PUT",
+          body: JSON.stringify({ due_date: input.value || null }),
+        });
+      }
       await refreshProjectSurfaces();
     } catch (error) {
-      setProjectStatus("日期同步失败，已恢复原日期", true);
+      window.uiToast?.show("日期同步失败，已恢复原日期", { tone: "danger" });
       await fetchProjectTodos();
     }
   };
@@ -1310,94 +910,24 @@ function startProjectTodoDueEdit(button) {
   input.addEventListener("blur", () => finish(true));
 }
 
-document.getElementById("project-editor-form")?.addEventListener("submit", saveProjectEditor);
-document.getElementById("project-task-form")?.addEventListener("submit", saveProjectTaskEditor);
-document.getElementById("project-group-form")?.addEventListener("submit", saveProjectGroupEditor);
-document.getElementById("project-confirm-submit")?.addEventListener("click", () => closeProjectConfirmModal(true));
-
-document.querySelectorAll(".project-modal-form").forEach((form) => {
-  form.addEventListener("input", () => {
-    const modal = form.closest(".project-modal-backdrop");
-    if (modal) modal.dataset.dirty = "true";
-  });
+document.getElementById("track-editor-form")?.addEventListener("submit", saveTrackEditor);
+document.getElementById("track-editor-form")?.addEventListener("input", () => {
+  trackEditorDirty = true;
 });
 
-document.querySelectorAll(".project-modal-backdrop").forEach((modal) => {
-  if (window.uiDialog && typeof window.uiDialog.bindDialog === "function") {
-    window.uiDialog.bindDialog(modal, {
-      isDirty: () => modal.dataset.dirty === "true",
-      onClose: () => {
-        if (modal.id === "project-confirm-modal") {
-          projectConfirmAction = null;
-        }
-        if (activeProjectModal === modal) activeProjectModal = null;
-      },
-    });
-  } else {
-    modal.addEventListener("keydown", (event) => {
-      if (event.key !== "Tab") return;
-      const focusable = [...modal.querySelectorAll("button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled])")]
-        .filter((element) => element.offsetParent !== null);
-      if (!focusable.length) return;
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    });
-  }
-});
-
-if (!(window.uiDialog && typeof window.uiDialog.bindDialog === "function")) {
-  document.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape" || !activeProjectModal) return;
-    const modal = activeProjectModal;
-    if (modal.dataset.dirty === "true") {
-      const error = modal.querySelector(".project-modal-error");
-      if (error) error.textContent = "有未保存的输入，请使用“取消”明确关闭。";
-      return;
-    }
-    closeTrackedModal(modal.id);
+const trackDrawerEl = document.getElementById("track-drawer-dialog");
+if (trackDrawerEl && window.uiDialog?.bindDialog) {
+  window.uiDialog.bindDialog(trackDrawerEl);
+}
+const trackEditorEl = document.getElementById("track-editor-dialog");
+if (trackEditorEl && window.uiDialog?.bindDialog) {
+  window.uiDialog.bindDialog(trackEditorEl, {
+    isDirty: () => trackEditorDirty,
+    onClose: () => { trackEditorDirty = false; },
   });
 }
 
-document.addEventListener("click", (event) => {
-  document.querySelectorAll(".project-more-menu[open]").forEach((menu) => {
-    if (!menu.contains(event.target)) menu.open = false;
-  });
-});
-
-document.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape") return;
-  document.querySelectorAll(".project-more-menu[open]").forEach((menu) => {
-    menu.open = false;
-    menu.querySelector("summary")?.focus();
-  });
-});
-
-if (!(window.location.protocol === 'file:' || window.location.hostname === '') || window.__OPEN_DESIGN_PREVIEW__) {
+if (!(window.location.protocol === "file:" || window.location.hostname === "") || window.__OPEN_DESIGN_PREVIEW__) {
   loadProjectOverview();
   fetchProjectTodos();
-}
-
-
-async function deleteProjectPermanently(projectId) {
-  const p = projectById(projectId);
-  if (!p) return;
-  showProjectConfirm('删除项目', `确定要永久删除“${p.name}”吗？此操作不可撤销，该项目及其所有任务将彻底消失。`, '永久删除', async () => {
-    try {
-      await projectRequest(`/api/projects/${projectId}`, {method:'DELETE', body:JSON.stringify({expected_updated_at:p.updated_at})});
-      selectedProjectId = null;
-      setProjectStatus("项目已永久删除");
-      await refreshProjectSurfaces();
-    } catch (error) { setProjectStatus(error.message, true); }
-  });
-}
-async function renderProjectTrash() {
-  const detail = document.getElementById('project-detail');
-  if (detail) detail.innerHTML = '<p class="muted">项目与任务删除后为永久删除，不设回收站。</p>';
 }
