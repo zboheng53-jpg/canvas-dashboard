@@ -90,46 +90,30 @@ def test_old_pin_route_is_retired(tmp_path, monkeypatch):
     assert client.post("/api/projects/unset-main", headers=headers).status_code == 410
 
 
-def test_groups_create_rename_reorder_and_nonempty_delete_moves_tasks(tmp_path, monkeypatch):
+def test_groups_endpoints_are_retired_with_410(tmp_path, monkeypatch):
     client, headers = _client(tmp_path, monkeypatch)
     project = _create_project(client, headers)
-    first = _post(
+    assert _post(
         client,
         headers,
         f"/api/projects/{project['id']}/groups",
         {"name": "基础"},
-    ).get_json()["group"]
-    second = _post(
-        client,
-        headers,
-        f"/api/projects/{project['id']}/groups",
-        {"name": "数据处理"},
-    ).get_json()["group"]
-
-    renamed = client.put(
-        f"/api/projects/{project['id']}/groups/{first['id']}",
+    ).status_code == 410
+    assert client.put(
+        f"/api/projects/{project['id']}/groups/1",
         json={"name": "语言基础"},
         headers=headers,
-    ).get_json()["group"]
-    assert renamed["name"] == "语言基础"
-
-    reordered = _post(
+    ).status_code == 410
+    assert client.delete(
+        f"/api/projects/{project['id']}/groups/1",
+        headers=headers,
+    ).status_code == 410
+    assert _post(
         client,
         headers,
         f"/api/projects/{project['id']}/groups/reorder",
-        {"group_ids": [second["id"], first["id"]]},
-    ).get_json()["groups"]
-    assert [group["id"] for group in reordered] == [second["id"], first["id"]]
-
-    task = _create_task(client, headers, project["id"], group_id=second["id"])
-    deleted = client.delete(
-        f"/api/projects/{project['id']}/groups/{second['id']}",
-        headers=headers,
-    )
-    assert deleted.status_code == 200
-    refreshed = client.get("/api/projects").get_json()["projects"][0]
-    assert all(group["id"] != second["id"] for group in refreshed["groups"])
-    assert next(item for item in refreshed["tasks"] if item["id"] == task["id"])["group_id"] is None
+        {"group_ids": [1]},
+    ).status_code == 410
 
 
 def test_task_crud_stars_completion_and_stats(tmp_path, monkeypatch):
@@ -204,12 +188,6 @@ def test_completion_does_not_promote_another_task(tmp_path, monkeypatch):
 def test_task_move_and_reorder_validates_complete_order(tmp_path, monkeypatch):
     client, headers = _client(tmp_path, monkeypatch)
     project = _create_project(client, headers)
-    group = _post(
-        client,
-        headers,
-        f"/api/projects/{project['id']}/groups",
-        {"name": "练习"},
-    ).get_json()["group"]
     first = _create_task(client, headers, project["id"], "任务一")
     second = _create_task(client, headers, project["id"], "任务二")
 
@@ -219,21 +197,21 @@ def test_task_move_and_reorder_validates_complete_order(tmp_path, monkeypatch):
         f"/api/projects/{project['id']}/tasks/reorder",
         {
             "tasks": [
-                {"id": second["id"], "group_id": group["id"]},
-                {"id": first["id"], "group_id": None},
+                {"id": second["id"]},
+                {"id": first["id"]},
             ]
         },
     ).get_json()["tasks"]
-    assert [(task["id"], task["group_id"], task["sort_order"]) for task in moved] == [
-        (second["id"], group["id"], 0),
-        (first["id"], None, 0),
+    assert [(task["id"], task["sort_order"]) for task in moved] == [
+        (second["id"], 0),
+        (first["id"], 1),
     ]
 
     invalid = _post(
         client,
         headers,
         f"/api/projects/{project['id']}/tasks/reorder",
-        {"tasks": [{"id": first["id"], "group_id": None}]},
+        {"tasks": [{"id": first["id"]}]},
     )
     assert invalid.status_code == 400
 
@@ -251,11 +229,11 @@ def test_complete_archive_and_reopen_preserve_unfinished_tasks(tmp_path, monkeyp
     reopened = _post(client, headers, f"/api/projects/{project['id']}/reopen").get_json()["project"]
     assert reopened["status"] == "active"
     assert reopened["completed_at"] is None
-    assert reopened["archived_at"] is None
+    assert reopened["paused_at"] is None
 
     archived = _post(client, headers, f"/api/projects/{project['id']}/archive").get_json()["project"]
-    assert archived["status"] == "archived"
-    assert archived["archived_at"]
+    assert archived["status"] == "paused"
+    assert archived["paused_at"]
 
 
 def test_project_overview_summarizes_active_projects_without_a_pinned_task(tmp_path, monkeypatch):
@@ -275,21 +253,36 @@ def test_project_overview_recomputes_recent_task_from_pending_deadlines(tmp_path
     client, headers = _client(tmp_path, monkeypatch)
     project_id = _create_project(client, headers)["id"]
     tasks_url = f"/api/projects/{project_id}/tasks"
-    first_group = _post(client, headers, f"/api/projects/{project_id}/groups", {"name": "准备"}).get_json()["group"]
-    second_group = _post(client, headers, f"/api/projects/{project_id}/groups", {"name": "交付"}).get_json()["group"]
-    ungrouped = _create_task(client, headers, project_id, "无截止")
-    grouped = _create_task(client, headers, project_id, "按分组顺序", group_id=first_group["id"])
+    undated_one = _create_task(client, headers, project_id, "无截止一")
+    undated_two = _create_task(client, headers, project_id, "无截止二")
     later = _create_task(client, headers, project_id, "较晚截止", due_date="2026-12-12")
-    second = _create_task(client, headers, project_id, "同日后分组", due_date="2026-12-06", group_id=second_group["id"])
-    first = _create_task(client, headers, project_id, "同日前分组", due_date="2026-12-06", group_id=first_group["id"])
+    second = _create_task(client, headers, project_id, "同日后任务", due_date="2026-12-06")
+    first = _create_task(client, headers, project_id, "同日前任务", due_date="2026-12-06")
+    starred = _create_task(client, headers, project_id, "星标优先", highlighted=True)
     finished = _create_task(client, headers, project_id, "已完成的较早任务", due_date="2026-12-05")
     assert client.put(f"{tasks_url}/{finished['id']}", headers=headers, json={"done": True}).status_code == 200
+
+    # Reorder so `first` comes before `second` on the same due_date
+    assert _post(
+        client,
+        headers,
+        f"{tasks_url}/reorder",
+        {"tasks": [
+            {"id": starred["id"]},
+            {"id": first["id"]},
+            {"id": second["id"]},
+            {"id": later["id"]},
+            {"id": undated_one["id"]},
+            {"id": undated_two["id"]},
+            {"id": finished["id"]},
+        ]},
+    ).status_code == 200
 
     def recent_task():
         overview = client.get("/api/projects/overview").get_json()
         return overview["active_projects"][0]["recent_task"]
 
-    for task in (first, second, later, grouped, ungrouped):
+    for task in (starred, first, second, later, undated_one, undated_two):
         assert recent_task() == {key: task[key] for key in ("id", "name", "due_date")}
         assert client.put(f"{tasks_url}/{task['id']}", headers=headers, json={"done": True}).status_code == 200
     assert recent_task() is None
