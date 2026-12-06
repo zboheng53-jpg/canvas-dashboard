@@ -18,8 +18,9 @@ canvas-dashboard/
 ├── tongji_timetable.py            # 一网通办课表 CDP 抓取与解析
 ├── tongji_login_sessions.py       # 同济加强认证短时 noVNC 窗口
 ├── schedule_store.py              # 课程与日程项存储
-├── project_store.py               # 长期项目存储
-├── action_contract.py             # 事项字段校验、幂等与版本冲突
+├── project_store.py               # 长期主线存储与 v3->v4 迁移
+├── tag_store.py                   # 用户自定义标签注册表 (custom_tags.json)
+├── action_contract.py             # 事项字段校验、跟踪状态、幂等与版本冲突
 ├── workspace_agenda.py            # 统一事项引用与日期范围议程
 ├── canvas_auth.py                 # Canvas iCal 订阅抓取与解析
 ├── haoke_client.py                # 好课 API 客户端与缓存管理
@@ -32,8 +33,8 @@ canvas-dashboard/
 ├── external_subtasks.py           # 外部平台作业子任务持久化与装配
 ├── ketangpai_client.py            # 课堂派客户端 (短信/密码/课程/作业)
 ├── tongji_oj_client.py            # 同济OJ竞教融合实训平台客户端 (统一身份认证/作业列表)
-├── agent_auth.py                  # Agent API 独立安全凭据与 Token 管理
-├── agent_mcp.py                   # 零依赖通用 MCP Server 脚本 (JSON-RPC stdio)
+├── agent_auth.py                  # Agent API 独立安全凭据、三档权限与 Token 管理
+├── agent_ledger.py                # 账户级全实体变动游标账本 (agent_changes.json)
 ├── frontend/                      # 可独立打开的前端工作区
 │   ├── templates/                 # index.html 壳层；dashboard 各视图独立模板
 │   └── assets/                    # css、js 与 downloads；仍通过 /static/ 提供
@@ -58,8 +59,11 @@ canvas-dashboard/
   - 生产 Session 必须校验不可变 `account_id` 与 `session_version`；永久删除必须经 `auth.delete_account()`，并保留不参与常规备份的删除账本以防旧备份复活账户。
 - **统一待办状态**：
   - 平台缓存不得被本地完成、隐藏、标红、删除或标题/截止时间覆盖直接改写；统一通过各平台 `PlatformStateStore` 状态文件叠加，并允许恢复上游显示值。
-  - 已完成任务集中显示在「已完成」区，可撤销。平台完成时从本地缓存保存最小快照，以便上游列表移除后仍能查看并撤销完成。平台缓存与本地状态继续分离。
-  - 精确截止按实际时间、纯日期按上海当日结束判断逾期。待办清单依次展示逾期、今天（含手动星标）、近三天、以后、无日期及已完成。
+  - 已完成任务集中显示在「已完成」区，可撤销；设为「暂缓（`snoozed`，需指定 `snooze_until`）」或「搁置（`someday`）」的事项折叠进首页「暂缓与搁置」桶且不计入活跃待办统计，到达 `snooze_until` 当日自动唤醒回到常规清单。平台作业的 `tracking_state`、`snooze_until` 与 `last_reviewed_at` 同样持久化于 `PlatformStateStore` 的 `tracking` 字段。平台完成时从本地缓存保存最小快照，以便上游列表移除后仍能查看并撤销完成。平台缓存与本地状态继续分离。
+  - 精确截止按实际时间、纯日期按上海当日结束判断逾期。待办清单依次展示逾期、今天（含手动星标）、近三天、以后、无日期、暂缓与搁置及已完成。
+- **自定义标签 (`tag_store.py`)**：
+  - 存储位于 `data/users/<username>/custom_tags.json`，采用锁 + 原子写；按 NFKC 折叠键保证名称唯一，支持 8 种预设色板（`slate` / `blue` / `indigo` / `emerald` / `amber` / `rose` / `violet` / `teal`）。
+  - 关联 `custom_todos.json` 与 `recurring_todos.json` 的 `tag_id`；删除标签时自动清理关联引用，并通过 `agent_ledger` 记录标签变更。
   - 普通 HTTP 平台通过 `http_sync.py` 共用全站有界预算（默认 6 个执行任务、96 个运行及排队任务；`remote_operations.py` 任务表上限 `REMOTE_OPERATIONS_MAX_TASKS=192`），按账户、平台及任务类型去重；读取缓存后提交后台刷新。账户锁仅覆盖身份变更和最终关键写入，不覆盖整段读取或网络操作。
 - **外部作业子任务 (`external_subtasks.py`)**：
   - 存储位于 `data/users/<username>/external_subtasks.json`，以 `source:item_id` 为稳定键，采用锁 + 原子写。
@@ -68,14 +72,14 @@ canvas-dashboard/
   - `platform_sync_status.json` 只保存非敏感的连接、刷新、失败与日历资格状态；必须继续使用锁与原子写，并在损坏时 fail-closed。不得写入密码、Token、Cookie 或订阅地址。
 - **日历订阅 (`apple_calendar.py`, `services/workspace.py`)**：综合与分类订阅共用本地投影，作业覆盖六个平台与个人待办，读取订阅不触发上游同步。输出按 UTF-8 字节折行并规范文本换行，保留稳定 UID；通过 `REFRESH-INTERVAL` 与 `X-PUBLISHED-TTL` 建议 15 分钟拉取，实际刷新由日历客户端决定，不承诺实时推送。`create_token` 仅存储 `token_hash` 与 ISO8601 CST `created_at`（绝不保存明文 Token），`GET /api/apple-calendar/subscription` 返回激活状态与创建时间；重新生成或撤销链接会使旧地址失效。
   - 精确截止先换算上海时间，展示为截止分钟之前的一分钟（秒数向下对齐），午夜结束点不占用第二天；原始截止精确到秒写入详情，网页截止、逾期判断与源数据不变。独立的 `DISPLAY VALARM` 在真实截止前一小时触发，使用 UTC 绝对时间，不受一分钟显示时段影响；客户端需允许此订阅的事件提醒。纯日期仍为当天全天，不捏造提醒时刻；课程与有起止时间的日程保留原时段。
-- **长期项目 (`project_store.py`)**：
-  - 存储位于 `data/users/<username>/projects.json`，采用锁 + 原子写。
-  - 名称、目标、可选总截止和任务进度组成项目概览。任务保留分组、手动排序、说明、子步骤、截止和星标。项目可完成、暂放或重新开启。
-  - 进行中的项目任务在已逾期、三天内截止或加星时进入首页。完成项进入已完成区。旧计划日期迁移为任务备注，已保存的截止日期保持原值。任务与项目截止在日历中保持稳定 UID。
+- **长期主线 (`project_store.py`)**：
+  - v4 主线元数据（名称、一句话目标、可选目标日期、`active`/`paused`/`completed` 状态、`last_progress_at` 与 `last_reviewed_at`）存储于 `data/users/<username>/projects.json`，采用锁 + 原子写；主线步骤统一存放在 `custom_todos.json` 并通过 `track_id` / `track_order` 关联。
+  - 首次读取 v1–v3 格式时幂等备份 `projects.json.v3.bak` 并自动迁移至 v4 + `custom_todos.json`（保留原分组前缀、备注、稳定 `uid` 与 `legacy_ref`）。废弃重型二级项目/分组管理页与侧栏独立入口，改为右栏「长期主线」卡片（展示下一步、行内快速添加与「排进日程」）及轻量管理抽屉，同时保留 `/api/projects/*` 兼容路由与 `/api/tracks/*` 主线路由。
+  - 进行中的主线步骤在已逾期、三天内截止或加星时进入首页待办清单，完成项进入已完成区；任务与主线截止在日历中保持稳定 UID。
 - **统一事项与排程 (`action_contract.py`, `workspace_agenda.py`)**：
   - `/api/actions` 和 `/api/agenda` 供网页及 Agent 共用；日程独立保存名称、日期、起止时间、地点和说明。旧日程直接按已保存的字段显示，历史关联与完成记录留在原存储中。
-  - 创建支持 `request_id` 幂等，更新支持 `expected_updated_at` 冲突检查；使用各存储层锁和原子写。重复日程以整个系列为编辑单位，已有跳过日期和单次例外继续生效。
-  - 导航分为今日总览、长期项目、日程与课表、连接与同步、日历订阅、Agent 接入、偏好设置。今日总览保留原有天气、统计与主列完整待办清单。右上长期项目卡片展示项目名称、进度，以及最早截止的未完成任务名称。同日或无截止时按分组和任务顺序，随任务状态实时计算。右下是当天课程及实际时间块的时间线。
+  - 创建支持 `request_id` 幂等，更新支持 `expected_updated_at` 冲突检查；`action_fields` 统一校验 `tracking_state`（`active`/`snoozed`/`someday`）、`snooze_until`、`review`、`tag_id` 与 `track_id`；使用各存储层锁和原子写。重复日程以整个系列为编辑单位，已有跳过日期和单次例外继续生效。
+  - 导航分为今日总览、日程与课表、连接与同步、日历订阅、Agent 接入、偏好设置与上手指南。今日总览保留原有天气、统计与主列完整待办清单（支持自定义标签筛选）。右上长期主线卡片展示进行中主线、目标与进度、最多 2 个待办下一步与行内添加；右下「今日日程」同时展示当日课程/时间块与「明日预告」（今日 ≤2 项时直接展开，>2 项时紧凑折叠）。
   - 统一事项集合始终保留全部项目步骤，待办筛选不影响日历未来条目。网页与 Agent 共用待办准入及稳定引用去重。网页周视图只展示课程和个人时间块，以上午、下午、晚上三段显示。
 - **原生重复待办 (`recurring_todo_store.py`)**：
   - 存储位于 `data/users/<username>/recurring_todos.json`，采用锁 + 原子写。
@@ -91,9 +95,8 @@ canvas-dashboard/
   - **课堂派**：凭据加密存储，支持短信验证码与账号密码双模式登录；动态获取当学期有效课程，按顺序抓取作业与随堂测验，自动滤除已交项；使用 `PlatformStateStore` 叠加本地状态。
   - **同济OJ**：凭据与会话加密存储，默认支持同济统一身份认证登录（`Unified_Certification`）并提供平台密码登录回退；仅只读抓取顶层作业列表，将每次作业作为一条待办事项导入，不读取提交记录或按分数判定完成，绝不打开题目详情或提交任何作业。完成与撤销由用户手动操作，沿用稳定作业 ID，并通过独立的 `PlatformStateStore` 叠加本地状态；同步与缓存版本更新不得重置这些状态或外部作业子任务。
     生产环境的 OJ 与统一认证 HTTP 会话通过本机专用 VPN 网关；网关不可用时请求失败并保留缓存，不退回公网。网关只允许到 OJ 和统一认证主机的 HTTPS 隧道，使用独立容器和校园 DNS，不改变宿主机路由或其他平台会话。
-- **Agent v2（`routes/agent_v2.py`、`agent_auth.py`）**
-  - `/mcp` 使用 Streamable HTTP。直连客户端可用 `/api/agent/v2/tools/<name>`。两者共用同一组工具、Bearer 鉴权和账户隔离。
-  - 每账户保存一个已验证新版凭据和至多一个待验证凭据。首次成功运行读取工具时，在同一锁内确认新版并撤销其余凭据。已切换的账户通过新版签发接口管理 Token。
-  - `agent_preferences.json` 保存提醒规则、课程关注度、免打扰、习惯、只读／轻协作及个人事项可见性。轻协作只能更新平台作业的本地状态和 500 字以内的备注。
-  - `agent_changes.json` 按实际同步结果比较上游数据，失败和空列表保留最近可信快照。两次非空成功同步均缺项才记录移出。编号按账户单调递增，过期游标要求重新读取概览。生产入口为已配置新版连接的账户向现有有界队列提交刷新，智慧树沿用独立 worker。
-  - 旧版下载服务于存量 v1，账户切换完成后旧 Token 失效。
+- **Agent v2（`routes/agent_v2.py`、`agent_auth.py`、`agent_ledger.py`）**
+  - `/mcp` 使用 Streamable HTTP。直连客户端可用 `/api/agent/v2/tools/<name>`。两者共用同一组工具、Bearer 鉴权和账户隔离，并按连接权限档位控制可见与可调用工具。
+  - v2 连接支持三档权限：`read`（`read`，仅查看）、`academic_collaborate`（`read` + `academic_write`，可调 `update_assignment` 标记 6 平台作业完成/忽略/备注）、`full_collaborate`（`read` + `academic_write` + `write`，默认包含个人工作区读写，开放 `upsert_schedule` / `delete_schedule`、`create_task` / `update_task` / `delete_task`、`manage_track` 与 `manage_tag`）。首次成功读取时在同一锁内标记连接为已验证，多连接互不踢线、各自独立撤销。
+  - `agent_preferences.json` 保存提醒规则、课程关注度、免打扰、习惯与 `include_personal`（仅控制 `read` 与 `academic_collaborate` 对个人待办/日程的只读可见性）。工具层不再维护固定 `daily_briefing` 模板，改用 `get_overview` 返回的客观时间信号（`days_since_review`、`days_overdue`、`days_since_progress`、`surfaced_from_snooze`）、`review_and_triage` Prompt 与内置 Routing Harness 规则；`upsert_schedule` 返回与课表及已有日程的 `conflicts`，`manage_track` 在进行中主线 > 5 条时返回 `soft_limit_warning`。
+  - `agent_changes.json`（`agent_ledger.py`）覆盖 `platform_assignment`、`custom_todo`、`recurring_todo`、`track`、`tag`、`schedule_item`、`timetable` 与 `preferences` 全实体变动（上限 `MAX_EVENTS=512`），每条事件均记录 `actor`（如 `web`、`system`、`agent:<token_id>`）以便增量同步与客户端防回声。平台快照对比对失败和空列表保留最近可信快照，两次非空成功同步均缺项才记录移出；过期游标要求重新读取概览。
