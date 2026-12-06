@@ -33,8 +33,13 @@ def build(username, start, end, semester_start, actions):
 def focus(actions, day):
     """Project focus derived from task dates."""
     target = day.isoformat()
-    pending = [action for action in actions if action["source"] == "project"
-               and not action["done"] and action.get("active", True)]
+    pending = [
+        action for action in actions
+        if (action["source"] == "project" or action.get("track_id") is not None)
+        and not action["done"]
+        and action.get("active", True)
+        and not action.get("is_deferred")
+    ]
     pending.sort(key=lambda action: (action.get("due_date") or "9999", action["ref"]))
     return {"date": target,
             "today": [action for action in pending if action.get("highlighted") or action.get("due_date") == target],

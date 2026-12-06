@@ -41,9 +41,13 @@ def test_business_modules_compose_confirmed_base_components():
         assert fragment in dashboard
 
     expected_project_fragments = (
-        "ui-nav-item project-browser-item",
-        "ui-card ui-card--subtle project-task-group",
-        "ui-list-item ui-list-item--interactive ui-list-item--contained project-task-item",
+        "ui-empty rail-empty-state",
+        "ui-progress-track ui-progress-track--compact proj-overview-track",
+        "ui-checkbox track-step-checkbox",
+        "ui-button ui-button--text ui-nav-item track-drawer-item",
+        "ui-progress-track track-detail-progress",
+        "ui-list-item track-drawer-step-row",
+        "ui-list-item ui-list-item--muted track-drawer-step-row",
     )
     for fragment in expected_project_fragments:
         assert fragment in projects

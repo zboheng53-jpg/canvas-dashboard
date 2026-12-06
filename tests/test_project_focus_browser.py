@@ -22,8 +22,7 @@ def test_focus_select_today_complete_and_finished_group(live_app, browser, width
         })
         project_store.create_task(username, p["id"], {"name": "此前的计划", "highlighted": True})
         project_store.create_task(username, p["id"], {"name": "未来的计划", "due_date": (today + timedelta(days=8)).isoformat()})
-        group = project_store.create_group(username, p["id"], "首次沟通")
-        done = project_store.create_task(username, p["id"], {"name": "完成首次交流", "group_id": group["id"]})
+        done = project_store.create_task(username, p["id"], {"name": "完成首次交流"})
         project_store.update_task(username, p["id"], done["id"], {"done": True})
         page.reload()
         todos = page.locator('#todo-list')
@@ -43,9 +42,10 @@ def test_focus_select_today_complete_and_finished_group(live_app, browser, width
         expect(todos.locator('[data-group-key="completed"]').get_by_text("整理一个问题")).to_have_count(1)
         assert next(t for t in project_store.load_projects(username)[0]['tasks'] if t['id'] == a['id'])['done']
         page.evaluate("switchDashboardView('overview')")
-        page.locator('#project-overview-content').get_by_role('button', name='探索项目', exact=True).click()
+        page.locator('#project-overview-content .track-rail-name-btn', has_text='探索项目').click()
+        expect(page.locator("#track-drawer-dialog")).to_be_visible()
         expect(page.locator(".project-current-step-card")).to_have_count(0)
-        task = page.locator("#project-detail").get_by_role("button", name="未来的计划", exact=True)
+        task = page.locator("#track-drawer-detail").get_by_role("button", name="未来的计划", exact=True)
         task.click()
         dialog = page.locator("#action-detail-dialog")
         dialog.locator(".subtask-add-input").fill("下载练习")
@@ -55,7 +55,7 @@ def test_focus_select_today_complete_and_finished_group(live_app, browser, width
         checkbox.check()
         expect(checkbox).to_be_checked()
         dialog.get_by_role("button", name="关闭事项详情").click()
-        history = page.locator('#project-detail .project-finished-groups')
+        history = page.locator('#track-drawer-detail .track-drawer-completed')
         expect(history).to_be_visible()
         assert history.get_attribute('open') is None
         expect(page.get_by_text('暂无未完成任务', exact=True)).to_have_count(0)
@@ -71,22 +71,19 @@ def test_project_recycle_restore_and_materials(live_app, browser):
         p = project_store.create_project(username, {"name": "可恢复项目"})
         a = project_store.create_task(username, p['id'], {"name": "远期方向", "details": "保留原文"})
         page.reload()
-        page.locator('#project-overview-content').get_by_role('button', name='可恢复项目', exact=True).click()
-        # Ensure recycle bin tab does not exist
+        page.locator('#project-overview-content .track-rail-name-btn', has_text='可恢复项目').click()
         expect(page.get_by_role('button', name='回收站', exact=True)).to_have_count(0)
-        expect(page.locator('#project-detail').get_by_role('checkbox', name='完成远期方向', exact=True)).to_be_visible()
-        page.locator('.project-task-actions button.is-danger').click()
-        page.locator('#project-confirm-modal').get_by_role('button', name='永久删除', exact=True).click()
-        expect(page.locator('#project-detail').get_by_role('checkbox', name='完成远期方向', exact=True)).to_have_count(0)
-        expect(page.locator('.project-tab-btn[data-tab="active"]')).to_be_visible()
-        expect(page.locator('#project-detail h2')).to_have_text('可恢复项目')
-        page.locator('.project-more-menu summary').click()
-        page.evaluate('renderProjectDetail()')
-        expect(page.locator('.project-more-menu')).to_have_attribute('open', '')
-        page.get_by_role('button', name='删除项目', exact=True).click()
-        with page.expect_response(lambda r: "/api/projects/" in r.url and r.request.method == "DELETE" and r.ok):
-            page.locator('#project-confirm-modal').get_by_role('button', name='永久删除', exact=True).click()
-        expect(page.locator('#project-manager-list').get_by_role('button')).to_have_count(0)
+        detail = page.locator('#track-drawer-detail')
+        expect(detail.get_by_role('checkbox', name='完成步骤：远期方向', exact=True)).to_be_visible()
+        detail.locator('.track-drawer-step-row').first.get_by_role('button', name='删除步骤 远期方向', exact=True).click()
+        page.locator('#ui-confirm-dialog [data-ui-confirm-accept]').click()
+        expect(detail.get_by_role('checkbox', name='完成步骤：远期方向', exact=True)).to_have_count(0)
+        expect(page.locator('.track-drawer-tabs .project-tab-btn[data-tab="active"]')).to_be_visible()
+        expect(detail.locator('.track-detail-title')).to_have_text('可恢复项目')
+        detail.get_by_role('button', name='删除', exact=True).click()
+        with page.expect_response(lambda r: ("/api/tracks/" in r.url or "/api/projects/" in r.url) and r.request.method == "DELETE" and r.ok):
+            page.locator('#ui-confirm-dialog [data-ui-confirm-accept]').click()
+        expect(page.locator('#track-drawer-list .track-drawer-item')).to_have_count(0)
         assert len(project_store.load_projects(username)) == 0
     finally:
         page.close()
@@ -104,8 +101,8 @@ def test_todo_delete_and_date_edit_for_project_task(live_app, browser):
         row_a = page.locator('#todo-list .todo-row').filter(has=page.get_by_role('button', name='今天的原任务', exact=True))
         expect(row_a).to_be_visible()
         row_a.locator('.item-desktop-actions').get_by_role('button', name='删除', exact=True).click()
-        with page.expect_response(lambda r: "/api/projects/" in r.url and r.request.method == "DELETE" and r.ok):
-            page.locator('#project-confirm-modal').get_by_role('button', name='永久删除', exact=True).click()
+        with page.expect_response(lambda r: ("/api/custom/todos/" in r.url or "/api/projects/" in r.url) and r.request.method == "DELETE" and r.ok):
+            page.locator('#ui-confirm-dialog [data-ui-confirm-accept]').click()
         expect(row_a).to_have_count(0)
         tasks = project_store.load_projects(username)[0]['tasks']
         assert not any(t['id'] == a['id'] for t in tasks)

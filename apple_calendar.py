@@ -108,6 +108,7 @@ SOURCE_CATEGORIES = {
     "tongjioj": ("Assignment", "#DC2626"),
     "custom": ("Assignment", "#DC2626"),
     "project": ("Project", "#EA580C"),
+    "track": ("Project", "#EA580C"),
     "schedule": ("Schedule", "#059669"),
 }
 

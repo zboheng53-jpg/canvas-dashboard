@@ -116,12 +116,12 @@ main 受分支保护：协作者经 PR 合入，至少一次批准，触及 `dep
 
 | 功能 | 前端入口 | 后端与存储 | 优先检查 |
 | --- | --- | --- | --- |
-| 待办 | `features/todos.js`、`dashboard/_overview.html` | `routes/planning.py`、`services/workspace.py`、`platform_state.py` | `test_custom_todo_subtasks.py`、`test_platform_state.py`、`test_frontend_playwright.py` |
-| 项目 | `projects.js`、`dashboard/_projects.html` | `routes/planning.py`、`services/workspace.py`、`project_store.py` | `test_projects.py`、`test_project_todos.py` |
+| 待办 | `features/todos.js`、`dashboard/_overview.html` | `routes/planning.py`、`services/workspace.py`、`platform_state.py`、`tag_store.py` | `test_custom_todo_subtasks.py`、`test_custom_tags.py`、`test_task_tracking.py`、`test_platform_state.py`、`test_frontend_playwright.py` |
+| 长期主线 | `projects.js`、`dashboard/_long_term_projects.html`、`_projects.html` | `routes/planning.py`、`services/workspace.py`、`project_store.py` | `test_projects.py`、`test_project_todos.py`、`test_project_focus_browser.py` |
 | 事项与排程 | `features/workspace.js`、`features/schedule.js` | `action_contract.py`、`workspace_agenda.py`、`schedule_store.py` | `test_action_workspace.py`、`test_schedule.py`、`test_workspace_layout.py` |
 | 账户与数据 | 设置、认证模板 | `auth.py`、`user_paths.py`、`storage.py` | `test_account_lifecycle.py`、`test_p0_safety.py`、`test_concurrent_writes.py` |
 | 平台同步 | `features/connections.js` | 各平台 client/store/worker、`platform_sync.py` | 对应平台测试、`test_session_and_platform_sync.py` |
-| Agent | `features/agent.js` | `agent_auth.py`、`agent_mcp.py`、`routes/agent.py`（接口）、`app.py`（下载） | `test_agent_api.py`、`test_agent_mcp.py` |
+| Agent | `features/agent.js`、`dashboard/_agent.html` | `routes/agent_v2.py`、`agent_auth.py`、`agent_ledger.py` | `test_agent_auth.py`、`test_agent_v2.py` |
 | 新手与公开展示 | `dashboard/_guide.html`、`_auth_landing_showcase.html` | `app.py`、`login_capacity.py`、`settings.py` | `test_release_onboarding.py`、`test_login_capacity.py` |
 | 样式与响应式 | `frontend/assets/css/` | `frontend/DESIGN_SYSTEM.md` | `test_control_components.py`、`test_visual_regression.py` |
 | 开发与发布 | `scripts/dev.ps1`、`scripts/test.ps1` | `scripts/check_release.py`、`scripts/check_test_env.py`、`scripts/clean_test_artifacts.py`、`scripts/recommend_tests.py`、部署 skill 脚本 | `test_development_workflow.py`、`test_scripts.py`、`test_deploy_configs.py` |
@@ -146,22 +146,18 @@ Canvas、好课、智学盟、课堂派和同济 OJ 的冷缓存也立即返回 
 
 完成后的待办进入已完成区并可撤销。平台作业的最小快照保存在独立状态文件，供上游列表移出后显示及撤销。尚未完成的逾期事项继续保留和标识。
 
-待办清单的分组与标色只有一套规则，与事项来自哪个平台无关：固定按「已逾期 → 今天 → 近三天（明天至第三天）→ 以后 → 无日期 → 已完成」排列，不设「明天」「此前未完成」分段。截止日期始终是同一枚胶囊标签（淡底色 + 圆角），只换字色与底色深浅：逾期与今天红色，3 天内（含今天之后第 1–3 天）截止黄色，其余灰蓝；行底色只区分逾期（红底）与今天（白底），近三天不铺黄底。分组与颜色共用同一个有效截止判断。
+待办清单的分组与标色只有一套规则，与事项来自哪个平台无关：常规活跃事项固定按「已逾期 → 今天 → 近三天（明天至第三天）→ 以后 → 无日期」排列，不设「明天」「此前未完成」分段；设为 `snoozed`（且 `snooze_until` 晚于今天）或 `someday` 的事项折叠在底部「暂缓与搁置」桶，完成项折叠在「已完成」区。截止日期始终是同一枚胶囊标签（淡底色 + 圆角），只换字色与底色深浅：逾期与今天红色，3 天内（含今天之后第 1–3 天）截止黄色，其余灰蓝；行底色只区分逾期（红底）与今天（白底），近三天不铺黄底。分组与颜色共用同一个有效截止判断。
 
 静态资源以 `frontend/assets/css`、`js` 为源；`scripts/build_assets.py` 展开分层 CSS import 并生成内容指纹与 manifest 到忽略的 `frontend/assets/built/`。开发启动和发布安装会构建。直接运行 app 或导出预览前若修改了 CSS/JS，应先运行构建脚本并重启进程，使加载的 manifest 与源码一致。源文件结构和普通脚本依赖顺序不变。
 
-Agent 的所有新 Token 默认只读；测试需要写入时应显式申请 read/write/delete。旧单 Token 保留原兼容权限。名称、有效期、单凭据撤销与服务端权限检查由 agent_auth/routes 维护；只写客户端提示不能代替服务端拒绝。
+Agent v2 的连接支持 `read`（仅查看）、`academic_collaborate`（学业轻协作）与 `full_collaborate`（全协作）三档权限；旧版 `/api/agent/v1/*` 与独立 Skill 下载包已移除。测试需要写入时应显式申请对应档位；名称、单凭据撤销与服务端权限检查由 `agent_auth.py` / `routes/agent_v2.py` 维护，只写客户端提示不能代替服务端拒绝。
 
-## 长期项目的当前交互
+## 长期主线与 Agent v2 的当前交互
 
-今日总览主列保留普通事项的待办清单（按逾期、今天、近三天、以后、无日期分桶，来源作为筛选器，已完成折叠），长期项目卡片在右上，当日课程和时间块的时间线在右下；长期项目每个卡片展示当前步、进度（如 0/2、3/9）以及截止和漏做提示。
+今日总览主列保留普通事项的待办清单（按逾期、今天、近三天、以后、无日期分桶，底部折叠「暂缓与搁置」与「已完成」，支持来源芯片与自定义标签条筛选）；右侧上方是轻量化「长期主线」卡片（展示进行中主线、目标与进度、最多 2 个待办下一步、行内快速添加与「排进日程」快捷按钮，点击标题或管理入口打开轻量管理抽屉，不设独立侧栏项目页），右下是包含当日安排与「明日预告」的时间线。
 
-`/api/projects/todos` 以真实截止和星标判断进行中项目任务是否进入首页。统一事项保留项目内所有任务，日历订阅使用实际截止并保留稳定 UID。旧计划日迁移到任务说明。
+`project_store.py` v4 只保存轻量主线容器与元数据，步骤实体统一存入 `custom_todos.json` 并通过 `track_id` 关联（自动从 v1–v3 迁移并保留 `projects.json.v3.bak`）。`/api/projects/todos` 以真实截止和星标判断进行中主线任务是否进入首页；统一事项保留主线内所有任务，日历订阅使用实际截止并保留稳定 UID。日程时间块继续独立于主线和待办状态。
 
-项目详情展示分组任务，进度取已完成／全部任务。任务详情可编辑子步骤和撤销完成。日程块独立于项目状态，旧关联日程保留时间、标题和例外。
+Agent v2 接入使用 `/mcp` 或 `/api/agent/v2/tools/<name>`。全协作工具包含日程时间块（`upsert_schedule` 返回课表与日程重叠 `conflicts`）、待办/跟踪状态（`create_task`/`update_task`/`delete_task`）、主线（`manage_track`，进行中 > 5 条返回 `soft_limit_warning`）和自定义标签（`manage_tag`）；`agent_ledger.py` 为全部实体变更记录 `actor` 以支持客户端防回声，取消固定 `daily_briefing` 模板改以客观时间信号和 `review_and_triage` Prompt 协助复核。本地测试覆盖标签、跟踪状态、三档权限、全实体账本、偏好保存与浏览器联调（`test_custom_tags.py`、`test_task_tracking.py`、`test_agent_v2.py`、`test_projects.py`、`test_frontend_playwright.py`）。
 
-Agent 默认每项目只落实当前一步，先读取项目完整内容和 focus，再复用或最少量写入，最后回读；用户明确要求可扩展，服务端不设行动数量上限。代码更新不自动更新外部 Agent 本机的 Skill/MCP 脚本，用户需通过既有更新入口更新并重启会话。
-
-新版 Agent 接入使用 `/mcp` 或 `/api/agent/v2/tools/<name>`。本地测试覆盖偏好保存、可见性、游标分页、首次成功读取切换及旧 Token 失效。真实 Muse 提醒依赖该客户端配置的轮询。
-
-normal 预览含星标任务、历史计划备注和已完成任务；dense 验证列表可达性；empty 验证空态。定向回归包括 `test_today_project_rules.py`、`test_agent_v2.py` 和对应浏览器用例。
+normal 预览含星标任务、历史计划备注和已完成任务；dense 验证列表可达性；empty 验证空态。定向回归包括 `test_projects.py`、`test_agent_v2.py` 和对应浏览器用例。

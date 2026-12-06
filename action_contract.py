@@ -1,7 +1,10 @@
 """Shared validation for human and Agent writes; stored legacy text stays intact."""
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
+
+CST = timezone(timedelta(hours=8))
+TRACKING_STATES = ("active", "snoozed", "someday")
 
 
 class ActionValidationError(ValueError):
@@ -58,7 +61,71 @@ def action_fields(data):
             if not isinstance(value, str) or not value.strip() or len(value) > 128:
                 raise ActionValidationError(f"{field} 必须是非空短文本")
             result[field] = value.strip()
+    if "tracking_state" in data:
+        value = data["tracking_state"]
+        if value not in TRACKING_STATES:
+            raise ActionValidationError("tracking_state 请选择 active、snoozed 或 someday")
+        result["tracking_state"] = value
+    if "snooze_until" in data:
+        value = data["snooze_until"]
+        try:
+            result["snooze_until"] = date.fromisoformat(value).isoformat() if value else None
+        except (TypeError, ValueError):
+            raise ActionValidationError("snooze_until 请使用 YYYY-MM-DD；未知日期请留空") from None
+    if result.get("tracking_state") == "snoozed" and "snooze_until" in result and not result["snooze_until"]:
+        raise ActionValidationError("暂缓状态需要指定 snooze_until（YYYY-MM-DD）")
+    if "review" in data:
+        if type(data["review"]) is not bool:
+            raise ActionValidationError("review 必须是布尔值")
+        result["review"] = data["review"]
+    for field in ("tag_id", "track_id"):
+        if field in data:
+            value = data[field]
+            if value is not None and (type(value) is not int or value < 1):
+                raise ActionValidationError(f"{field} 必须是正整数或 null")
+            result[field] = value
     return result
+
+
+def is_deferred(tracking_state, snooze_until, today_iso=None):
+    """Return True if a task is someday or snoozed beyond today (CST)."""
+    state = tracking_state or "active"
+    if state == "someday":
+        return True
+    if state == "snoozed" and snooze_until:
+        today_str = today_iso or datetime.now(CST).date().isoformat()
+        return str(snooze_until) > today_str
+    return False
+
+
+def apply_tracking_fields(target, changes, now_iso):
+    """Apply tracking_state, snooze_until, and review changes with consistency checks."""
+    has_state = "tracking_state" in changes
+    has_snooze = "snooze_until" in changes
+    if has_state or has_snooze:
+        if has_state:
+            new_state = changes["tracking_state"]
+            if new_state in ("active", "someday"):
+                new_snooze = None
+            else:
+                new_snooze = changes["snooze_until"] if has_snooze else target.get("snooze_until")
+        else:
+            new_snooze = changes["snooze_until"]
+            new_state = target.get("tracking_state") or "active"
+            if new_snooze and new_state != "snoozed":
+                new_state = "snoozed"
+        if new_state == "snoozed" and not new_snooze:
+            raise ActionValidationError("暂缓状态需要指定 snooze_until（YYYY-MM-DD）")
+        target["tracking_state"] = new_state
+        target["snooze_until"] = new_snooze
+    else:
+        target.setdefault("tracking_state", "active")
+        target.setdefault("snooze_until", None)
+    if changes.get("review") is True:
+        target["last_reviewed_at"] = now_iso
+    else:
+        target.setdefault("last_reviewed_at", None)
+    return target
 
 
 def normalize_subtasks(items):

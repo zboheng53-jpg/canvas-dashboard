@@ -184,3 +184,57 @@ def test_agent_legacy_format_backward_compatibility(tmp_path, monkeypatch):
     assert info["has_token"] is True
     assert len(info["tokens"]) == 1
     assert set(info["tokens"][0]["scopes"]) == {"read", "write", "delete"}
+
+
+def test_v2_three_tier_permissions_and_legacy_v2_no_escalation(tmp_path, monkeypatch):
+    users_dir = tmp_path / "users"
+    (users_dir / "alice").mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(agent_auth, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(agent_auth, "user_dir", lambda username: users_dir / username)
+
+    t_read = agent_auth.create_token("alice", name="Read", protocol=2, tier="read")
+    t_acad = agent_auth.create_token("alice", name="Acad", protocol=2, tier="academic_collaborate")
+    t_alias = agent_auth.create_token("alice", name="Alias", protocol=2, tier="collaborate")
+    t_full = agent_auth.create_token("alice", name="Full", protocol=2, tier="full_collaborate")
+
+    r_read = agent_auth.resolve_token(t_read)
+    r_acad = agent_auth.resolve_token(t_acad)
+    r_alias = agent_auth.resolve_token(t_alias)
+    r_full = agent_auth.resolve_token(t_full)
+
+    assert r_read["tier"] == "read" and r_read["scopes"] == ["read"]
+    assert r_acad["tier"] == "academic_collaborate" and r_acad["scopes"] == ["read", "academic_write"]
+    assert r_alias["tier"] == "academic_collaborate" and r_alias["scopes"] == ["read", "academic_write"]
+    assert r_full["tier"] == "full_collaborate" and r_full["scopes"] == ["read", "academic_write", "write"]
+
+    # Legacy v2 token stored with scopes=["read", "write"] and NO tier field MUST resolve as academic_collaborate
+    legacy_v2_raw = "cda_legacyv2token1234567890123456"
+    legacy_v2_hash = agent_auth._token_hash(legacy_v2_raw)
+    tok_file = users_dir / "alice" / "agent_token.json"
+    stored = json.loads(tok_file.read_text(encoding="utf-8"))
+    stored["tokens"].append({
+        "id": "cda_tok_legacyv2",
+        "name": "Old Collab",
+        "token_hash": legacy_v2_hash,
+        "account_id": agent_auth.auth.session_identity("alice")[0],
+        "created_at": "2026-10-01T10:00:00+08:00",
+        "expires_at": None,
+        "scopes": ["read", "write"],
+        "protocol": 2,
+        "verified_at": "2026-10-01T10:01:00+08:00",
+        "last_used_at": None,
+        "revoked": False,
+    })
+    tok_file.write_text(json.dumps(stored), encoding="utf-8")
+    agent_auth.rebuild_token_index()
+
+    resolved_legacy = agent_auth.resolve_token(legacy_v2_raw)
+    assert resolved_legacy is not None
+    assert resolved_legacy["tier"] == "academic_collaborate"
+    assert resolved_legacy["scopes"] == ["read", "academic_write"]
+
+    info = agent_auth.get_token_info("alice")
+    old_meta = next(t for t in info["tokens"] if t["id"] == "cda_tok_legacyv2")
+    assert old_meta["tier"] == "academic_collaborate"
+    assert old_meta["scopes"] == ["read", "academic_write"]

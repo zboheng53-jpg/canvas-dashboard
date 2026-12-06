@@ -1,13 +1,29 @@
 """Shared workspace operations and projections used by browser and Agent routes."""
+import canvas_auth
+import haoke_client
+import ketangpai_client
 import platform_sync
 import project_store
 import re
 import recurring_todo_store
 import schedule_store
+import tag_store
+import tongji_oj_client
 import workspace_agenda
 from platform_state import include_completed_items
 import zhihuishu_store
-from action_contract import ActionValidationError, action_fields, check_version, fingerprint, replay, short_title, migrate_plan
+import zhixuemeng_client
+from action_contract import (
+    ActionValidationError,
+    action_fields,
+    apply_tracking_fields,
+    check_version,
+    fingerprint,
+    is_deferred,
+    migrate_plan,
+    replay,
+    short_title,
+)
 from canvas_auth import cached_items as canvas_cached_items, has_feed_url, load_state, resolve_item_id as resolve_canvas_item_id, update_state
 from datetime import date, datetime, timedelta
 from flask import jsonify, request, session
@@ -45,6 +61,16 @@ def _todo_timestamp():
     return datetime.now(CST).isoformat()
 
 
+def _emit_ledger(username, entity_type, action, entity_id, payload=None, actor="web"):
+    try:
+        import agent_ledger
+        emit = getattr(agent_ledger, "record_entity_event", None)
+        if emit:
+            emit(username, entity_type, action, entity_id, payload, actor=actor)
+    except Exception:
+        pass
+
+
 def _normalize_todos(todos):
     for todo in todos:
         migrate_plan(todo)
@@ -52,6 +78,18 @@ def _normalize_todos(todos):
             todo["labels"] = []
         if "subtasks" not in todo:
             todo["subtasks"] = []
+        if "tag_id" not in todo:
+            todo["tag_id"] = None
+        if "track_id" not in todo:
+            todo["track_id"] = None
+        if "track_order" not in todo:
+            todo["track_order"] = None
+        if "tracking_state" not in todo:
+            todo["tracking_state"] = "active"
+        if "snooze_until" not in todo:
+            todo["snooze_until"] = None
+        if "last_reviewed_at" not in todo:
+            todo["last_reviewed_at"] = None
         if "updated_at" not in todo:
             # Legacy completed records have no completion timestamp. Preserve
             # their historic expiry behaviour rather than treating migration
@@ -61,7 +99,69 @@ def _normalize_todos(todos):
 
 
 def _load_todos(username):
+    project_store.ensure_migrated(username, base_dir=user_dir(username))
     return _normalize_todos(read_json_file(_todos_file(username), []))
+
+
+def _project_todo_fields(username, todo, *, tags_by_id=None, tracks_by_id=None, today_iso=None):
+    if tags_by_id is None:
+        tags_by_id = tag_store.tag_map(username)
+    if tracks_by_id is None:
+        tracks_by_id = {t["id"]: t for t in project_store.load_state(username)["projects"]}
+    tag_id = todo.get("tag_id")
+    tag = tags_by_id.get(tag_id) if isinstance(tag_id, int) else None
+    track_id = todo.get("track_id")
+    track = tracks_by_id.get(track_id) if isinstance(track_id, int) else None
+    t_state = todo.get("tracking_state") or "active"
+    snooze_until = todo.get("snooze_until")
+    active = True if track_id is None else bool(track and track.get("status") == "active")
+    return {
+        **todo,
+        "tag_id": tag["id"] if tag else None,
+        "tag_name": tag["name"] if tag else None,
+        "tag_color": tag["color"] if tag else None,
+        "track_id": track_id,
+        "track_name": track["name"] if track else None,
+        "track_status": track["status"] if track else None,
+        "active": active,
+        "tracking_state": t_state,
+        "snooze_until": snooze_until,
+        "last_reviewed_at": todo.get("last_reviewed_at"),
+        "is_deferred": is_deferred(t_state, snooze_until, today_iso=today_iso),
+    }
+
+
+def _validate_tag_and_track(username, fields, data=None):
+    resolved = dict(fields)
+    if "tag_id" in resolved:
+        if resolved["tag_id"] is not None and tag_store.get_tag(username, resolved["tag_id"]) is None:
+            raise ActionValidationError("标签不存在")
+    elif data and isinstance(data.get("tag"), str) and data["tag"].strip():
+        tag = tag_store.get_or_create_tag(username, data["tag"])
+        resolved["tag_id"] = tag["id"]
+    if "track_id" in resolved and resolved["track_id"] is not None:
+        tracks = {t["id"]: t for t in project_store.load_state(username)["projects"]}
+        track = tracks.get(resolved["track_id"])
+        if track is None or track["status"] != "active":
+            raise ActionValidationError("所属主线不存在或未处于进行中")
+    return resolved
+
+
+def _platform_state_store(username, source, item_id):
+    if source == "canvas":
+        return getattr(canvas_auth, "_state_store", None), resolve_canvas_item_id(username, item_id)
+    if source == "haoke":
+        return getattr(haoke_client, "_state_store", None), item_id
+    if source == "zhixuemeng":
+        return getattr(zhixuemeng_client, "_state_store", None), item_id
+    if source == "zhihuishu":
+        return getattr(zhihuishu_store, "_state_store", None), item_id
+    if source == "ketangpai":
+        return getattr(ketangpai_client, "_state_store", None), item_id
+    if source == "tongjioj":
+        store = getattr(tongji_oj_client, "_state_store", None) or getattr(tongji_oj_client, "_STATE", None)
+        return store, item_id
+    return None, item_id
 
 
 def _save_todos(username, todos):
@@ -136,7 +236,7 @@ def _calendar_items(username, category=None):
 
     if cat_key in ("all", "assignments"):
         for todo in _load_todos(username):
-            if todo.get("done"):
+            if todo.get("done") or todo.get("track_id") is not None:
                 continue
             if todo.get("due_date"):
                 items.append({
@@ -404,9 +504,20 @@ def _calendar_items(username, category=None):
     return items
 
 
+def _enrich_recurring_series(series, tags_by_id):
+    tag = tags_by_id.get(series.get("tag_id")) if isinstance(series.get("tag_id"), int) else None
+    return {
+        **series,
+        "tag_id": tag["id"] if tag else None,
+        "tag_name": tag["name"] if tag else None,
+        "tag_color": tag["color"] if tag else None,
+    }
+
+
 def _recurring_todos_list_response(username):
     store = recurring_todo_store.load_store(username)
-    series_list = [s for s in store.get("series", []) if not s.get("deleted_at")]
+    tags_by_id = tag_store.tag_map(username)
+    series_list = [_enrich_recurring_series(s, tags_by_id) for s in store.get("series", []) if not s.get("deleted_at")]
     return jsonify({"ok": True, "series": series_list})
 
 
@@ -414,8 +525,10 @@ def _recurring_todo_create_response(username):
     payload = read_json_request()
     if not payload:
         return invalid_request_response()
+    if "tag_id" not in payload and isinstance(payload.get("tag"), str) and payload["tag"].strip():
+        payload = dict(payload, tag_id=tag_store.get_or_create_tag(username, payload["tag"])["id"])
     created = recurring_todo_store.create_series(username, payload)
-    return jsonify({"ok": True, "series": created}), 201
+    return jsonify({"ok": True, "series": _enrich_recurring_series(created, tag_store.tag_map(username))}), 201
 
 
 def _recurring_todo_detail_response(username, series_id):
@@ -425,16 +538,19 @@ def _recurring_todo_detail_response(username, series_id):
     today = datetime.now(CST).date()
     start_bound = today - timedelta(days=30)
     end_bound = today + timedelta(days=90)
+    tags_by_id = tag_store.tag_map(username)
     occurrences = recurring_todo_store.expand_occurrences(s, start_bound, end_bound)
-    return jsonify({"ok": True, "series": s, "occurrences": occurrences})
+    return jsonify({"ok": True, "series": _enrich_recurring_series(s, tags_by_id), "occurrences": occurrences})
 
 
 def _recurring_todo_update_response(username, series_id):
     data = read_json_request()
     if not data:
         return invalid_request_response()
+    if "tag_id" not in data and isinstance(data.get("tag"), str) and data["tag"].strip():
+        data = dict(data, tag_id=tag_store.get_or_create_tag(username, data["tag"])["id"])
     updated = recurring_todo_store.update_series_rule(username, series_id, data, expected_updated_at=data.get("expected_updated_at"))
-    return jsonify({"ok": True, "series": updated})
+    return jsonify({"ok": True, "series": _enrich_recurring_series(updated, tag_store.tag_map(username))})
 
 
 def _recurring_todo_delete_response(username, series_id):
@@ -652,55 +768,145 @@ def _next_todo_id(username: str, current: list[dict]) -> int:
     return selected["id"]
 
 
-def _create_custom_action(username, data):
+def _create_custom_action(username, data, *, actor="web"):
     if data and "request_id" not in data:
         header_key = request.headers.get("Idempotency-Key") if request else None
         if header_key and header_key.strip():
             data = dict(data, request_id=header_key.strip())
-    fields = action_fields(data)
+    fields = _validate_tag_and_track(username, action_fields(data), data=data)
     payload = {"text": short_title(data.get("text")), **fields}
     payload["labels"] = data.get("labels", []) if isinstance(data.get("labels", []), list) else []
     created = {}
+    replayed = {"value": False}
 
     def add(current):
         current = _normalize_todos(current)
         existing = replay(current, payload)
         if existing:
             created.update(existing)
+            replayed["value"] = True
             return current
         now = _todo_timestamp()
-        todo = {"id": _next_todo_id(username, current),
-                "done": False, "created_at": now, "updated_at": now,
-                "due_date": None, "details": "",
-                "highlighted": False, "subtasks": [], **payload,
-                "request_fingerprint": fingerprint(payload)}
+        todo_id = _next_todo_id(username, current)
+        clean_fields = {
+            k: v
+            for k, v in payload.items()
+            if k not in ("review", "tracking_state", "snooze_until")
+        }
+        todo = {
+            "id": todo_id,
+            "done": False,
+            "created_at": now,
+            "updated_at": now,
+            "due_date": None,
+            "details": "",
+            "highlighted": False,
+            "subtasks": [],
+            "tag_id": None,
+            "track_id": None,
+            "track_order": None,
+            **clean_fields,
+            "request_fingerprint": fingerprint(payload),
+        }
+        apply_tracking_fields(todo, payload, now)
+        if todo.get("track_id") is not None:
+            existing_orders = [
+                t.get("track_order") or 0
+                for t in current
+                if t.get("track_id") == todo["track_id"] and t.get("track_order") is not None
+            ]
+            todo["track_order"] = max(existing_orders, default=-1) + 1
+            todo["uid"] = f"project-task-{todo['track_id']}-{todo_id}@canvas-dashboard"
+            todo["legacy_ref"] = f"project:{todo['track_id']}:{todo_id}"
         current.append(todo)
         created.update(migrate_plan(todo))
         return current
 
     locked_json_update(_todos_file(username), [], add)
-    created["ref"] = _custom_action_ref(created)
-    return created
+    if not replayed["value"]:
+        _emit_ledger(username, "custom_todo", "created", created["id"], created, actor=actor)
+    enriched = _project_todo_fields(username, created)
+    enriched["ref"] = _custom_action_ref(created)
+    return enriched
 
 
 def _workspace_actions(username, range_bounds=None):
     actions = []
+    tags_by_id = tag_store.tag_map(username)
+    tracks = project_store.load_state(username)["projects"]
+    tracks_by_id = {t["id"]: t for t in tracks}
+    today_iso = datetime.now(CST).date().isoformat()
+
     for todo in _load_todos(username):
-        actions.append({**todo, "ref": _custom_action_ref(todo), "title": todo.get("text", ""),
-                        "source": "custom", "active": True,
-                        "editable": True, "details": todo.get("details", "")})
+        enriched = _project_todo_fields(
+            username, todo, tags_by_id=tags_by_id, tracks_by_id=tracks_by_id, today_iso=today_iso
+        )
+        custom_ref = _custom_action_ref(todo)
+        if todo.get("track_id") is not None:
+            track_id = todo["track_id"]
+            track = tracks_by_id.get(track_id)
+            active = bool(track and track["status"] == "active")
+            track_name = track["name"] if track else ""
+            legacy_ref = todo.get("legacy_ref")
+            ref = legacy_ref or custom_ref
+            task_id = todo["id"]
+            if isinstance(legacy_ref, str) and legacy_ref.startswith(f"project:{track_id}:"):
+                try:
+                    task_id = int(legacy_ref.split(":")[2])
+                except (ValueError, IndexError):
+                    pass
+            actions.append({
+                **enriched,
+                "ref": ref,
+                "alt_ref": custom_ref,
+                "project_id": track_id,
+                "track_id": track_id,
+                "project_name": track_name,
+                "track_name": track_name,
+                "task_id": task_id,
+                "title": todo.get("text", ""),
+                "source": "project",
+                "active": active,
+                "editable": active,
+                "flagged": bool(todo.get("highlighted")),
+                "details": todo.get("details", ""),
+            })
+            parent_ref = ref
+        else:
+            active = True
+            actions.append({
+                **enriched,
+                "ref": custom_ref,
+                "title": todo.get("text", ""),
+                "source": "custom",
+                "active": True,
+                "editable": True,
+                "flagged": bool(todo.get("highlighted")),
+                "details": todo.get("details", ""),
+            })
+            parent_ref = custom_ref
+
         for index, subtask in enumerate(todo.get("subtasks") or [], 1):
             if isinstance(subtask, dict):
-                actions.append({**subtask, "ref": f"{_custom_action_ref(todo)}:subtask:{subtask.get('id', index)}",
-                                "parent_ref": _custom_action_ref(todo), "title": subtask.get("text", ""), "course": todo.get("text", ""),
-                                "source": "custom_subtask", "active": not todo.get("done"),
-                                "done": bool(todo.get("done") or subtask.get("done")), "editable": False})
+                actions.append({
+                    **subtask,
+                    "ref": f"{parent_ref}:subtask:{subtask.get('id', index)}",
+                    "parent_ref": parent_ref,
+                    "title": subtask.get("text", ""),
+                    "course": todo.get("text", ""),
+                    "source": "custom_subtask",
+                    "active": active and not todo.get("done"),
+                    "done": bool(todo.get("done") or subtask.get("done")),
+                    "editable": False,
+                })
+
     if range_bounds:
         start_d, end_d = range_bounds
         r_items = recurring_todo_store.get_range_occurrences(username, start_d, end_d)
     else:
         r_items = recurring_todo_store.get_homepage_items(username, include_completed=True)
     for r_item in r_items:
+        tag = tags_by_id.get(r_item.get("tag_id")) if isinstance(r_item.get("tag_id"), int) else None
         actions.append({
             **r_item,
             "ref": r_item["action_ref"],
@@ -710,29 +916,42 @@ def _workspace_actions(username, range_bounds=None):
             "active": r_item.get("active", True),
             "editable": True,
             "details": r_item.get("details", ""),
+            "tag_id": tag["id"] if tag else None,
+            "tag_name": tag["name"] if tag else None,
+            "tag_color": tag["color"] if tag else None,
         })
-    for project in project_store.load_projects(username, include_deleted=True):
-        active = project["status"] == "active" and not project.get("deleted_at")
-        common = {"project_id": project["id"], "project_name": project["name"], "active": active}
-        if project.get("due_date"):
-            actions.append({**common, "ref": f"project_due:{project['id']}", "source": "project_due", "deleted_at": project.get("deleted_at"),
-                            "title": f"完成项目：{project['name']}", "details": project.get("objective", ""),
-                            "due_date": project["due_date"], "done": not active,
-                            "editable": False})
-        for task in project["tasks"]:
-            actions.append({**task, **common, "ref": f"project:{project['id']}:{task['id']}",
-                            "source": "project", "task_id": task["id"], "title": task["name"],
-                            "deleted_at": task.get("deleted_at") or project.get("deleted_at"),
-                            "active": active and not task.get("deleted_at"),
-                            "editable": active and not task.get("deleted_at")})
+
+    for track in tracks:
+        active = track["status"] == "active"
+        if track.get("due_date"):
+            actions.append({
+                "project_id": track["id"],
+                "track_id": track["id"],
+                "project_name": track["name"],
+                "track_name": track["name"],
+                "active": active,
+                "ref": f"project_due:{track['id']}",
+                "source": "project_due",
+                "title": f"完成项目：{track['name']}",
+                "details": track.get("objective", ""),
+                "due_date": track["due_date"],
+                "done": not active,
+                "editable": False,
+            })
+
     for todo in _aggregate_agent_todos(username, status="all", _include_focus=False):
         if todo["source"] in {"custom", "custom_subtask", "project", "recurring"}:
             continue
         due = _parse_calendar_due(todo.get("due_date"))
-        actions.append({**todo, "ref": f"{todo['source']}:{todo['id']}",
-                        "due_date": due.date().isoformat() if due else None,
-                        "deadline_time": due.strftime("%H:%M") if due else None,
-                        "details": todo.get("original_title") or todo["title"], "editable": False, "active": True})
+        actions.append({
+            **todo,
+            "ref": f"{todo['source']}:{todo['id']}",
+            "due_date": due.date().isoformat() if due else None,
+            "deadline_time": due.strftime("%H:%M") if due else None,
+            "details": todo.get("original_title") or todo["title"],
+            "editable": False,
+            "active": True,
+        })
     return actions
 
 
@@ -741,8 +960,23 @@ def _get_workspace_action(username, ref):
         canvas_cached_items(username)
         ref = "canvas:" + resolve_canvas_item_id(username, ref[len("canvas:"):])
     if ref and ref.startswith("recurring:"):
-        return recurring_todo_store.get_occurrence_by_ref(username, ref)
-    return next((action for action in _workspace_actions(username) if action["ref"] == ref and not action.get("deleted_at")), None)
+        occ = recurring_todo_store.get_occurrence_by_ref(username, ref)
+        if occ is None:
+            return None
+        tag = tag_store.get_tag(username, occ.get("tag_id")) if isinstance(occ.get("tag_id"), int) else None
+        occ["tag_id"] = tag["id"] if tag else None
+        occ["tag_name"] = tag["name"] if tag else None
+        occ["tag_color"] = tag["color"] if tag else None
+        return occ
+    return next(
+        (
+            action
+            for action in _workspace_actions(username)
+            if (action["ref"] == ref or action.get("legacy_ref") == ref or action.get("alt_ref") == ref)
+            and not action.get("deleted_at")
+        ),
+        None,
+    )
 
 
 def _workspace_agenda(username, start, end):
@@ -800,48 +1034,115 @@ def _workspace_action_response(username, ref):
             return invalid_request_response()
         if not action.get("active", True):
             raise ActionValidationError("请先重新开启所属项目")
-        if action["source"] == "project":
-            changes = _project_task_payload({**data, **({"name": data["title"]} if "title" in data else {})}, partial=True)
-            if not changes:
-                return invalid_request_response()
-            project_store.update_task(username, action["project_id"], action["task_id"], changes)
-        elif action["source"] == "custom":
-            changes = action_fields(data)
+        if action["source"] in {"project", "custom"}:
+            fields = _validate_tag_and_track(username, action_fields(data), data=data)
             if "title" in data:
-                changes["text"] = short_title(data["title"])
+                fields["text"] = short_title(data["title"])
+            elif "name" in data:
+                fields["text"] = short_title(data["name"])
             if "done" in data:
                 if type(data["done"]) is not bool:
                     return invalid_request_response()
-                changes["done"] = data["done"]
-            def update(current):
-                for todo in _normalize_todos(current):
-                    if _custom_action_ref(todo) == ref:
-                        check_version(todo, changes)
-                        todo.update({k: v for k, v in changes.items() if k not in ("expected_updated_at", "request_id")})
-                        migrate_plan(todo)
-                        todo["updated_at"] = _todo_timestamp()
-                        if "done" in changes:
-                            todo["completed_at"] = _todo_timestamp() if changes["done"] else None
-                return current
-            locked_json_update(_todos_file(username), [], update)
-        elif action["source"] in {"canvas", "haoke", "zhixuemeng", "zhihuishu", "ketangpai", "tongjioj"} and "done" in data:
-            if type(data["done"]) is not bool:
+                fields["done"] = data["done"]
+            if "labels" in data:
+                if not isinstance(data["labels"], list):
+                    return invalid_request_response()
+                fields["labels"] = data["labels"]
+            if not fields:
                 return invalid_request_response()
-            target_state = "complete" if data["done"] else "uncomplete"
-            if action["source"] == "canvas":
-                update_state(username, target_state, action["id"])
-            elif action["source"] == "haoke":
-                update_haoke_state(username, target_state, action["id"])
-            elif action["source"] == "zhixuemeng":
-                update_zxm_state(username, target_state, action["id"])
-            elif action["source"] == "zhihuishu":
-                zhihuishu_store.update_state(username, target_state, action["id"])
-            elif action["source"] == "ketangpai":
-                update_ktp_state(username, target_state, action["id"])
-            elif action["source"] == "tongjioj":
-                update_tjoj_state(username, target_state, action["id"])
+
+            updated_todo = {}
+            became_done = {"value": False}
+
+            def update(current):
+                now = _todo_timestamp()
+                for todo in _normalize_todos(current):
+                    if _custom_action_ref(todo) == ref or todo.get("legacy_ref") == ref:
+                        check_version(todo, fields)
+                        old_text = todo.get("text", "")
+                        if "text" in fields and fields["text"] != old_text and len(old_text) > 40:
+                            todo.setdefault("original_name", old_text)
+                        if "track_id" in fields:
+                            new_track_id = fields["track_id"]
+                            if new_track_id != todo.get("track_id"):
+                                if new_track_id is None:
+                                    todo["track_id"] = None
+                                    todo["track_order"] = None
+                                else:
+                                    existing_orders = [
+                                        t.get("track_order") or 0
+                                        for t in current
+                                        if t.get("track_id") == new_track_id and t.get("track_order") is not None
+                                    ]
+                                    todo["track_id"] = new_track_id
+                                    todo["track_order"] = max(existing_orders, default=-1) + 1
+                                    if not todo.get("uid"):
+                                        todo["uid"] = f"project-task-{new_track_id}-{todo['id']}@canvas-dashboard"
+                        for k, v in fields.items():
+                            if k not in ("expected_updated_at", "request_id", "review", "tracking_state", "snooze_until", "track_id", "done"):
+                                todo[k] = v
+                        apply_tracking_fields(todo, fields, now)
+                        if "done" in fields:
+                            was_done = bool(todo.get("done"))
+                            todo["done"] = fields["done"]
+                            todo["completed_at"] = now if fields["done"] else None
+                            if fields["done"] and not was_done:
+                                became_done["value"] = True
+                        migrate_plan(todo)
+                        todo["updated_at"] = now
+                        updated_todo.update(todo)
+                        break
+                return current
+
+            locked_json_update(_todos_file(username), [], update)
+            if updated_todo:
+                if became_done["value"] and updated_todo.get("track_id"):
+                    project_store.touch_track_progress(username, updated_todo["track_id"], updated_todo.get("completed_at"))
+                action_name = "completed" if "done" in fields and updated_todo.get("done") else ("reopened" if "done" in fields else "updated")
+                _emit_ledger(username, "custom_todo", action_name, updated_todo["id"], updated_todo, actor="web")
+        elif action["source"] in {"canvas", "haoke", "zhixuemeng", "zhihuishu", "ketangpai", "tongjioj"} and (
+            {"done", "tracking_state", "snooze_until", "review"} & set(data)
+        ):
+            if "done" in data:
+                if type(data["done"]) is not bool:
+                    return invalid_request_response()
+                target_state = "complete" if data["done"] else "uncomplete"
+                if action["source"] == "canvas":
+                    update_state(username, target_state, action["id"])
+                elif action["source"] == "haoke":
+                    update_haoke_state(username, target_state, action["id"])
+                elif action["source"] == "zhixuemeng":
+                    update_zxm_state(username, target_state, action["id"])
+                elif action["source"] == "zhihuishu":
+                    zhihuishu_store.update_state(username, target_state, action["id"])
+                elif action["source"] == "ketangpai":
+                    update_ktp_state(username, target_state, action["id"])
+                elif action["source"] == "tongjioj":
+                    update_tjoj_state(username, target_state, action["id"])
+            if {"tracking_state", "snooze_until", "review"} & set(data):
+                fields = action_fields(data)
+                now = _todo_timestamp()
+                preview = apply_tracking_fields(
+                    {
+                        "tracking_state": action.get("tracking_state") or "active",
+                        "snooze_until": action.get("snooze_until"),
+                    },
+                    fields,
+                    now,
+                )
+                store, resolved_id = _platform_state_store(username, action["source"], action["id"])
+                set_tracking = getattr(store, "set_tracking", None)
+                if callable(set_tracking):
+                    set_tracking(
+                        username,
+                        resolved_id,
+                        tracking_state=preview["tracking_state"] if ("tracking_state" in fields or "snooze_until" in fields) else None,
+                        snooze_until=preview["snooze_until"] if ("tracking_state" in fields or "snooze_until" in fields) else None,
+                        review=bool(fields.get("review")),
+                        actor="web",
+                    )
         elif action["source"] == "recurring":
-            changes = action_fields(data)
+            changes = _validate_tag_and_track(username, action_fields(data), data=data)
             series_id = action["series_id"]
             orig_due_date = action["original_due_date"]
             if "title" in data:
@@ -854,7 +1155,11 @@ def _workspace_action_response(username, ref):
                 if type(data["skipped"]) is not bool:
                     return invalid_request_response()
                 recurring_todo_store.skip_occurrence(username, series_id, orig_due_date, data["skipped"])
-            occ_changes = {k: v for k, v in changes.items() if k in ("title", "details", "due_date")}
+            occ_changes = {
+                k: v
+                for k, v in changes.items()
+                if k in ("title", "details", "due_date", "tag_id", "tracking_state", "snooze_until", "review")
+            }
             if occ_changes:
                 recurring_todo_store.update_occurrence(username, series_id, orig_due_date, occ_changes)
         else:
@@ -870,10 +1175,17 @@ def _project_todo_items(username, *, include_completed=False):
 
 def _aggregate_agent_todos(username: str, source: str = "all", status: str = "pending", _include_focus: bool = True, *, include_ignored=False) -> list[dict]:
     all_todos = []
+    tags_by_id = tag_store.tag_map(username)
+    today_iso = datetime.now(CST).date().isoformat()
 
-    # 1. Custom todos
+    # 1. Custom todos (standalone personal todos; track steps use project admission below)
     for t in _load_todos(username):
+        if t.get("track_id") is not None:
+            continue
         parent_done = bool(t.get("done"))
+        tag = tags_by_id.get(t.get("tag_id")) if isinstance(t.get("tag_id"), int) else None
+        t_state = t.get("tracking_state") or "active"
+        snooze_until = t.get("snooze_until")
         all_todos.append({
             "id": str(t.get("id")),
             "title": t.get("text", ""),
@@ -884,6 +1196,13 @@ def _aggregate_agent_todos(username: str, source: str = "all", status: str = "pe
             "source": "custom",
             "done": parent_done,
             "labels": t.get("labels", []),
+            "tag_id": tag["id"] if tag else None,
+            "tag_name": tag["name"] if tag else None,
+            "tag_color": tag["color"] if tag else None,
+            "tracking_state": t_state,
+            "snooze_until": snooze_until,
+            "last_reviewed_at": t.get("last_reviewed_at"),
+            "is_deferred": is_deferred(t_state, snooze_until, today_iso=today_iso),
             "url": None,
         })
         for index, subtask in enumerate(t.get("subtasks") or [], 1):
@@ -908,6 +1227,7 @@ def _aggregate_agent_todos(username: str, source: str = "all", status: str = "pe
     if source in ("all", "custom", "recurring"):
         today = datetime.now(CST).date()
         for r in recurring_todo_store.get_homepage_items(username, today=today, include_completed=status != "pending"):
+            tag = tags_by_id.get(r.get("tag_id")) if isinstance(r.get("tag_id"), int) else None
             all_todos.append({
                 "id": r["id"],
                 "title": r["title"],
@@ -922,6 +1242,13 @@ def _aggregate_agent_todos(username: str, source: str = "all", status: str = "pe
                 "original_due_date": r["original_due_date"],
                 "done": r["done"],
                 "labels": [f"↻ {r['repeat_label']}"],
+                "tag_id": tag["id"] if tag else None,
+                "tag_name": tag["name"] if tag else None,
+                "tag_color": tag["color"] if tag else None,
+                "tracking_state": r.get("tracking_state", "active"),
+                "snooze_until": r.get("snooze_until"),
+                "last_reviewed_at": r.get("last_reviewed_at"),
+                "is_deferred": r.get("is_deferred", False),
                 "url": None,
             })
 
@@ -937,6 +1264,7 @@ def _aggregate_agent_todos(username: str, source: str = "all", status: str = "pe
         hidden_set = set(state.get("hidden", []))
         deleted_set = set(state.get("deleted", []))
         overrides = state.get("overrides", {})
+        tracking_map = state.get("tracking", {}) if isinstance(state.get("tracking"), dict) else {}
 
         for item in include_completed_items(items, state):
             item_id = item.get("id")
@@ -954,6 +1282,9 @@ def _aggregate_agent_todos(username: str, source: str = "all", status: str = "pe
                 or str(item_id) in completed_set
                 or bool(item.get("done"))
             )
+            tracking = tracking_map.get(str(item_id), {}) if isinstance(tracking_map.get(str(item_id)), dict) else {}
+            t_state = tracking.get("tracking_state") or "active"
+            snooze_until = tracking.get("snooze_until")
             all_todos.append({
                 "id": str(item_id),
                 "title": title,
@@ -966,6 +1297,10 @@ def _aggregate_agent_todos(username: str, source: str = "all", status: str = "pe
                 "source": platform_name,
                 "done": is_done,
                 "labels": [],
+                "tracking_state": t_state,
+                "snooze_until": snooze_until,
+                "last_reviewed_at": tracking.get("last_reviewed_at"),
+                "is_deferred": is_deferred(t_state, snooze_until, today_iso=today_iso),
                 "url": item.get("url"),
             })
 
@@ -990,6 +1325,15 @@ def _aggregate_agent_todos(username: str, source: str = "all", status: str = "pe
             "is_today": item.get("is_today", False),
             "subtasks": item.get("subtasks", []),
             "source": "project",
+            "track_id": item.get("track_id"),
+            "track_name": item.get("track_name"),
+            "tag_id": item.get("tag_id"),
+            "tag_name": item.get("tag_name"),
+            "tag_color": item.get("tag_color"),
+            "tracking_state": item.get("tracking_state", "active"),
+            "snooze_until": item.get("snooze_until"),
+            "last_reviewed_at": item.get("last_reviewed_at"),
+            "is_deferred": item.get("is_deferred", False),
             "done": bool(item.get("done")),
             "labels": [],
             "url": None,
@@ -1049,7 +1393,7 @@ def _complete_agent_todo(username: str, todo_id: str, source: str = "custom") ->
             except ValueError:
                 int_id = None
 
-        found = {"value": False}
+        found = {"value": False, "todo": None}
         def update_todos(current):
             for t in _normalize_todos(current):
                 if sub_id is not None:
@@ -1059,6 +1403,7 @@ def _complete_agent_todo(username: str, todo_id: str, source: str = "custom") ->
                                 s["done"] = True
                                 t["updated_at"] = _todo_timestamp()
                                 found["value"] = True
+                                found["todo"] = dict(t)
                                 break
                 else:
                     if t["id"] == int_id or str(t["id"]) == str(todo_id):
@@ -1066,9 +1411,15 @@ def _complete_agent_todo(username: str, todo_id: str, source: str = "custom") ->
                         t["completed_at"] = _todo_timestamp()
                         t["updated_at"] = _todo_timestamp()
                         found["value"] = True
+                        found["todo"] = dict(t)
                         break
             return current
         locked_json_update(_todos_file(username), [], update_todos)
+        if found["value"] and found["todo"]:
+            todo = found["todo"]
+            if todo.get("track_id") and sub_id is None:
+                project_store.touch_track_progress(username, todo["track_id"], todo.get("completed_at"))
+            _emit_ledger(username, "custom_todo", "completed" if sub_id is None else "updated", todo["id"], todo, actor="web")
         return found["value"]
 
     elif source == "canvas":

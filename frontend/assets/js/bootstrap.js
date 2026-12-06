@@ -17,6 +17,7 @@
       fetchWeather();
       fetchTerm();
       fetchCanvasTodos();
+      if (typeof fetchCustomTags === 'function') fetchCustomTags();
       fetchCustomTodos();
       fetchHaokeTodos();
       fetchZhixuemengTodos();

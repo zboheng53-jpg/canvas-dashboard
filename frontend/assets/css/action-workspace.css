@@ -356,4 +356,386 @@ details[open] > summary .project-disclosure-chevron {
   .project-detail-actions { flex-wrap: wrap; }
 }
 
-@media (min-width: 1141px) { #long-term-projects-card { max-height: 45%; } }
+@media (min-width: 1141px) {
+  #long-term-projects-card {
+    max-height: 52%;
+    display: flex;
+    flex-direction: column;
+  }
+  #long-term-projects-card #project-overview-content {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+  }
+}
+
+/* Lightweight Long-Term Tracks Rail & Drawer */
+.track-rail-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+}
+.track-rail-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--radius-row);
+  background: var(--color-surface-subtle);
+  border: 1px solid var(--ds-line-soft);
+}
+.track-rail-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.track-rail-name-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  height: auto;
+  padding: 0;
+  justify-content: flex-start;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--color-text-primary);
+}
+.track-rail-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.track-rail-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.track-rail-due {
+  font-size: 11px;
+  color: var(--color-text-muted);
+  white-space: nowrap;
+}
+.ui-icon-button.track-quick-add-toggle {
+  width: 22px;
+  height: 22px;
+  min-height: 22px;
+  flex: 0 0 22px;
+  padding: 0;
+  border-radius: 6px;
+  color: var(--color-text-muted);
+  background: transparent;
+  border: 1px solid transparent;
+}
+.ui-icon-button.track-quick-add-toggle:hover:not(:disabled):not([aria-disabled="true"]) {
+  color: var(--color-text-primary);
+  background: var(--color-surface);
+  border-color: var(--ds-line-soft);
+  box-shadow: none;
+  transform: none;
+}
+.ui-icon-button.track-quick-add-toggle[aria-expanded="true"] {
+  color: var(--color-action);
+  background: var(--color-action-soft);
+  border-color: var(--color-action-border);
+}
+.ui-icon-button.track-quick-add-toggle svg {
+  width: 13px;
+  height: 13px;
+}
+.track-step-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 2px;
+}
+.track-step-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.track-step-title-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  height: auto;
+  padding: 2px 0;
+  justify-content: flex-start;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: block;
+  text-align: left;
+}
+.track-step-schedule-btn {
+  flex: 0 0 auto;
+  min-height: 22px;
+  height: 22px;
+  padding: 0 6px;
+  font-size: 11px;
+  color: var(--color-action);
+  white-space: nowrap;
+}
+.track-rail-no-steps {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  color: var(--color-text-muted);
+}
+.track-quick-add-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+.track-quick-add-form.hidden {
+  display: none;
+}
+.track-quick-add-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
+  min-height: 28px;
+  font-size: 12px;
+  padding: 2px 8px;
+}
+.track-quick-add-btn {
+  flex: 0 0 auto;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 10px;
+  font-size: 11.5px;
+}
+
+.track-drawer-dialog {
+  width: min(760px, calc(100vw - 32px));
+}
+.track-drawer-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.track-drawer-tabs {
+  margin-bottom: 12px;
+}
+.track-drawer-layout {
+  display: grid;
+  grid-template-columns: minmax(175px, 215px) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+.track-drawer-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.track-drawer-item {
+  width: 100%;
+  justify-content: space-between;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--ds-line-soft);
+  background: var(--color-surface-subtle);
+  text-align: left;
+}
+.track-drawer-item.is-selected {
+  border-color: var(--color-action-border);
+  background: var(--color-action-soft);
+  color: var(--color-action-hover);
+}
+.track-drawer-item-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.track-drawer-detail {
+  padding: 14px;
+  border-radius: var(--radius-row);
+  background: var(--color-surface-subtle);
+  border: 1px solid var(--ds-line-soft);
+  min-width: 0;
+}
+.track-detail-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.track-detail-head-main {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+.track-detail-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.track-detail-title {
+  margin: 0;
+  font-size: 18px;
+  font-family: var(--font-serif);
+}
+.track-detail-objective {
+  margin: 6px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--color-text-secondary);
+}
+.track-detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.track-detail-progress {
+  margin: 12px 0;
+}
+.track-drawer-add-form {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.track-drawer-add-form .ui-control {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.track-drawer-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.track-drawer-step-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  border: 1px solid var(--ds-line-soft);
+}
+.track-drawer-step-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  height: auto;
+  padding: 2px 0;
+  justify-content: flex-start;
+  text-align: left;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.track-drawer-step-due {
+  font-size: 11px;
+  color: var(--color-text-muted);
+}
+.track-drawer-step-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.track-drawer-completed {
+  margin-top: 12px;
+}
+.track-drawer-completed > summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--color-text-muted);
+  padding: 4px 0;
+}
+.track-drawer-empty-steps {
+  margin: 6px 0;
+  font-size: 12.5px;
+}
+
+/* Tomorrow preview in right-rail schedule card */
+.forward-today-empty-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.forward-tomorrow {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--ds-line-soft);
+}
+.forward-tomorrow-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.forward-tomorrow-head h3 {
+  margin: 0;
+}
+.forward-tomorrow-disclosure > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  padding: 4px 0;
+}
+.forward-tomorrow-summary-meta {
+  color: var(--color-text-muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 150px;
+}
+.forward-tomorrow-list {
+  margin-top: 6px;
+}
+.forward-tomorrow-empty {
+  margin: 10px 0 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--ds-line-soft);
+  font-size: 11.5px;
+  color: var(--color-text-muted);
+}
+
+/* Action detail metadata & tracking controls */
+.action-meta-controls {
+  margin-top: 14px;
+  padding: 12px;
+  border: 1px solid var(--ds-line-soft);
+  border-radius: var(--radius-row);
+  background: var(--color-surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.action-meta-grid,
+.action-tracking-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 10px;
+}
+.action-meta-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+@media (max-width: 640px) {
+  .track-drawer-layout {
+    grid-template-columns: 1fr;
+  }
+}

@@ -167,6 +167,12 @@ function updateUrlHashForView(viewName, explicitHash = '') {
 }
 
 function switchDashboardView(viewName, { scrollToTop = true, updateHash = true, explicitHash = '' } = {}) {
+  if (viewName === 'projects') {
+    viewName = 'overview';
+    if (typeof openTrackDrawer === 'function') {
+      window.setTimeout(() => openTrackDrawer(), 0);
+    }
+  }
   if (!document.getElementById(`dashboard-view-${viewName}`)) viewName = 'overview';
   const viewChanged = viewName !== activeDashboardView;
   activeDashboardView = viewName;

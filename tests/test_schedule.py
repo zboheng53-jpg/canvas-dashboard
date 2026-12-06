@@ -657,3 +657,39 @@ def test_today_entries_multi_week_filtering(tmp_path, monkeypatch):
     assert len(w16["timed"]) == 1
     assert w16["timed"][0]["location"] == "北218"
 
+
+def test_schedule_store_emits_ledger_events_with_actor(tmp_path, monkeypatch):
+    import agent_ledger
+    _client(tmp_path, monkeypatch)
+
+    item = schedule_store.create_item(
+        "alice",
+        "one_off",
+        {"title": "组会", "date": "2026-07-20", "start_time": "14:00", "end_time": "15:00", "request_id": "req-1"},
+        actor="agent:tok_abc",
+    )
+    # Idempotent replay must not emit duplicate created event
+    replayed = schedule_store.create_item(
+        "alice",
+        "one_off",
+        {"title": "组会", "date": "2026-07-20", "start_time": "14:00", "end_time": "15:00", "request_id": "req-1"},
+        actor="agent:tok_abc",
+    )
+    assert replayed["id"] == item["id"]
+
+    schedule_store.update_item("alice", "one_off", item["id"], {"location": "济事楼"}, actor="web")
+    schedule_store.delete_item("alice", "one_off", item["id"], actor="agent:tok_abc")
+    schedule_store.save_courses("alice", "2026秋", "2026-09-14", [{"id": "C1", "name": "高数", "sessions": []}], "2026-09-01T00:00:00+08:00", actor="web")
+    schedule_store.delete_course("alice", "C1", actor="web")
+    schedule_store.clear_courses("alice", actor="web")
+
+    events = agent_ledger.changes("alice", "initial:0")["events"]
+    assert [(e["type"], e["actor"]) for e in events] == [
+        ("schedule_item_created", "agent:tok_abc"),
+        ("schedule_item_updated", "web"),
+        ("schedule_item_deleted", "agent:tok_abc"),
+        ("timetable_updated", "web"),
+        ("timetable_course_deleted", "web"),
+        ("timetable_cleared", "web"),
+    ]
+

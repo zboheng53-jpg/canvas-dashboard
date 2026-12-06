@@ -84,6 +84,9 @@
               <option value="weekly">每周</option>
               <option value="biweekly">隔周</option>
             </select>
+            <select id="new-todo-tag" class="ui-control select new-todo-tag-select" aria-label="自定义标签" title="自定义标签">
+              <option value="">无标签</option>
+            </select>
             <button type="submit" class="ui-button ui-button--primary btn-quiet" id="btn-add-todo">添加</button>
           </form>
           <p class="ui-feedback ui-feedback--danger add-todo-error" id="add-todo-error" role="alert" style="display: none; font-size: 13px; margin: 4px 0 8px 0;"></p>
@@ -129,13 +132,19 @@
                   <label class="todo-source-visibility-option hidden" data-todo-source-option="zhihuishu"><input type="checkbox" class="ui-checkbox" data-todo-source-visibility="zhihuishu" checked><span class="dot" style="background:var(--src-zhs)"></span><span>智慧树</span><small>来自连接与同步</small></label>
                   <label class="todo-source-visibility-option hidden" data-todo-source-option="ketangpai"><input type="checkbox" class="ui-checkbox" data-todo-source-visibility="ketangpai" checked><span class="dot" style="background:var(--src-ketangpai)"></span><span>课堂派</span><small>来自连接与同步</small></label>
                   <label class="todo-source-visibility-option hidden" data-todo-source-option="tongjioj"><input type="checkbox" class="ui-checkbox" data-todo-source-visibility="tongjioj" checked><span class="dot" style="background:var(--src-tongjioj)"></span><span>同济OJ</span><small>来自连接与同步</small></label>
-                  <label class="todo-source-visibility-option" data-todo-source-option="project"><input type="checkbox" class="ui-checkbox" data-todo-source-visibility="project" checked><span class="dot" style="background:var(--src-project)"></span><span>项目</span><small>长期项目</small></label>
+                  <label class="todo-source-visibility-option" data-todo-source-option="project"><input type="checkbox" class="ui-checkbox" data-todo-source-visibility="project" checked><span class="dot" style="background:var(--src-project)"></span><span>主线</span><small>长期主线</small></label>
                   <label class="todo-source-visibility-option" data-todo-source-option="custom"><input type="checkbox" class="ui-checkbox" data-todo-source-visibility="custom" checked><span class="dot" style="background:var(--src-custom)"></span><span>自定义</span><small>手动添加</small></label>
+                </div>
+                <div class="todo-source-manager-footer">
+                  <button type="button" class="ui-button ui-button--secondary ui-button--sm" id="btn-open-tag-manager">管理自定义标签</button>
                 </div>
                 <p class="todo-source-manager-status" id="todo-source-manager-status" role="status" aria-live="polite">连接过的平台会自动出现在这里。</p>
               </div>
             </details>
           </div>
+
+          <!-- 自定义标签筛选条 -->
+          <div class="todo-tag-strip hidden" id="todo-tag-filters" role="group" aria-label="按自定义标签筛选"></div>
 
           <!-- Unified todo list -->
           <div class="listscroll todo-list" id="todo-list" data-layout-mode="hybrid">

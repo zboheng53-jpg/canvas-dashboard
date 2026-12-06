@@ -100,8 +100,11 @@
     onboardedBadge.textContent = '已同步';
     resetPrefsBtn.classList.remove('hidden');
 
+    const reminderText = prefs.briefing_time
+      ? `${formatLeadTime(prefs.reminder_minutes)} · 每天 ${prefs.briefing_time}`
+      : formatLeadTime(prefs.reminder_minutes);
     const rows = [
-      ['提醒节奏', `${formatLeadTime(prefs.reminder_minutes)} · 每天 ${prefs.briefing_time} 发简报`],
+      ['提醒节奏', reminderText],
       ['免打扰', `${prefs.quiet_start} – ${prefs.quiet_end}`],
     ];
     if (prefs.poll_interval_minutes || prefs.notify_channels) {
@@ -153,9 +156,15 @@
       title.textContent = token.name || '学习连接';
       header.append(title);
 
+      const rawTier = token.tier || token.mode || 'read';
+      const tierBadge = rawTier === 'full_collaborate'
+        ? { label: '全协作', cls: 'ui-tag ui-tag--success' }
+        : (rawTier === 'academic_collaborate' || rawTier === 'collaborate')
+          ? { label: '学业轻协作', cls: 'ui-tag ui-tag--accent' }
+          : { label: '仅查看', cls: 'ui-tag ui-tag--neutral' };
       const modeTag = document.createElement('span');
-      modeTag.className = token.mode === 'collaborate' ? 'ui-tag ui-tag--accent' : 'ui-tag ui-tag--neutral';
-      modeTag.textContent = token.mode === 'collaborate' ? '可标完成' : '仅查看';
+      modeTag.className = tierBadge.cls;
+      modeTag.textContent = tierBadge.label;
       header.append(modeTag);
 
       const stateTag = document.createElement('span');
@@ -234,7 +243,9 @@
     includePersonal.disabled = true;
     try {
       draw(await api('/api/agent/settings-v2', 'PUT', {include_personal: includePersonal.checked}));
-      feedback.textContent = includePersonal.checked ? '已开启：AI 可只读查看你的网页手记' : '已关闭：AI 只看学校课表与作业';
+      feedback.textContent = includePersonal.checked
+        ? '已开启：仅查看 / 学业轻协作连接可只读查看你的网页手记'
+        : '已关闭：仅查看 / 学业轻协作连接只看学校课表与作业';
       feedback.className = 'ui-feedback ui-feedback--success';
       feedback.classList.remove('hidden');
     } catch (error) {
