@@ -75,7 +75,11 @@ PLATFORM_STALE_HOURS = {
     "zhihuishu": (12, 24),
 }
 
-TAG_COLORS = ("slate", "blue", "indigo", "emerald", "amber", "rose", "violet", "teal")
+TAG_COLORS = (
+    tuple(_tag_store.ALLOWED_COLORS)
+    if _tag_store and hasattr(_tag_store, "ALLOWED_COLORS")
+    else ("slate", "blue", "indigo", "emerald", "amber", "rose", "violet", "teal", "orange", "pink")
+)
 VALID_TRACKING_STATES = ("active", "snoozed", "someday")
 _CLOCK_RE = re.compile(r"(?:[01]\d|2[0-3]):[0-5]\d")
 
@@ -1830,6 +1834,7 @@ def _update_task_record(username, prefs, args, actor):
                             todo["track_order"] = None
                     if "done" in changes:
                         todo["completed_at"] = workspace._todo_timestamp() if changes["done"] else None
+                        todo.pop("completed_archived", None)
                     if t_state is not None:
                         todo["tracking_state"] = t_state
                     elif snooze_clean is not ... and snooze_clean is not None:

@@ -180,14 +180,170 @@ async function closeActionDetail({ force = false } = {}) {
 }
 
 function buildActionTagSelectHtml(a) {
-  const tags = typeof window.getCustomTags === 'function' ? window.getCustomTags() : [];
   const currentTagId = a.tag_id != null ? String(a.tag_id) : '';
-  return `<label class="ui-field ui-label">所属标签
-    <select class="ui-control" name="tag_id">
-      <option value="">无标签（自定义）</option>
-      ${tags.map((t) => `<option value="${t.id}" ${String(t.id) === currentTagId ? 'selected' : ''}>${wEscape(t.name)}</option>`).join('')}
-    </select>
-  </label>`;
+  return `<div class="ui-field ui-label action-tag-picker" data-action-tag-picker>
+    <span>所属标签</span>
+    <input type="hidden" name="tag_id" value="${wEscape(currentTagId)}">
+    <div class="action-tag-picker-chips" role="group" aria-label="选择所属标签"></div>
+    <div class="action-tag-inline-create hidden"></div>
+  </div>`;
+}
+
+function bindActionTagPicker(form) {
+  const host = form?.querySelector('[data-action-tag-picker]');
+  const hiddenInput = form?.elements?.tag_id;
+  if (!host || !hiddenInput) return;
+  const chipsEl = host.querySelector('.action-tag-picker-chips');
+  const createEl = host.querySelector('.action-tag-inline-create');
+  let createOpen = false;
+  let draftColor = typeof window.pickNextAutoTagColor === 'function' ? window.pickNextAutoTagColor() : 'indigo';
+  let draftName = '';
+
+  const renderCreateBox = () => {
+    if (!createEl) return;
+    createEl.classList.toggle('hidden', !createOpen);
+    if (!createOpen) {
+      createEl.replaceChildren();
+      return;
+    }
+    createEl.replaceChildren();
+    const row = document.createElement('div');
+    row.className = 'todo-tag-create-input-row';
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'ui-control todo-tag-popover-input';
+    input.maxLength = 24;
+    input.placeholder = '输入新标签名，如 英语、健身…';
+    input.setAttribute('aria-label', '新标签名称');
+    input.value = draftName;
+
+    const addBtn = document.createElement('button');
+    addBtn.type = 'button';
+    addBtn.className = 'ui-button ui-button--primary todo-tag-create-submit';
+    addBtn.textContent = '创建';
+    addBtn.disabled = !draftName.trim();
+
+    const err = document.createElement('p');
+    err.className = 'todo-tag-popover-error';
+    err.setAttribute('role', 'alert');
+
+    const submit = async () => {
+      const name = input.value.trim();
+      if (!name) return;
+      addBtn.disabled = true;
+      err.textContent = '';
+      try {
+        const resp = await fetch('/api/tags', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name, color: draftColor }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || data.ok === false) throw new Error(data.error || '创建标签失败');
+        if (typeof fetchCustomTags === 'function') await fetchCustomTags();
+        if (data.tag?.id != null) hiddenInput.value = String(data.tag.id);
+        draftName = '';
+        draftColor = typeof window.pickNextAutoTagColor === 'function' ? window.pickNextAutoTagColor() : 'indigo';
+        createOpen = false;
+        renderChips();
+        renderCreateBox();
+      } catch (e) {
+        err.textContent = e.message || '创建标签失败';
+        addBtn.disabled = false;
+      }
+    };
+
+    input.addEventListener('input', () => {
+      draftName = input.value;
+      err.textContent = '';
+      addBtn.disabled = !draftName.trim();
+    });
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault();
+        submit();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        createOpen = false;
+        renderChips();
+        renderCreateBox();
+      }
+    });
+    addBtn.addEventListener('click', submit);
+    row.append(input, addBtn);
+
+    const swatchMount = document.createElement('div');
+    const renderSwatches = () => {
+      if (typeof window.createTagColorSwatchRow === 'function') {
+        swatchMount.replaceChildren(window.createTagColorSwatchRow(draftColor, (colorKey) => {
+          draftColor = colorKey;
+          renderSwatches();
+        }));
+      }
+    };
+    renderSwatches();
+    createEl.append(row, swatchMount, err);
+    input.focus({ preventScroll: true });
+  };
+
+  const renderChips = () => {
+    if (!chipsEl) return;
+    const tags = typeof window.getCustomTags === 'function' ? window.getCustomTags() : [];
+    const selectedId = hiddenInput.value || '';
+    chipsEl.replaceChildren();
+
+    const noneBtn = document.createElement('button');
+    noneBtn.type = 'button';
+    noneBtn.className = `ui-button action-tag-chip${selectedId === '' ? ' is-active' : ''}`;
+    noneBtn.dataset.actionTagValue = '';
+    noneBtn.setAttribute('aria-pressed', String(selectedId === ''));
+    noneBtn.textContent = '无标签';
+    noneBtn.addEventListener('click', () => {
+      hiddenInput.value = '';
+      renderChips();
+    });
+    chipsEl.append(noneBtn);
+
+    tags.forEach((tag) => {
+      const isActive = String(tag.id) === selectedId;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `ui-button action-tag-chip${isActive ? ' is-active' : ''}`;
+      btn.dataset.actionTagValue = String(tag.id);
+      btn.dataset.tagColor = tag.color || 'indigo';
+      btn.setAttribute('aria-pressed', String(isActive));
+      const dot = document.createElement('span');
+      dot.className = 'todo-tag-dot';
+      dot.dataset.tagColor = tag.color || 'indigo';
+      const label = document.createElement('span');
+      label.textContent = tag.name;
+      btn.append(dot, label);
+      btn.addEventListener('click', () => {
+        hiddenInput.value = isActive ? '' : String(tag.id);
+        renderChips();
+      });
+      chipsEl.append(btn);
+    });
+
+    const addChip = document.createElement('button');
+    addChip.type = 'button';
+    addChip.className = 'ui-button action-tag-chip action-tag-chip--add';
+    addChip.setAttribute('aria-expanded', String(createOpen));
+    addChip.textContent = '＋ 新建';
+    addChip.addEventListener('click', () => {
+      createOpen = !createOpen;
+      if (createOpen && typeof window.pickNextAutoTagColor === 'function') {
+        draftColor = window.pickNextAutoTagColor();
+      }
+      renderChips();
+      renderCreateBox();
+    });
+    chipsEl.append(addChip);
+  };
+
+  renderChips();
+  renderCreateBox();
 }
 
 function buildActionTrackSelectHtml(a) {
@@ -288,6 +444,7 @@ function renderActionDetail() {
   body.querySelectorAll('details.action-original').forEach((d) => window.uiMotion?.enhanceDisclosure?.(d));
   const metaForm = document.getElementById('action-meta-form');
   if (metaForm) {
+    bindActionTagPicker(metaForm);
     bindActionTrackingSelect(metaForm);
     metaForm.addEventListener('submit', async (event) => {
       event.preventDefault();
@@ -312,7 +469,9 @@ function renderActionDetail() {
         await workspaceWrite(`/api/actions/${encodeURIComponent(a.ref)}`, payload);
         await reloadActionSourceCollection(a.source);
         await refreshWorkspaceSurfaces();
-        await openActionDetail(a.ref);
+        if (workspaceDetail && workspaceDetail.action?.ref === a.ref) {
+          await openActionDetail(a.ref);
+        }
         showWorkspaceToast('已保存归类与跟踪状态', { tone: 'success' });
       } catch (error) {
         const errEl = document.getElementById('action-detail-error');
@@ -433,6 +592,7 @@ function renderActionEditor() {
     <p class="ui-error" id="action-detail-error" role="alert"></p>
     <div class="project-modal-actions"><button type="button" class="ui-button ui-button--secondary" id="action-edit-cancel">取消</button><button type="submit" class="ui-button ui-button--primary">保存事项</button></div></form>`;
   const form = document.getElementById('action-edit-form');
+  bindActionTagPicker(form);
   bindActionTrackingSelect(form);
   const titleInput = form.elements.title;
   const counterEl = document.getElementById('action-title-counter');

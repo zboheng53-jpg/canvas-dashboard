@@ -166,3 +166,53 @@ def test_platform_state_tracking_snooze_someday_review_and_actor(isolated_data):
     events = agent_ledger.changes("alice", "initial:0")["events"]
     assert any(e["type"] == "platform_assignment_tracking_updated" and e["actor"] == "agent:tok_1" for e in events)
     assert any(e["type"] == "assignment_completed" and e["actor"] == "agent:tok_1" for e in events)
+
+
+def test_platform_state_completed_retention_and_archive(tmp_path):
+    store = PlatformStateStore(lambda username: tmp_path / username / "canvas_state.json", int)
+    now = datetime(2026, 7, 20, 12, 0, tzinfo=CST)
+    old_ts = (now - timedelta(days=10)).isoformat()
+    recent_ts = (now - timedelta(days=2)).isoformat()
+
+    state = {
+        "hidden": [],
+        "highlighted": [],
+        "deleted": [],
+        "completed": [1, 2],
+        "overrides": {},
+        "completed_at": {"1": old_ts, "2": recent_ts},
+    }
+    store.save("alice", state)
+    loaded = store.load("alice")
+    raw_items = [
+        {"id": 1, "title": "Old HW", "due_ts": old_ts},
+        {"id": 2, "title": "Recent HW", "due_ts": recent_ts},
+        {"id": 3, "title": "Pending HW", "due_ts": (now + timedelta(days=2)).isoformat()},
+    ]
+
+    # 7-day retention hides item 1 from homepage response while preserving state["completed"]
+    resp7 = build_platform_todos_response({"ok": True, "data": raw_items}, loaded, now=now, completed_retention_days=7)
+    assert [item["id"] for item in resp7["data"]] == [2, 3]
+    assert resp7["completed"] == [1, 2]
+
+    # Disabling retention (0) shows item 1 again
+    resp0 = build_platform_todos_response({"ok": True, "data": raw_items}, loaded, now=now, completed_retention_days=0)
+    assert [item["id"] for item in resp0["data"]] == [1, 2, 3]
+
+    # Manual archive hides all completed items without removing them from completed
+    archived_count = store.archive_completed("alice")
+    assert archived_count == 2
+    after_archive = store.load("alice")
+    assert after_archive["completed"] == [1, 2]
+    assert set(after_archive["completed_archived"]) == {1, 2}
+
+    resp_archived = build_platform_todos_response({"ok": True, "data": raw_items}, after_archive, now=now, completed_retention_days=0)
+    assert [item["id"] for item in resp_archived["data"]] == [3]
+
+    # Reopening and re-completing item 2 clears its archived flag
+    store.update("alice", "uncomplete", 2)
+    store.update("alice", "complete", 2)
+    after_recomplete = store.load("alice")
+    assert after_recomplete["completed_archived"] == [1]
+    resp_recompleted = build_platform_todos_response({"ok": True, "data": raw_items}, after_recomplete, now=now, completed_retention_days=7)
+    assert [item["id"] for item in resp_recompleted["data"]] == [2, 3]

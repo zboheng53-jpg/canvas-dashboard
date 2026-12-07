@@ -699,21 +699,56 @@ def api_dashboard_preferences():
         return jsonify({"ok": True, **dashboard_preferences.load(username)})
 
     data = read_json_request()
-    visible_sources = data.get("visible_todo_sources") if data else None
-    if (
-        not isinstance(visible_sources, list)
-        or any(
-            not isinstance(source, str) or source not in dashboard_preferences.TODO_SOURCES
-            for source in visible_sources
-        )
-        or len(visible_sources) != len(set(visible_sources))
-    ):
+    if not isinstance(data, dict):
         return api_error(
             "visible_todo_sources_invalid",
             "待办来源显示设置无效",
             400,
         )
-    preferences = dashboard_preferences.save_visible_todo_sources(username, visible_sources)
+    has_sources = "visible_todo_sources" in data
+    has_retention = "completed_retention_days" in data
+    if not has_sources and not has_retention:
+        return api_error(
+            "visible_todo_sources_invalid",
+            "待办来源显示设置无效",
+            400,
+        )
+
+    visible_sources = None
+    if has_sources:
+        visible_sources = data.get("visible_todo_sources")
+        if (
+            not isinstance(visible_sources, list)
+            or any(
+                not isinstance(source, str) or source not in dashboard_preferences.TODO_SOURCES
+                for source in visible_sources
+            )
+            or len(visible_sources) != len(set(visible_sources))
+        ):
+            return api_error(
+                "visible_todo_sources_invalid",
+                "待办来源显示设置无效",
+                400,
+            )
+
+    retention_days = None
+    if has_retention:
+        retention_days = data.get("completed_retention_days")
+        if (
+            type(retention_days) is not int
+            or retention_days not in dashboard_preferences.COMPLETED_RETENTION_CHOICES
+        ):
+            return api_error(
+                "completed_retention_days_invalid",
+                "已完成自动清理保留天数无效",
+                400,
+            )
+
+    preferences = dashboard_preferences.save_preferences(
+        username,
+        visible_sources=visible_sources,
+        completed_retention_days=retention_days,
+    )
     return jsonify({"ok": True, **preferences})
 
 
@@ -1168,6 +1203,7 @@ def api_canvas_todos():
         state,
         expire_hidden=lambda expired_ids: delete_canvas_expired_hidden(username, expired_ids),
         now=datetime.now(CST),
+        completed_retention_days=dashboard_preferences.completed_retention_days(username),
     )
     result = attach_subtasks(username, "canvas", result)
     state_name = "connected" if has_feed_url(username) else platform_sync.get(username, "canvas")["connection_state"]
@@ -1264,6 +1300,7 @@ def api_haoke_todos():
         state,
         expire_hidden=lambda expired_ids: delete_haoke_expired_hidden(username, expired_ids),
         now=datetime.now(CST),
+        completed_retention_days=dashboard_preferences.completed_retention_days(username),
     )
     result = attach_subtasks(username, "haoke", result)
     connection_state = "connected" if has_credentials else platform_sync.get(username, "haoke")["connection_state"]
@@ -1389,6 +1426,7 @@ def api_zxm_todos():
         items_key="items",
         expire_hidden=lambda expired_ids: delete_zxm_expired_hidden(username, expired_ids),
         now=datetime.now(CST),
+        completed_retention_days=dashboard_preferences.completed_retention_days(username),
     )
     result = attach_subtasks(username, "zhixuemeng", result)
     connection_state = "connected" if has_zxm_token(username) else platform_sync.get(username, "zhixuemeng")["connection_state"]
@@ -1512,6 +1550,7 @@ def api_ktp_todos():
         items_key="items",
         expire_hidden=lambda expired_ids: delete_ktp_expired_hidden(username, expired_ids),
         now=datetime.now(CST),
+        completed_retention_days=dashboard_preferences.completed_retention_days(username),
     )
     result = attach_subtasks(username, "ketangpai", result)
     connection_state = "connected" if has_ktp_token(username) else platform_sync.get(username, "ketangpai")["connection_state"]
@@ -1659,6 +1698,7 @@ def api_tjoj_todos():
         items_key="items",
         expire_hidden=lambda expired_ids: delete_tjoj_expired_hidden(username, expired_ids),
         now=datetime.now(CST),
+        completed_retention_days=dashboard_preferences.completed_retention_days(username),
     )
     result = attach_subtasks(username, "tongjioj", result)
     connection_state = "connected" if has_tjoj_credentials(username) else platform_sync.get(username, "tongjioj")["connection_state"]
@@ -1736,7 +1776,12 @@ def api_zhihuishu_todos():
         "fetched_at": cache["fetched_at"],
         "status": status,
     }
-    result = build_platform_todos_response(result, state, now=datetime.now(CST))
+    result = build_platform_todos_response(
+        result,
+        state,
+        now=datetime.now(CST),
+        completed_retention_days=dashboard_preferences.completed_retention_days(username),
+    )
     result = attach_subtasks(username, "zhihuishu", result)
     state_name = "connected" if status.get("session") == "active" else platform_sync.get(username, "zhihuishu")["connection_state"]
     return jsonify(_attach_sync(result, "zhihuishu", connection_state=state_name))

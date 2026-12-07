@@ -59,11 +59,11 @@ canvas-dashboard/
   - 生产 Session 必须校验不可变 `account_id` 与 `session_version`；永久删除必须经 `auth.delete_account()`，并保留不参与常规备份的删除账本以防旧备份复活账户。
 - **统一待办状态**：
   - 平台缓存不得被本地完成、隐藏、标红、删除或标题/截止时间覆盖直接改写；统一通过各平台 `PlatformStateStore` 状态文件叠加，并允许恢复上游显示值。
-  - 已完成任务集中显示在「已完成」区，可撤销；设为「暂缓（`snoozed`，需指定 `snooze_until`）」或「搁置（`someday`）」的事项折叠进首页「暂缓与搁置」桶且不计入活跃待办统计，到达 `snooze_until` 当日自动唤醒回到常规清单。平台作业的 `tracking_state`、`snooze_until` 与 `last_reviewed_at` 同样持久化于 `PlatformStateStore` 的 `tracking` 字段。平台完成时从本地缓存保存最小快照，以便上游列表移除后仍能查看并撤销完成。平台缓存与本地状态继续分离。
+  - 已完成任务集中显示在「已完成」区，可撤销；支持按完成时间自动清理（偏好设置 `completed_retention_days`，支持 `3`/`7`/`14`/`30` 天或 `0` 关闭，默认 `7` 天）及「已完成」标题栏右侧「清空已完成」手动清理（`POST /api/todos/completed/clear`）。普通自定义待办超期或清空后永久删除并记入 `agent_ledger`；主线步骤、重复待办及 6 平台作业仅标记首页隐藏（`completed_archived`）而不删除源记录或完成状态，从而保留长期主线进度与抽屉历史、防止重复或平台作业重新标为未完成，重新打开或再次完成时恢复显示。设为「暂缓（`snoozed`，需指定 `snooze_until`）」或「搁置（`someday`）」的事项折叠进首页「暂缓与搁置」桶且不计入活跃待办统计，到达 `snooze_until` 当日自动唤醒回到常规清单。平台作业的 `tracking_state`、`snooze_until` 与 `last_reviewed_at` 同样持久化于 `PlatformStateStore` 的 `tracking` 字段。平台完成时从本地缓存保存最小快照，以便上游列表移除后仍能查看并撤销完成。平台缓存与本地状态继续分离。
   - 精确截止按实际时间、纯日期按上海当日结束判断逾期。待办清单依次展示逾期、今天（含手动星标）、近三天、以后、无日期、暂缓与搁置及已完成。
 - **自定义标签 (`tag_store.py`)**：
-  - 存储位于 `data/users/<username>/custom_tags.json`，采用锁 + 原子写；按 NFKC 折叠键保证名称唯一，支持 8 种预设色板（`slate` / `blue` / `indigo` / `emerald` / `amber` / `rose` / `violet` / `teal`）。
-  - 关联 `custom_todos.json` 与 `recurring_todos.json` 的 `tag_id`；删除标签时自动清理关联引用，并通过 `agent_ledger` 记录标签变更。
+  - 存储位于 `data/users/<username>/custom_tags.json`，采用锁 + 原子写；按 NFKC 折叠键保证名称唯一，支持 10 种深浅主题适配色板（`slate` / `blue` / `indigo` / `emerald` / `amber` / `rose` / `violet` / `teal` / `orange` / `pink`），未指定颜色时自动轮换分配最少使用的色板。
+  - 关联 `custom_todos.json` 与 `recurring_todos.json` 的 `tag_id`；删除标签时自动清理关联引用，并通过 `agent_ledger` 记录标签变更。前端将来源芯片、自定义标签芯片与「＋ 标签」入口统一收拢在同一行筛选栏内（单选互斥、再点收回），「自定义」仅统计并筛选未贴标签的手动待办使各胶囊计数之和与「全部」一致；支持输入框 `#标签` 实时联想与筛选态自动归类，点击「＋ 标签」、激活标签编辑按钮/右键、任务行标签胶囊与事项详情页均使用一致的纯色圆点可视化选色与轻量管理交互。
   - 普通 HTTP 平台通过 `http_sync.py` 共用全站有界预算（默认 6 个执行任务、96 个运行及排队任务；`remote_operations.py` 任务表上限 `REMOTE_OPERATIONS_MAX_TASKS=192`），按账户、平台及任务类型去重；读取缓存后提交后台刷新。账户锁仅覆盖身份变更和最终关键写入，不覆盖整段读取或网络操作。
 - **外部作业子任务 (`external_subtasks.py`)**：
   - 存储位于 `data/users/<username>/external_subtasks.json`，以 `source:item_id` 为稳定键，采用锁 + 原子写。

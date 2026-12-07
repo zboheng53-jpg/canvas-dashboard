@@ -149,3 +149,20 @@ def test_tag_api_projections_user_isolation_and_delete_cleanup(client_env, monke
     assert any(e[:3] == ("alice", "tag", "deleted") and e[4] == "web" for e in events)
     assert any(e[:3] == ("alice", "custom_todo", "created") and e[4] == "web" for e in events)
     assert any(e[:3] == ("alice", "recurring_todo", "created") and e[4] == "web" for e in events)
+
+
+def test_auto_distinct_color_selection_when_color_omitted(client_env):
+    _alice, _bob, _h = client_env
+    t1 = tag_store.create_tag("alice", "科研")
+    t2 = tag_store.create_tag("alice", "英语")
+    t3 = tag_store.create_tag("alice", "实验")
+    assert len({t1["color"], t2["color"], t3["color"]}) == 3
+    reused = tag_store.get_or_create_tag("alice", "英语")
+    assert reused["color"] == t2["color"]
+    t4 = tag_store.get_or_create_tag("alice", "社团")
+    assert t4["color"] not in {t1["color"], t2["color"], t3["color"]}
+    # Extended curated palette colors (orange / pink) are accepted
+    t5 = tag_store.create_tag("alice", "健身", "orange")
+    t6 = tag_store.create_tag("alice", "阅读", "pink")
+    assert t5["color"] == "orange"
+    assert t6["color"] == "pink"

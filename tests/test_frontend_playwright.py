@@ -538,13 +538,23 @@ def test_frontend_source_filters_and_focus_views(live_app, browser):
     expect(page.locator("#todo-source-select option[value='all']")).to_have_text("全部 (1)")
     expect(page.locator("#todo-source-select option[value='canvas']")).to_have_text("Canvas (1)")
     expect(page.locator(".todo-group-heading").first).to_contain_text("以后")
-    page.fill("#new-todo-input", "Tag grouping task #automation")
+    page.fill("#new-todo-input", "Untagged custom task")
     page.fill("#new-todo-due", "2026-07-12")
     page.click("#add-todo-form button")
     expect(page.locator(".todo-group-heading").filter(has_text="近三天")).to_be_visible()
-    page.select_option("#todo-source-select", "custom")
+    page.fill("#new-todo-input", "Tag grouping task #automation")
+    page.fill("#new-todo-due", "2026-07-12")
+    page.click("#add-todo-form button")
+    expect(page.locator("#todo-source-filters .todo-tag-chip", has_text="automation")).to_be_visible()
+    expect(page.locator('[data-todo-source="all"]')).to_have_text("全部 3")
     expect(page.locator('[data-todo-source="custom"]')).to_have_text("自定义 1")
+    page.select_option("#todo-source-select", "custom")
+    expect(page.locator(".todo-row").filter(has_text="Untagged custom task")).to_be_visible()
+    expect(page.locator(".todo-row").filter(has_text="Tag grouping task")).to_have_count(0)
+    expect(page.locator(".todo-row").filter(has_text="Canvas seeded")).to_have_count(0)
+    page.locator("#todo-source-filters .todo-tag-chip", has_text="automation").click()
     expect(page.locator(".todo-row").filter(has_text="Tag grouping task")).to_be_visible()
+    expect(page.locator(".todo-row").filter(has_text="Untagged custom task")).to_have_count(0)
     expect(page.locator(".todo-row").filter(has_text="Canvas seeded")).to_have_count(0)
 
     page.evaluate("switchDashboardView('overview')")
@@ -1306,7 +1316,7 @@ def test_frontend_custom_todos_subtasks_platform_cards_without_ocr(live_app, bro
     page.click("#add-todo-form button")
     custom_item = page.locator(".todo-row-wrap").filter(has_text="Frontend task")
     expect(custom_item).to_be_visible()
-    expect(custom_item.locator(".item-source-badge")).to_have_text("\u81ea\u5b9a\u4e49")
+    expect(custom_item.locator(".item-source-badge")).to_have_text("lab")
     # 设计稿：首个标签并入副标题元信息行（替代旧 label-badge 列）
     expect(custom_item.locator(".biz-todo__meta")).to_contain_text("lab")
     expect(custom_item.locator(".subtask-toggle")).to_have_text("\u25b8")
@@ -2229,10 +2239,11 @@ def test_frontend_shared_contract_tags_tracks_tomorrow_deferred_and_agent_tiers(
 
     page.evaluate("refreshWorkspaceSurfaces()")
 
-    # 1. Custom tags pill & tag strip filter
+    # 1. Custom tags pill & unified single-row tag chip filter
     tagged_row = page.locator(".todo-row", has_text="阅读论文笔记")
     expect(tagged_row.locator('.ui-source-tag--tagged[data-tag-color="emerald"]')).to_have_text("科研")
-    expect(page.locator("#todo-tag-filters")).to_contain_text("科研")
+    expect(page.locator("#todo-tag-filters")).to_have_count(0)
+    expect(page.locator("#todo-source-filters .todo-tag-chip")).to_contain_text("科研")
     # Undated non-highlighted track step stays out of left nodate bucket
     expect(page.locator("#todo-list .todo-row", has_text="搭建实验环境")).to_have_count(0)
 
@@ -2244,11 +2255,12 @@ def test_frontend_shared_contract_tags_tracks_tomorrow_deferred_and_agent_tiers(
     deferred_group.locator(".todo-group-heading").click()
     expect(deferred_group).to_contain_text("暂缓的设备采购")
 
-    # 3. Action detail dialog controls: tag_id, track_id, tracking_state
+    # 3. Action detail dialog controls: visual tag picker, track_id, tracking_state
     tagged_row.locator(".btn-detail").click()
     detail_dialog = page.locator("#action-detail-dialog")
     expect(detail_dialog).to_be_visible()
-    expect(detail_dialog.locator('select[name="tag_id"]')).to_be_visible()
+    expect(detail_dialog.locator("[data-action-tag-picker]")).to_be_visible()
+    expect(detail_dialog.locator('[data-action-tag-picker] .action-tag-chip.is-active')).to_contain_text("科研")
     expect(detail_dialog.locator('select[name="track_id"]')).to_be_visible()
     detail_dialog.locator('select[name="tracking_state"]').select_option("snoozed")
     expect(detail_dialog.locator('input[name="snooze_until"]')).to_be_visible()

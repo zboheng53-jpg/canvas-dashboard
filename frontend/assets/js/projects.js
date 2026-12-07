@@ -229,7 +229,7 @@ function renderProjectOverview(data, isLegacy = false) {
                       <div class="track-step-row" data-step-id="${pEscape(step.id)}">
                         <input type="checkbox" class="ui-checkbox track-step-checkbox" aria-label="完成步骤：${pEscape(step.title)}" onchange='toggleTrackStepDone(${track.id}, ${stepIdArg}, this.checked, ${stepRefArg}, ${stepTitleArg})'>
                         <button type="button" class="ui-button ui-button--text ui-button--start track-step-title-btn" onclick='openTrackStepDetail(${stepRefArg}, ${track.id}, ${stepIdArg})'>${pEscape(step.title)}</button>
-                        <button type="button" class="ui-button ui-button--text ui-button--sm track-step-schedule-btn" title="排进日程" aria-label="排进日程：${pEscape(step.title)}" onclick='scheduleTrackStep(${stepTitleArg})'>排进日程</button>
+                        <button type="button" class="ui-button ui-button--text ui-button--sm track-step-schedule-btn" title="排进日程" aria-label="排进日程：${pEscape(step.title)}" onclick='scheduleTrackStep(${stepTitleArg}, ${track.id}, ${stepIdArg}, ${JSON.stringify(step.due_date || "")}, ${Boolean(step.highlighted)})'>排进日程</button>
                       </div>`;
                   }).join("")}
                 </div>` : `<p class="track-rail-no-steps">暂无待办步骤，点击右上角 ＋ 添加下一步</p>`}
@@ -439,7 +439,7 @@ function renderTrackDrawer() {
             ${step.due_date ? `<span class="track-drawer-step-due">${pEscape(step.due_date)}</span>` : ""}
             <div class="track-drawer-step-actions">
               ${isActive ? `
-                <button type="button" class="ui-button ui-button--text ui-button--sm" onclick='scheduleTrackStep(${stepTitleArg})' title="排进日程">排进日程</button>
+                <button type="button" class="ui-button ui-button--text ui-button--sm" onclick='scheduleTrackStep(${stepTitleArg}, ${selected.id}, ${stepIdArg}, ${JSON.stringify(step.due_date || "")}, ${Boolean(step.highlighted)})' title="排进日程">排进日程</button>
                 <button type="button" class="ui-icon-button" ${index === 0 ? "disabled" : ""} onclick='moveTrackStep(${selected.id}, ${stepIdArg}, -1)' title="上移" aria-label="上移 ${pEscape(step.title)}">↑</button>
                 <button type="button" class="ui-icon-button" ${index === pendingSteps.length - 1 ? "disabled" : ""} onclick='moveTrackStep(${selected.id}, ${stepIdArg}, 1)' title="下移" aria-label="下移 ${pEscape(step.title)}">↓</button>
                 <button type="button" class="ui-icon-button ui-icon-button--danger" onclick='deleteTrackStep(${selected.id}, ${stepIdArg}, ${stepTitleArg}, ${stepRefArg})' title="删除步骤" aria-label="删除步骤 ${pEscape(step.title)}">×</button>
@@ -571,9 +571,12 @@ async function refreshProjectSurfaces({ silentStatus = true } = {}) {
 }
 window.refreshProjectSurfaces = refreshProjectSurfaces;
 
-function scheduleTrackStep(title) {
+function scheduleTrackStep(title, trackId = null, stepId = null, stepDueDate = "", stepHighlighted = false) {
   if (typeof openScheduleItemModal === "function") {
-    openScheduleItemModal("one-off", null, { date: getTracksTodayISO(), title });
+    const trackStep = (trackId != null && stepId != null)
+      ? { trackId, stepId, dueDate: stepDueDate || null, highlighted: Boolean(stepHighlighted) }
+      : null;
+    openScheduleItemModal("one-off", null, { date: getTracksTodayISO(), title, trackStep });
   }
 }
 window.scheduleTrackStep = scheduleTrackStep;

@@ -1888,6 +1888,556 @@ button.mobile-attention-banner:focus-visible {
   max-width: 640px;
 }
 
+.todo-group-clear-btn {
+  flex-shrink: 0;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-secondary);
+  padding: 2px var(--space-2);
+}
+
+.todo-group-clear-btn:hover,
+.todo-group-clear-btn:focus-visible {
+  color: var(--color-danger);
+}
+
+.todo-composer-tag-context {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) 18px;
+  border-bottom: var(--border-width) solid var(--color-border);
+  background: var(--color-surface-subtle);
+  font-size: var(--font-size-label);
+  color: var(--color-text-secondary);
+}
+
+.todo-composer-tag-context.hidden {
+  display: none;
+}
+
+.todo-composer-tag-skip {
+  padding: 0 var(--space-1);
+  min-height: auto;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-control);
+  line-height: 1;
+}
+
+.todo-composer-tag-skip:hover,
+.todo-composer-tag-skip:focus-visible {
+  color: var(--color-text-primary);
+}
+
+.todo-filter-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--color-border-strong);
+  margin: 0 2px;
+  flex-shrink: 0;
+  align-self: center;
+}
+
+.todo-tag-add-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 10px;
+  border: var(--border-width) dashed var(--color-border-strong);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-label);
+  font-weight: 500;
+  line-height: 1;
+  flex-shrink: 0;
+  transition: border-color var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard), background-color var(--duration-fast) var(--ease-standard);
+}
+
+.todo-tag-add-btn:hover,
+.todo-tag-add-btn:focus-visible,
+.todo-tag-add-btn[aria-expanded="true"] {
+  border-style: solid;
+  border-color: var(--color-action-border);
+  background: var(--color-action-soft);
+  color: var(--color-action);
+}
+
+.todo-tag-active-edit {
+  width: 26px;
+  height: 26px;
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0;
+  border-radius: 999px;
+  color: var(--color-text-secondary);
+  background: var(--color-surface-subtle);
+  border: var(--border-width) solid var(--color-border);
+  flex-shrink: 0;
+  margin-left: -2px;
+  transition: color var(--duration-fast) var(--ease-standard), background-color var(--duration-fast) var(--ease-standard), border-color var(--duration-fast) var(--ease-standard);
+}
+
+.todo-tag-active-edit:hover,
+.todo-tag-active-edit:focus-visible,
+.todo-tag-active-edit[aria-expanded="true"] {
+  color: var(--color-action);
+  border-color: var(--color-action-border);
+  background: var(--color-action-soft);
+}
+
+.todo-tag-popover {
+  position: fixed;
+  z-index: 1200;
+  width: min(304px, calc(100vw - 16px));
+  max-height: min(440px, calc(100vh - 16px));
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  background: var(--color-surface);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-dialog, var(--shadow-card));
+}
+
+.todo-tag-popover-create-box,
+.todo-tag-popover-quickcreate {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.todo-tag-popover-quickcreate {
+  padding: var(--space-2);
+  border-radius: var(--radius-control);
+  background: var(--color-surface-subtle);
+  border: var(--border-width) solid var(--color-border);
+}
+
+.todo-tag-preview-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-height: 24px;
+}
+
+.todo-tag-preview-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 190px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: var(--custom-tag-bg);
+  color: var(--custom-tag-fg);
+  border: var(--border-width) solid var(--custom-tag-border);
+  font-size: var(--font-size-label);
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.todo-tag-preview-pill-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.todo-tag-preview-hint {
+  font-size: var(--font-size-help);
+  color: var(--color-text-muted);
+}
+
+.todo-tag-preview-hint.is-warning {
+  color: var(--color-warning);
+}
+
+.todo-tag-create-input-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.todo-tag-popover-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 32px;
+  height: 32px;
+  font-size: var(--font-size-control);
+}
+
+.todo-tag-create-submit {
+  flex-shrink: 0;
+  min-height: 32px;
+  height: 32px;
+  padding: 0 12px;
+  font-size: var(--font-size-control-sm);
+}
+
+.todo-tag-popover-error {
+  margin: 0;
+  font-size: var(--font-size-label);
+  color: var(--color-danger);
+}
+
+.todo-tag-popover-error:empty {
+  display: none;
+}
+
+.todo-tag-popover-section-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: var(--space-2);
+  border-top: var(--border-width) solid var(--color-border);
+  font-size: var(--font-size-help);
+  color: var(--color-text-muted);
+}
+
+.todo-tag-popover-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-y: auto;
+  max-height: 240px;
+}
+
+.todo-tag-popover-create {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: 32px;
+  padding: 5px var(--space-2);
+  border-radius: var(--radius-control);
+  background: var(--color-action-soft);
+  border: var(--border-width) solid var(--color-action-border);
+  color: var(--color-action);
+  font-size: var(--font-size-control-sm);
+  font-weight: 500;
+  text-align: left;
+}
+
+.todo-tag-popover-create:hover {
+  background: var(--color-action-soft-hover);
+}
+
+.todo-tag-popover-empty {
+  padding: var(--space-2);
+  font-size: var(--font-size-label);
+  color: var(--color-text-muted);
+  text-align: center;
+}
+
+.todo-tag-popover-entry {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.todo-tag-popover-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  border-radius: var(--radius-control);
+  transition: background-color var(--duration-fast) var(--ease-standard);
+}
+
+.todo-tag-popover-item:hover,
+.todo-tag-popover-item.is-selected {
+  background: var(--color-surface-subtle);
+}
+
+.todo-tag-popover-pick {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 6px var(--space-2);
+  border: 0;
+  background: transparent;
+  color: var(--color-text-primary);
+  font-size: var(--font-size-control);
+  text-align: left;
+  cursor: pointer;
+}
+
+.todo-tag-popover-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.todo-tag-popover-count {
+  font-size: var(--font-size-help);
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.todo-tag-popover-check {
+  color: var(--color-action);
+  font-weight: 600;
+}
+
+.todo-tag-popover-more {
+  width: 26px;
+  height: 26px;
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0;
+  color: var(--color-text-muted);
+  flex-shrink: 0;
+}
+
+.todo-tag-popover-more:hover,
+.todo-tag-popover-more:focus-visible,
+.todo-tag-popover-entry.is-editing .todo-tag-popover-more {
+  color: var(--color-action);
+  background: var(--color-action-soft);
+}
+
+.todo-tag-popover-edit {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  margin: 2px 0 var(--space-1);
+  background: var(--color-surface-subtle);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-control);
+}
+
+.todo-tag-popover-edit-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.todo-tag-popover-rename {
+  flex: 1;
+  min-width: 0;
+  min-height: 30px;
+  height: 30px;
+  font-size: var(--font-size-control-sm);
+}
+
+.todo-tag-popover-save {
+  flex-shrink: 0;
+  min-height: 30px;
+  height: 30px;
+  padding: 0 10px;
+  font-size: var(--font-size-label);
+}
+
+.todo-tag-swatch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 3px 2px;
+}
+
+.todo-tag-swatch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  min-width: 20px;
+  min-height: 20px;
+  border-radius: 50%;
+  border: 0;
+  padding: 0;
+  background: var(--custom-tag-dot, var(--custom-tag-fg));
+  color: var(--color-on-strong);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: transform var(--duration-fast) var(--ease-standard), box-shadow var(--duration-fast) var(--ease-standard);
+}
+
+.todo-tag-swatch:hover {
+  transform: scale(1.16);
+}
+
+.todo-tag-swatch:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--color-surface), 0 0 0 4px var(--color-focus-outline);
+}
+
+.todo-tag-swatch.is-active {
+  transform: scale(1.08);
+  box-shadow: 0 0 0 2px var(--color-surface), 0 0 0 4px var(--custom-tag-dot, var(--custom-tag-fg));
+}
+
+.todo-tag-swatch svg {
+  width: 11px;
+  height: 11px;
+  pointer-events: none;
+}
+
+.todo-tag-popover-edit-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-top: 2px;
+}
+
+.todo-tag-popover-delete {
+  padding: 2px var(--space-1);
+  min-height: auto;
+  font-size: var(--font-size-label);
+  color: var(--color-text-muted);
+}
+
+.todo-tag-popover-delete:hover,
+.todo-tag-popover-delete:focus-visible {
+  color: var(--color-danger);
+}
+
+.todo-tag-popover-back {
+  padding: 2px var(--space-1);
+  min-height: auto;
+  font-size: var(--font-size-label);
+  color: var(--color-text-secondary);
+}
+
+.todo-tag-popover-footer {
+  padding-top: var(--space-2);
+  border-top: var(--border-width) solid var(--color-border);
+  display: flex;
+  justify-content: flex-end;
+}
+
+.todo-tag-popover-footer.hidden {
+  display: none;
+}
+
+.todo-tag-popover-clear {
+  padding: 2px var(--space-2);
+  min-height: auto;
+  font-size: var(--font-size-label);
+  color: var(--color-text-secondary);
+}
+
+.todo-tag-popover-clear:hover,
+.todo-tag-popover-clear:focus-visible {
+  color: var(--color-danger);
+}
+
+/* Action Detail visual tag picker (same color language as filter bar & popover) */
+.action-tag-picker {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.action-tag-picker-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.action-tag-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: var(--border-width) solid var(--color-border);
+  background: var(--color-surface);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-label);
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color var(--duration-fast) var(--ease-standard), background-color var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard);
+}
+
+.action-tag-chip:hover {
+  border-color: var(--color-border-strong);
+  color: var(--color-text-primary);
+}
+
+.action-tag-chip.is-active {
+  border-color: var(--custom-tag-border, var(--color-action-border));
+  background: var(--custom-tag-bg, var(--color-action-soft));
+  color: var(--custom-tag-fg, var(--color-action));
+  font-weight: 600;
+}
+
+.action-tag-chip--add {
+  border-style: dashed;
+  color: var(--color-text-muted);
+}
+
+.action-tag-chip--add:hover,
+.action-tag-chip--add[aria-expanded="true"] {
+  border-style: solid;
+  border-color: var(--color-action-border);
+  background: var(--color-action-soft);
+  color: var(--color-action);
+}
+
+.action-tag-inline-create {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border-radius: var(--radius-control);
+  background: var(--color-surface-subtle);
+  border: var(--border-width) solid var(--color-border);
+}
+
+.action-tag-inline-create.hidden {
+  display: none;
+}
+
+.todo-hash-autocomplete {
+  position: fixed;
+  z-index: 1200;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--space-1);
+  background: var(--color-surface);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-dialog, var(--shadow-card));
+}
+
+.todo-hash-option {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  padding: 6px var(--space-2);
+  border: 0;
+  border-radius: var(--radius-row);
+  background: transparent;
+  color: var(--color-text-primary);
+  font-size: var(--font-size-control);
+  text-align: left;
+  cursor: pointer;
+}
+
+.todo-hash-option:hover,
+.todo-hash-option.is-active {
+  background: var(--color-action-soft);
+  color: var(--color-action);
+}
+
 @media (max-width: 768px) {
   .todo-row .subtask-toggle:not(.subtask-toggle-placeholder) {
     min-width: var(--control-height-md);

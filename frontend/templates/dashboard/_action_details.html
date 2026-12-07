@@ -16,25 +16,3 @@
   <input type="search" class="ui-control" id="action-search-input" aria-label="查找标题、详情或主线" placeholder="输入关键词查找待办、主线或日程…" autocomplete="off">
   <div class="action-search-list" id="action-search-list" role="listbox" aria-labelledby="action-search-title"></div>
 </dialog>
-<dialog class="action-dialog tag-manager-dialog" id="tag-manager-dialog" aria-labelledby="tag-manager-title">
-  <div class="action-dialog-head">
-    <h2 id="tag-manager-title">管理自定义标签</h2>
-    <button type="button" class="ui-icon-button" aria-label="关闭标签管理" onclick="closeTagManagerModal()">×</button>
-  </div>
-  <form id="tag-create-form" class="tag-create-form">
-    <input type="text" class="ui-control" id="tag-create-name" name="name" maxlength="24" required autocomplete="off" placeholder="输入新标签名（如：实验、社团、科研）" aria-label="新标签名称">
-    <select class="ui-control" id="tag-create-color" name="color" aria-label="标签颜色">
-      <option value="indigo">靛蓝</option>
-      <option value="blue">天蓝</option>
-      <option value="emerald">翠绿</option>
-      <option value="amber">琥珀</option>
-      <option value="rose">玫瑰</option>
-      <option value="violet">紫罗兰</option>
-      <option value="teal">青碧</option>
-      <option value="slate">石板灰</option>
-    </select>
-    <button type="submit" class="ui-button ui-button--primary">新建标签</button>
-  </form>
-  <p class="ui-error" id="tag-manager-error" role="alert"></p>
-  <div class="tag-manager-list" id="tag-manager-list"></div>
-</dialog>

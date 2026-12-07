@@ -10,8 +10,18 @@ from storage import locked_json_update, read_json_file
 import user_paths
 
 CST = timezone(timedelta(hours=8))
-ALLOWED_COLORS = ("slate", "blue", "indigo", "emerald", "amber", "rose", "violet", "teal")
+ALLOWED_COLORS = ("slate", "blue", "indigo", "emerald", "amber", "rose", "violet", "teal", "orange", "pink")
+AUTO_COLOR_ORDER = ("indigo", "emerald", "blue", "amber", "rose", "violet", "teal", "orange", "pink", "slate")
 DEFAULT_COLOR = "indigo"
+
+
+def _pick_next_color(existing_tags: list[dict]) -> str:
+    counts = {c: 0 for c in AUTO_COLOR_ORDER}
+    for tag in existing_tags:
+        c = tag.get("color")
+        if c in counts:
+            counts[c] += 1
+    return min(AUTO_COLOR_ORDER, key=lambda c: (counts[c], AUTO_COLOR_ORDER.index(c)))
 
 
 def _file(username: str):
@@ -129,9 +139,9 @@ def find_tag_by_name(username: str, name: str) -> dict | None:
     return None
 
 
-def create_tag(username: str, name: str, color: str | None = DEFAULT_COLOR, *, actor: str = "web") -> dict:
+def create_tag(username: str, name: str, color: str | None = None, *, actor: str = "web") -> dict:
     clean_name = validate_tag_name(name)
-    clean_color = validate_tag_color(color)
+    explicit_color = validate_tag_color(color) if color is not None else None
     target_key = normalize_tag_key(clean_name)
     created: dict = {}
 
@@ -146,7 +156,7 @@ def create_tag(username: str, name: str, color: str | None = DEFAULT_COLOR, *, a
         tag = {
             "id": tag_id,
             "name": clean_name,
-            "color": clean_color,
+            "color": explicit_color or _pick_next_color(store["tags"]),
             "sort_order": next_order,
             "created_at": now,
             "updated_at": now,
@@ -161,9 +171,9 @@ def create_tag(username: str, name: str, color: str | None = DEFAULT_COLOR, *, a
     return copy.deepcopy(created)
 
 
-def get_or_create_tag(username: str, name: str, color: str | None = DEFAULT_COLOR, *, actor: str = "web") -> dict:
+def get_or_create_tag(username: str, name: str, color: str | None = None, *, actor: str = "web") -> dict:
     clean_name = validate_tag_name(name)
-    clean_color = validate_tag_color(color)
+    explicit_color = validate_tag_color(color) if color is not None else None
     target_key = normalize_tag_key(clean_name)
     result: dict = {"tag": None, "created": False}
 
@@ -179,7 +189,7 @@ def get_or_create_tag(username: str, name: str, color: str | None = DEFAULT_COLO
         tag = {
             "id": tag_id,
             "name": clean_name,
-            "color": clean_color,
+            "color": explicit_color or _pick_next_color(store["tags"]),
             "sort_order": next_order,
             "created_at": now,
             "updated_at": now,

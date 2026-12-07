@@ -38,6 +38,22 @@ def _parse_due_datetime(raw: str | None) -> datetime | None:
         return None
 
 
+def is_completed_expired(raw_ts: str | None, retention_days: int | None, now: datetime | None = None) -> bool:
+    """Return True when a completion/fallback timestamp is older than retention_days."""
+    if retention_days is None or retention_days <= 0 or not raw_ts:
+        return False
+    dt = _parse_due_datetime(raw_ts)
+    if dt is None:
+        return False
+    if now is None:
+        now_cst = datetime.now(CST)
+    elif now.tzinfo is None:
+        now_cst = now.replace(tzinfo=CST)
+    else:
+        now_cst = now.astimezone(CST)
+    return dt < (now_cst - timedelta(days=retention_days))
+
+
 def _normalize_tracking_entry(raw_entry) -> dict | None:
     if not isinstance(raw_entry, dict):
         return None
@@ -77,6 +93,18 @@ def normalize_state(state: dict | None, id_type: Callable = str) -> dict:
         normalized["notes"] = raw["notes"]
     if raw.get("completed_items"):
         normalized["completed_items"] = raw["completed_items"]
+    if isinstance(raw.get("completed_at"), dict):
+        completed_at = {
+            str(item_id): ts.strip()
+            for item_id, ts in raw["completed_at"].items()
+            if isinstance(ts, str) and ts.strip()
+        }
+        if completed_at:
+            normalized["completed_at"] = completed_at
+    if raw.get("completed_archived"):
+        archived = list(dict.fromkeys(id_type(item) for item in raw["completed_archived"]))
+        if archived:
+            normalized["completed_archived"] = archived
     if raw.get("expired_deleted"):
         normalized["expired_deleted"] = [id_type(item) for item in raw["expired_deleted"]]
     if isinstance(raw.get("tracking"), dict):
@@ -115,6 +143,16 @@ class PlatformStateStore:
             if old.get("completed_items"):
                 completed_ids = {str(item_id) for item_id in normalized["completed"]}
                 normalized["completed_items"] = {key: value for key, value in old["completed_items"].items() if key in completed_ids}
+            active_done_ids = set(normalized["completed"]) | set(normalized["hidden"])
+            active_done_keys = {str(item_id) for item_id in active_done_ids}
+            if old.get("completed_at") and "completed_at" not in normalized:
+                kept_at = {k: v for k, v in old["completed_at"].items() if k in active_done_keys}
+                if kept_at:
+                    normalized["completed_at"] = kept_at
+            if old.get("completed_archived") and "completed_archived" not in normalized:
+                kept_archived = [item for item in old["completed_archived"] if item in active_done_ids]
+                if kept_archived:
+                    normalized["completed_archived"] = kept_archived
             return normalized
         return locked_json_update(self._state_path(username), DEFAULT_STATE.copy(), apply)
 
@@ -155,11 +193,25 @@ class PlatformStateStore:
                 if action == "hide":
                     state["completed"] = [existing for existing in state["completed"] if existing != item_id]
                     state.get("completed_items", {}).pop(str(item_id), None)
-            if action == "hide" and item_id not in state["hidden"]:
-                state["hidden"].append(item_id)
-                changed_meta["action"] = "hide"
+            if action == "hide":
+                if item_id not in state["hidden"]:
+                    state["hidden"].append(item_id)
+                    changed_meta["action"] = "hide"
+                state.setdefault("completed_at", {}).setdefault(str(item_id), datetime.now(CST).isoformat())
+                if state.get("completed_archived"):
+                    state["completed_archived"] = [x for x in state["completed_archived"] if x != item_id]
+                    if not state["completed_archived"]:
+                        state.pop("completed_archived", None)
             elif action == "unhide" and item_id in state["hidden"]:
                 state["hidden"] = [existing for existing in state["hidden"] if existing != item_id]
+                if state.get("completed_archived"):
+                    state["completed_archived"] = [x for x in state["completed_archived"] if x != item_id]
+                    if not state["completed_archived"]:
+                        state.pop("completed_archived", None)
+                if item_id not in state["completed"] and isinstance(state.get("completed_at"), dict):
+                    state["completed_at"].pop(str(item_id), None)
+                    if not state["completed_at"]:
+                        state.pop("completed_at", None)
                 changed_meta["action"] = "unhide"
             elif action == "highlight" and item_id not in state["highlighted"]:
                 state["highlighted"].append(item_id)
@@ -169,21 +221,49 @@ class PlatformStateStore:
                 state["deleted"].append(item_id)
                 state["hidden"] = [existing for existing in state["hidden"] if existing != item_id]
                 state["highlighted"] = [existing for existing in state["highlighted"] if existing != item_id]
+                if state.get("completed_archived"):
+                    state["completed_archived"] = [x for x in state["completed_archived"] if x != item_id]
+                    if not state["completed_archived"]:
+                        state.pop("completed_archived", None)
+                if isinstance(state.get("completed_at"), dict):
+                    state["completed_at"].pop(str(item_id), None)
+                    if not state["completed_at"]:
+                        state.pop("completed_at", None)
                 changed_meta["action"] = "delete"
             elif action == "undelete":
                 state["deleted"] = [existing for existing in state["deleted"] if existing != item_id]
             elif action == "complete":
+                now_iso = datetime.now(CST).isoformat()
                 if item_id not in state["completed"]:
                     state["completed"].append(item_id)
                     changed_meta["action"] = "complete"
+                state.setdefault("completed_at", {})[str(item_id)] = now_iso
+                if state.get("completed_archived"):
+                    state["completed_archived"] = [x for x in state["completed_archived"] if x != item_id]
+                    if not state["completed_archived"]:
+                        state.pop("completed_archived", None)
                 if snapshot:
-                    state.setdefault("completed_items", {}).setdefault(str(item_id), {
+                    snap = state.setdefault("completed_items", {}).setdefault(str(item_id), {
                         field: snapshot[field] for field in ("id", "title", "course", "due_ts", "due_str", "type", "url")
                         if field in snapshot
                     })
+                    if isinstance(snap, dict):
+                        snap["completed_at"] = now_iso
+                elif isinstance((state.get("completed_items") or {}).get(str(item_id)), dict):
+                    state["completed_items"][str(item_id)]["completed_at"] = now_iso
             elif action == "uncomplete" and item_id in state["completed"]:
                 state["completed"] = [existing for existing in state["completed"] if existing != item_id]
                 state.get("completed_items", {}).pop(str(item_id), None)
+                if not state.get("completed_items"):
+                    state.pop("completed_items", None)
+                if state.get("completed_archived"):
+                    state["completed_archived"] = [x for x in state["completed_archived"] if x != item_id]
+                    if not state["completed_archived"]:
+                        state.pop("completed_archived", None)
+                if item_id not in state["hidden"] and isinstance(state.get("completed_at"), dict):
+                    state["completed_at"].pop(str(item_id), None)
+                    if not state["completed_at"]:
+                        state.pop("completed_at", None)
                 changed_meta["action"] = "uncomplete"
             return state
 
@@ -310,6 +390,31 @@ class PlatformStateStore:
             return state
         return locked_json_update(self._state_path(username), DEFAULT_STATE.copy(), apply_update)
 
+    def archive_completed(self, username: str) -> int:
+        """Archive all completed/hidden items from homepage display without deleting state."""
+        path = self._state_path(username)
+        if not path.exists():
+            return 0
+        archived_count = {"value": 0}
+
+        def apply_update(raw_state):
+            state = normalize_state(raw_state, self._id_type)
+            deleted_set = set(state.get("deleted", []))
+            existing_archived = list(state.get("completed_archived") or [])
+            archived_set = set(existing_archived)
+            targets = [
+                item_id
+                for item_id in dict.fromkeys(state.get("completed", []) + state.get("hidden", []))
+                if item_id not in deleted_set and item_id not in archived_set
+            ]
+            archived_count["value"] = len(targets)
+            if targets:
+                state["completed_archived"] = [*existing_archived, *targets]
+            return state
+
+        locked_json_update(path, DEFAULT_STATE.copy(), apply_update)
+        return archived_count["value"]
+
     def delete_expired_hidden(self, username: str, expired_ids: list) -> dict:
         if not expired_ids:
             return self.load(username)
@@ -324,6 +429,31 @@ class PlatformStateStore:
             return state
 
         return locked_json_update(self._state_path(username), DEFAULT_STATE.copy(), apply_update)
+
+    def archive_completed(self, username: str) -> int:
+        """Archive all completed/hidden items from homepage display without deleting state."""
+        path = self._state_path(username)
+        if not path.exists():
+            return 0
+        archived_count = {"value": 0}
+
+        def apply_update(raw_state):
+            state = normalize_state(raw_state, self._id_type)
+            deleted_set = set(state.get("deleted", []))
+            existing_archived = list(state.get("completed_archived") or [])
+            archived_set = set(existing_archived)
+            targets = [
+                item_id
+                for item_id in dict.fromkeys(state.get("completed", []) + state.get("hidden", []))
+                if item_id not in deleted_set and item_id not in archived_set
+            ]
+            archived_count["value"] = len(targets)
+            if targets:
+                state["completed_archived"] = [*existing_archived, *targets]
+            return state
+
+        locked_json_update(path, DEFAULT_STATE.copy(), apply_update)
+        return archived_count["value"]
 
 
 def _auto_delete_expired_hidden(items: list[dict], state: dict, now: datetime) -> list:
@@ -370,6 +500,7 @@ def build_platform_todos_response(
     expire_hidden: Callable[[list], None] | None = None,
     now: datetime | None = None,
     auto_delete_expired_hidden: bool = False,
+    completed_retention_days: int | None = None,
 ) -> dict:
     response = dict(result)
     # Callers already loaded state through their typed store (Canvas/好课 use
@@ -389,7 +520,12 @@ def build_platform_todos_response(
 
     deleted = set(state["deleted"])
     completed = set(state["completed"])
+    hidden = set(state["hidden"])
+    archived = set(input_state.get("completed_archived") or [])
+    completed_at_map = input_state.get("completed_at") if isinstance(input_state.get("completed_at"), dict) else {}
+    completed_items_map = input_state.get("completed_items") if isinstance(input_state.get("completed_items"), dict) else {}
     tracking_map = input_state.get("tracking", {}) if isinstance(input_state.get("tracking"), dict) else {}
+    visible_items = []
     for item in items:
         override = state["overrides"].get(str(item.get("id")), {})
         if override:
@@ -409,15 +545,36 @@ def build_platform_todos_response(
                 pass
         elif "due_ts" in override:
             item["due_str"] = "—"
-        if item.get("id") in completed:
+        item_id = item.get("id")
+        is_completed_or_hidden = item_id in completed or item_id in hidden
+        if item_id in completed:
             item["done"] = True
             item["local_completed"] = True
-        track_entry = tracking_map.get(str(item.get("id")))
+        if is_completed_or_hidden:
+            snap_completed_at = (
+                completed_items_map.get(str(item_id), {}).get("completed_at")
+                if isinstance(completed_items_map.get(str(item_id)), dict)
+                else None
+            )
+            recorded_completed_at = completed_at_map.get(str(item_id)) or snap_completed_at
+            if recorded_completed_at:
+                item["completed_at"] = recorded_completed_at
+        track_entry = tracking_map.get(str(item_id))
         if isinstance(track_entry, dict):
             item["tracking_state"] = track_entry.get("tracking_state", "active")
             item["snooze_until"] = track_entry.get("snooze_until")
             item["last_reviewed_at"] = track_entry.get("last_reviewed_at")
-    response["data"] = [item for item in items if item.get("id") not in deleted]
+        if item_id in deleted:
+            continue
+        if is_completed_or_hidden:
+            if item_id in archived:
+                continue
+            if completed_retention_days is not None and completed_retention_days > 0 and now is not None:
+                effective_completed_ts = item.get("completed_at") or item.get("due_ts")
+                if is_completed_expired(effective_completed_ts, completed_retention_days, now):
+                    continue
+        visible_items.append(item)
+    response["data"] = visible_items
     response["hidden"] = state["hidden"]
     response["highlighted"] = state["highlighted"]
     response["deleted"] = state["deleted"]

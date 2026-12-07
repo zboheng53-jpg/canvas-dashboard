@@ -125,6 +125,19 @@
     let scheduleHasRendered = false;
     let scheduleEditingKind = null;
     let scheduleEditingItem = null;
+    let schedulePendingTrackStep = null;
+
+    function scheduleHorizonISO(baseISO, days = 3) {
+      const base = new Date(`${baseISO}T00:00:00+08:00`);
+      if (Number.isNaN(base.getTime())) return baseISO;
+      const target = new Date(base.getTime() + days * 86400000);
+      return new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Shanghai',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).format(target);
+    }
     let scheduleNowTimer = null;
     let scheduleResizeFrame = null;
 
@@ -584,6 +597,7 @@
       showScheduleFormError('');
       scheduleEditingKind = item ? (defaultKind === 'recurring' || item.kind === 'recurring' ? 'recurring' : 'one-off') : null;
       scheduleEditingItem = item;
+      schedulePendingTrackStep = (!item && presets?.trackStep) ? presets.trackStep : null;
       const todayISO = scheduleTodayISO();
       const kind = scheduleEditingKind || defaultKind || 'one-off';
       document.getElementById('schedule-form-id').value = item?.id || '';
@@ -614,6 +628,7 @@
     }
 
     function closeScheduleItemModal() {
+      schedulePendingTrackStep = null;
       closeScheduleModalBackdrop('schedule-item-modal');
     }
 
@@ -666,6 +681,42 @@
       const submitBtn = form.querySelector('button[type="submit"]');
       const runSave = async () => {
         await saveScheduleItem(kind, scheduleEditingItem?.id || null, payload);
+        if (schedulePendingTrackStep) {
+          const pendingStep = schedulePendingTrackStep;
+          schedulePendingTrackStep = null;
+          const scheduledDate = kind === 'recurring' ? payload.start_date : payload.date;
+          const todayISO = scheduleTodayISO();
+          const horizonISO = scheduleHorizonISO(todayISO, 3);
+          const patch = {};
+          if (!pendingStep.dueDate && scheduledDate) {
+            patch.due_date = scheduledDate;
+          } else if (
+            pendingStep.dueDate &&
+            pendingStep.dueDate > horizonISO &&
+            scheduledDate &&
+            scheduledDate <= horizonISO &&
+            !pendingStep.highlighted
+          ) {
+            patch.highlighted = true;
+          }
+          let syncedTodo = false;
+          if (Object.keys(patch).length > 0) {
+            try {
+              const syncResp = await fetch(`/api/projects/${pendingStep.trackId}/tasks/${pendingStep.stepId}`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(patch),
+              });
+              syncedTodo = syncResp.ok;
+            } catch (_) {
+              syncedTodo = false;
+            }
+          }
+          if (typeof refreshProjectSurfaces === 'function') {
+            await refreshProjectSurfaces({ silentStatus: true });
+          }
+          window.uiToast?.show?.(syncedTodo ? '已排进日程，并同步到待办清单' : '已排进日程', { tone: 'success' });
+        }
         if (typeof notifyCrossTabChange === 'function') notifyCrossTabChange('schedule');
         closeScheduleItemModal();
       };

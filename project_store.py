@@ -420,6 +420,7 @@ def _step_view(todo: dict, track_name: str = "", tags_by_id: dict[int, dict] | N
         "created_at": todo.get("created_at"),
         "updated_at": todo.get("updated_at"),
         "completed_at": todo.get("completed_at"),
+        "completed_archived": bool(todo.get("completed_archived", False)),
     }
     if todo.get("original_name"):
         view["original_name"] = todo["original_name"]
@@ -778,6 +779,7 @@ def update_task(username: str, project_id: int, task_id: int, changes: dict, *, 
             was_done = bool(target.get("done"))
             target["done"] = bool(changes["done"])
             target["completed_at"] = now if target["done"] else None
+            target.pop("completed_archived", None)
             if target["done"] and not was_done:
                 became_done["value"] = True
         apply_tracking_fields(target, changes, now)
@@ -1057,17 +1059,46 @@ def _track_items(username: str, *, include_completed: bool = False) -> list[dict
                 "snooze_until": step.get("snooze_until"),
                 "last_reviewed_at": step.get("last_reviewed_at"),
                 "is_deferred": step.get("is_deferred", False),
+                "created_at": step.get("created_at"),
                 "updated_at": step["updated_at"],
+                "completed_at": step.get("completed_at"),
+                "completed_archived": bool(step.get("completed_archived", False)),
                 "uid": uid,
             })
     return items
 
 
-def todo_items(username: str, today: date | None = None, *, include_completed: bool = False) -> list[dict]:
+def todo_items(
+    username: str,
+    today: date | None = None,
+    *,
+    include_completed: bool = False,
+    completed_retention_days: int | None = None,
+    exclude_archived: bool = False,
+) -> list[dict]:
+    from platform_state import is_completed_expired
+
     target = today or datetime.now(CST).date()
+    now_ref = (
+        datetime.combine(today, datetime.max.time().replace(microsecond=0), tzinfo=CST)
+        if today is not None
+        else datetime.now(CST)
+    )
     horizon = (target + timedelta(days=3)).isoformat()
     result = []
     for item in _track_items(username, include_completed=include_completed):
+        if item["done"]:
+            if exclude_archived and item.get("completed_archived"):
+                continue
+            if completed_retention_days is not None and completed_retention_days > 0:
+                ts = (
+                    item.get("completed_at")
+                    or item.get("updated_at")
+                    or item.get("due_date")
+                    or item.get("created_at")
+                )
+                if is_completed_expired(ts, completed_retention_days, now_ref):
+                    continue
         due = item["due_date"]
         if item["done"] or item["flagged"] or (due and due <= horizon):
             ref = item.get("action_ref") or f"project_due:{item['project_id']}"

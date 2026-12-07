@@ -287,6 +287,7 @@ def complete_occurrence(username, series_id, orig_due_date, done, *, actor="web"
                 occ["status"] = "pending"
                 occ["completed_at"] = None
                 occ["skipped_at"] = None
+            occ.pop("completed_archived", None)
             occ["updated_at"] = _now_iso()
             s["updated_at"] = occ["updated_at"]
             updated.update({"series": s, "occurrence": occ})
@@ -512,19 +513,64 @@ def get_homepage_item_for_series(series, today):
     return None
 
 
-def get_homepage_items(username, today=None, *, include_completed=False):
+def archive_completed_occurrences(username: str) -> int:
+    """Archive completed recurring occurrences from homepage display without deleting status."""
+    path = _store_file(username)
+    if not path.exists():
+        return 0
+    archived_count = {"value": 0}
+
+    def update(store):
+        for s in store.get("series", []):
+            if s.get("deleted_at"):
+                continue
+            for meta in (s.get("occurrences") or {}).values():
+                if isinstance(meta, dict) and meta.get("status") == "completed" and not meta.get("completed_archived"):
+                    meta["completed_archived"] = True
+                    archived_count["value"] += 1
+        return store
+
+    locked_json_update(path, _empty_store(), update)
+    return archived_count["value"]
+
+
+def get_homepage_items(
+    username,
+    today=None,
+    *,
+    include_completed=False,
+    completed_retention_days: int | None = None,
+    exclude_archived: bool = False,
+):
     """Read at most one pending occurrence per series and optional completed history."""
-    if today is None:
-        today = datetime.now(CST).date()
+    from platform_state import is_completed_expired
+
+    target_today = today or datetime.now(CST).date()
+    now_ref = (
+        datetime.combine(today, datetime.max.time().replace(microsecond=0), tzinfo=CST)
+        if today is not None
+        else datetime.now(CST)
+    )
     store = load_store(username)
     items = []
     for s in store.get("series", []):
-        item = get_homepage_item_for_series(s, today)
+        item = get_homepage_item_for_series(s, target_today)
         if item:
             items.append(item)
         if include_completed and not s.get("deleted_at"):
             for original, meta in s.get("occurrences", {}).items():
                 if meta.get("status") == "completed":
+                    if exclude_archived and meta.get("completed_archived"):
+                        continue
+                    if completed_retention_days is not None and completed_retention_days > 0:
+                        ts = (
+                            meta.get("completed_at")
+                            or meta.get("updated_at")
+                            or meta.get("due_date")
+                            or original
+                        )
+                        if is_completed_expired(ts, completed_retention_days, now_ref):
+                            continue
                     items.append(_occurrence_view(s, original))
     return items
 
