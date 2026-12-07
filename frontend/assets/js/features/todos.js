@@ -173,48 +173,111 @@
     }
 
     const CUSTOM_TAG_COLORS = [
-      { key: 'indigo', label: '靛蓝' },
-      { key: 'blue', label: '天蓝' },
-      { key: 'emerald', label: '翠绿' },
+      { key: 'rose', label: '玫红' },
+      { key: 'orange', label: '暖橙' },
       { key: 'amber', label: '琥珀' },
-      { key: 'rose', label: '玫瑰' },
-      { key: 'violet', label: '紫罗兰' },
+      { key: 'emerald', label: '翠绿' },
       { key: 'teal', label: '青碧' },
+      { key: 'blue', label: '天蓝' },
+      { key: 'indigo', label: '靛蓝' },
+      { key: 'violet', label: '紫罗兰' },
+      { key: 'pink', label: '樱粉' },
       { key: 'slate', label: '石板灰' },
     ];
+    const AUTO_TAG_COLOR_ORDER = ['indigo', 'emerald', 'blue', 'amber', 'rose', 'violet', 'teal', 'orange', 'pink', 'slate'];
+    const TAG_EDIT_SVG = '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L5.6 12.6 2.5 13.5l.9-3.1 7.9-7.7Z"></path></svg>';
+    const TAG_CHECK_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5 6.5 11.5 12.5 5"></path></svg>';
     let customTags = [];
     let todoTagFilter = null;
-    let tagManagerOpener = null;
+    let skipAutoComposerTag = false;
+    let activeTagPopover = null;
+    window.CUSTOM_TAG_COLORS = CUSTOM_TAG_COLORS;
+
+    function normalizeTagNameKey(name) {
+      return String(name || '').normalize('NFKC').trim().toLowerCase();
+    }
 
     function getCustomTagById(tagId) {
       if (tagId === null || tagId === undefined || tagId === '') return null;
       return customTags.find((tag) => Number(tag.id) === Number(tagId)) || null;
     }
 
-    function syncTodoTagSelects() {
-      const selectEl = document.getElementById('new-todo-tag');
-      if (!selectEl) return;
-      const prev = selectEl.value;
-      selectEl.replaceChildren();
-      const noneOpt = document.createElement('option');
-      noneOpt.value = '';
-      noneOpt.textContent = '无标签';
-      selectEl.append(noneOpt);
-      customTags.forEach((tag) => {
-        const opt = document.createElement('option');
-        opt.value = String(tag.id);
-        opt.textContent = tag.name;
-        selectEl.append(opt);
+    function findCustomTagByName(name) {
+      const key = normalizeTagNameKey(name);
+      if (!key) return null;
+      return customTags.find((tag) => normalizeTagNameKey(tag.name) === key) || null;
+    }
+
+    function pickNextAutoTagColor() {
+      const counts = Object.fromEntries(AUTO_TAG_COLOR_ORDER.map((c) => [c, 0]));
+      customTags.forEach((t) => {
+        if (counts[t.color] !== undefined) counts[t.color] += 1;
       });
-      const createOpt = document.createElement('option');
-      createOpt.value = '__create__';
-      createOpt.textContent = '＋ 新建标签…';
-      selectEl.append(createOpt);
-      if (prev && prev !== '__create__' && customTags.some((t) => String(t.id) === prev)) {
-        selectEl.value = prev;
-      } else {
-        selectEl.value = '';
+      return AUTO_TAG_COLOR_ORDER.reduce((best, cur) => (counts[cur] < counts[best] ? cur : best), AUTO_TAG_COLOR_ORDER[0]);
+    }
+    window.pickNextAutoTagColor = pickNextAutoTagColor;
+
+    function createColorSwatchRow(selectedColor, onSelect) {
+      const row = document.createElement('div');
+      row.className = 'todo-tag-swatch-row';
+      row.setAttribute('role', 'group');
+      row.setAttribute('aria-label', '选择标签颜色');
+      CUSTOM_TAG_COLORS.forEach((c) => {
+        const isActive = selectedColor === c.key;
+        const swatch = document.createElement('button');
+        swatch.type = 'button';
+        swatch.className = `todo-tag-swatch${isActive ? ' is-active' : ''}`;
+        swatch.dataset.tagColor = c.key;
+        swatch.setAttribute('aria-label', c.label);
+        swatch.setAttribute('aria-pressed', String(isActive));
+        if (isActive) {
+          swatch.innerHTML = TAG_CHECK_SVG;
+        }
+        swatch.addEventListener('click', (event) => {
+          event.stopPropagation();
+          onSelect(c.key);
+        });
+        row.append(swatch);
+      });
+      return row;
+    }
+    window.createTagColorSwatchRow = createColorSwatchRow;
+
+    function countTasksUsingTag(tagId) {
+      const tid = Number(tagId);
+      const customCount = customItems.filter((t) => Number(t.tag_id) === tid).length;
+      const projectCount = projectItems.filter((t) => Number(t.tag_id) === tid && !customItems.some((c) => c.track_id === t.project_id && c.id === t.todo_id)).length;
+      return customCount + projectCount;
+    }
+
+    function renderComposerTagContext() {
+      const ctxEl = document.getElementById('todo-composer-tag-context');
+      if (!ctxEl) return;
+      const activeTag = todoTagFilter !== null ? getCustomTagById(todoTagFilter) : null;
+      if (!activeTag || skipAutoComposerTag) {
+        ctxEl.classList.add('hidden');
+        ctxEl.replaceChildren();
+        return;
       }
+      ctxEl.classList.remove('hidden');
+      ctxEl.replaceChildren();
+      const label = document.createElement('span');
+      label.textContent = '新待办将自动归入';
+      const pill = document.createElement('span');
+      pill.className = 'ui-source-tag ui-source-tag--tagged';
+      pill.dataset.tagColor = activeTag.color || 'indigo';
+      pill.textContent = activeTag.name;
+      const clearBtn = document.createElement('button');
+      clearBtn.type = 'button';
+      clearBtn.className = 'ui-button ui-button--text todo-composer-tag-skip';
+      clearBtn.setAttribute('aria-label', '本次不自动添加该标签');
+      clearBtn.title = '本次不自动归入';
+      clearBtn.textContent = '×';
+      clearBtn.addEventListener('click', () => {
+        skipAutoComposerTag = true;
+        renderComposerTagContext();
+      });
+      ctxEl.append(label, pill, clearBtn);
     }
 
     async function fetchCustomTags() {
@@ -222,7 +285,7 @@
         const resp = await fetch('/api/tags');
         if (resp.status === 404) {
           customTags = [];
-          syncTodoTagSelects();
+          renderComposerTagContext();
           return;
         }
         const result = await resp.json().catch(() => ({}));
@@ -230,10 +293,15 @@
         customTags = Array.isArray(result.tags) ? result.tags : [];
         if (todoTagFilter !== null && !customTags.some((t) => Number(t.id) === Number(todoTagFilter))) {
           todoTagFilter = null;
+          skipAutoComposerTag = false;
         }
-        syncTodoTagSelects();
-        if (document.getElementById('tag-manager-dialog')?.open) {
-          renderTagManagerList();
+        renderComposerTagContext();
+        if (activeTagPopover) {
+          if (activeTagPopover.singleEditMode && !getCustomTagById(activeTagPopover.editingTagId)) {
+            closeTagPopover({ restoreFocus: false });
+          } else {
+            renderTagPopoverContent();
+          }
         }
         renderUnifiedList();
       } catch (e) {
@@ -248,38 +316,44 @@
         ? null
         : Number(tagId);
       todoTagFilter = next;
+      todoSourceFilter = 'all';
+      skipAutoComposerTag = false;
+      renderComposerTagContext();
       flipTodoList(() => renderUnifiedListNow());
     }
 
-    function renderTodoTagFilters(items) {
-      const strip = document.getElementById('todo-tag-filters');
-      if (!strip) return;
-      if (!customTags.length) {
-        strip.classList.add('hidden');
-        strip.replaceChildren();
-        return;
+    function syncTagTriggerExpandedState() {
+      const addBtn = document.getElementById('btn-add-tag');
+      if (addBtn) {
+        addBtn.setAttribute('aria-expanded', String(Boolean(activeTagPopover && activeTagPopover.anchor === addBtn)));
       }
-      const counts = new Map();
-      items.forEach((item) => {
-        if (item.tagId != null) {
-          const tid = Number(item.tagId);
-          counts.set(tid, (counts.get(tid) || 0) + 1);
-        }
+      document.querySelectorAll('.todo-tag-active-edit').forEach((btn) => {
+        const isOpen = Boolean(
+          activeTagPopover
+          && activeTagPopover.singleEditMode
+          && Number(activeTagPopover.editingTagId) === Number(btn.dataset.todoTagEditId)
+        );
+        btn.setAttribute('aria-expanded', String(isOpen));
       });
-      strip.classList.remove('hidden');
-      strip.replaceChildren();
-      const label = document.createElement('span');
-      label.className = 'todo-tag-strip-label';
-      label.textContent = '标签';
-      strip.append(label);
+    }
 
+    function renderTodoTagFilters(tagCounts) {
+      const filtersEl = document.getElementById('todo-source-filters');
+      const addBtn = document.getElementById('btn-add-tag');
+      if (!filtersEl || !addBtn) return;
+
+      filtersEl.querySelectorAll('[data-todo-tag-node="1"]').forEach((node) => node.remove());
+
+      const frag = document.createDocumentFragment();
       customTags.forEach((tag) => {
         const isActive = Number(todoTagFilter) === Number(tag.id);
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = `ui-button ui-button--choice f-chip todo-tag-chip${isActive ? ' is-on is-active' : ''}`;
+        btn.dataset.todoTagNode = '1';
         btn.dataset.todoTagId = String(tag.id);
         btn.setAttribute('aria-pressed', String(isActive));
+        btn.title = `${tag.name}（点击筛选，右键编辑）`;
 
         const dot = document.createElement('span');
         dot.className = 'dot todo-tag-dot';
@@ -290,150 +364,941 @@
 
         const countSpan = document.createElement('span');
         countSpan.className = 'n';
-        countSpan.textContent = String(counts.get(Number(tag.id)) || 0);
+        countSpan.textContent = String(tagCounts.get(Number(tag.id)) || 0);
 
         btn.append(dot, nameSpan, countSpan);
         btn.addEventListener('click', () => setTodoTagFilter(tag.id));
-        strip.append(btn);
+        btn.addEventListener('contextmenu', (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          openTagPopover(btn, null, { focusTagId: tag.id });
+        });
+        frag.append(btn);
+
+        if (isActive) {
+          const editBtn = document.createElement('button');
+          editBtn.type = 'button';
+          editBtn.className = 'ui-icon-button todo-tag-active-edit';
+          editBtn.dataset.todoTagNode = '1';
+          editBtn.dataset.todoTagEditId = String(tag.id);
+          editBtn.title = `编辑标签「${tag.name}」`;
+          editBtn.setAttribute('aria-label', `编辑标签「${tag.name}」`);
+          editBtn.setAttribute('aria-haspopup', 'dialog');
+          editBtn.innerHTML = TAG_EDIT_SVG;
+          editBtn.addEventListener('click', (event) => {
+            event.stopPropagation();
+            if (activeTagPopover && activeTagPopover.singleEditMode && Number(activeTagPopover.editingTagId) === Number(tag.id)) {
+              closeTagPopover({ restoreFocus: false });
+            } else {
+              openTagPopover(editBtn, null, { focusTagId: tag.id });
+            }
+          });
+          frag.append(editBtn);
+        }
       });
 
-      const manageBtn = document.createElement('button');
-      manageBtn.type = 'button';
-      manageBtn.className = 'ui-button ui-button--text todo-tag-manage-btn';
-      manageBtn.textContent = '管理';
-      manageBtn.addEventListener('click', () => openTagManagerModal());
-      strip.append(manageBtn);
+      filtersEl.insertBefore(frag, addBtn);
+      syncTagTriggerExpandedState();
     }
 
-    let _tagSelectOpenerPending = false;
-    function openTagManagerModal({ selectOnCreate = false } = {}) {
-      _tagSelectOpenerPending = selectOnCreate;
-      document.getElementById('todo-source-manager')?.removeAttribute('open');
-      const dialog = document.getElementById('tag-manager-dialog');
-      if (!dialog) return;
-      tagManagerOpener = document.activeElement;
-      const errEl = document.getElementById('tag-manager-error');
-      if (errEl) errEl.textContent = '';
-      renderTagManagerList();
-      if (window.uiDialog?.open) {
-        window.uiDialog.open(dialog, '#tag-create-name');
+    function resolveLivePopoverAnchor() {
+      if (!activeTagPopover) return null;
+      if (activeTagPopover.anchor?.isConnected) return activeTagPopover.anchor;
+      if (activeTagPopover.singleEditMode && activeTagPopover.editingTagId != null) {
+        const id = String(activeTagPopover.editingTagId);
+        activeTagPopover.anchor =
+          document.querySelector(`.todo-tag-active-edit[data-todo-tag-edit-id="${CSS.escape(id)}"]`)
+          || document.querySelector(`.todo-tag-chip[data-todo-tag-id="${CSS.escape(id)}"]`)
+          || document.getElementById('btn-add-tag');
+      } else if (!activeTagPopover.target) {
+        activeTagPopover.anchor = document.getElementById('btn-add-tag') || activeTagPopover.anchor;
       } else {
-        if (!dialog.open) dialog.showModal();
-        document.getElementById('tag-create-name')?.focus();
+        const target = activeTagPopover.target;
+        const selector = target.kind === 'project'
+          ? `[data-todo-tag-edit="${CSS.escape(String(target.taskId))}"][data-tag-target-kind="project"][data-project-id="${CSS.escape(String(target.projectId))}"]`
+          : target.kind === 'recurring'
+            ? `[data-tag-target-kind="recurring"][data-series-id="${CSS.escape(String(target.seriesId))}"]`
+            : `[data-todo-tag-edit="${CSS.escape(String(target.id))}"][data-tag-target-kind="custom"]`;
+        activeTagPopover.anchor = document.querySelector(selector) || activeTagPopover.anchor;
+      }
+      return activeTagPopover.anchor;
+    }
+
+    function positionFloatingPopover(popover, anchor, { matchAnchorWidth = false } = {}) {
+      if (!popover || !anchor?.getBoundingClientRect) return;
+      const rect = anchor.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) return;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      if (matchAnchorWidth) {
+        popover.style.minWidth = `${Math.max(220, Math.min(rect.width, 320))}px`;
+      }
+      popover.style.visibility = 'hidden';
+      popover.style.top = '0px';
+      popover.style.left = '0px';
+      const popRect = popover.getBoundingClientRect();
+      const gap = 6;
+      const spaceBelow = vh - rect.bottom - gap;
+      const spaceAbove = rect.top - gap;
+      let top = rect.bottom + gap;
+      if (spaceBelow < popRect.height && spaceAbove > spaceBelow) {
+        top = Math.max(8, rect.top - popRect.height - gap);
+      } else {
+        top = Math.max(8, Math.min(top, vh - popRect.height - 8));
+      }
+      let left = rect.left;
+      if (left + popRect.width > vw - 8) {
+        left = Math.max(8, vw - popRect.width - 8);
+      }
+      popover.style.top = `${Math.round(top)}px`;
+      popover.style.left = `${Math.round(left)}px`;
+      popover.style.visibility = '';
+    }
+
+    function closeTagPopover({ restoreFocus = false } = {}) {
+      if (!activeTagPopover) return;
+      const { el, anchor } = activeTagPopover;
+      activeTagPopover = null;
+      el?.remove();
+      syncTagTriggerExpandedState();
+      if (restoreFocus && anchor?.isConnected) {
+        anchor.focus({ preventScroll: true });
       }
     }
-    window.openTagManagerModal = openTagManagerModal;
 
-    function closeTagManagerModal() {
-      _tagSelectOpenerPending = false;
-      const dialog = document.getElementById('tag-manager-dialog');
-      if (!dialog) return;
-      if (window.uiDialog?.close) {
-        window.uiDialog.close(dialog, { force: true });
-      } else if (dialog.open) {
-        dialog.close();
+    async function applyTaskTagSelection(target, nextTagId) {
+      if (!target) return;
+      const tagObj = getCustomTagById(nextTagId);
+      let prevState = null;
+      let endpoint = '';
+      let payload = { tag_id: nextTagId };
+
+      if (target.kind === 'custom') {
+        const item = customItems.find((t) => Number(t.id) === Number(target.id));
+        if (item) {
+          prevState = { tag_id: item.tag_id, tag_name: item.tag_name, tag_color: item.tag_color };
+          item.tag_id = nextTagId;
+          item.tag_name = tagObj?.name || '';
+          item.tag_color = tagObj?.color || '';
+          if (item.updated_at) payload.expected_updated_at = item.updated_at;
+        }
+        endpoint = `/api/custom/todos/${target.id}`;
+      } else if (target.kind === 'recurring') {
+        const sid = Number(target.seriesId);
+        const matches = customItems.filter((t) => t.is_recurring && Number(t.series_id) === sid);
+        prevState = matches.map((m) => ({ item: m, tag_id: m.tag_id, tag_name: m.tag_name, tag_color: m.tag_color }));
+        matches.forEach((m) => {
+          m.tag_id = nextTagId;
+          m.tag_name = tagObj?.name || '';
+          m.tag_color = tagObj?.color || '';
+        });
+        endpoint = `/api/recurring-todos/${sid}`;
+      } else if (target.kind === 'project') {
+        const item = projectItems.find((t) => Number(t.project_id) === Number(target.projectId) && Number(t.task_id) === Number(target.taskId));
+        if (item) {
+          prevState = { tag_id: item.tag_id, tag_name: item.tag_name, tag_color: item.tag_color };
+          item.tag_id = nextTagId;
+          item.tag_name = tagObj?.name || '';
+          item.tag_color = tagObj?.color || '';
+        }
+        endpoint = `/api/projects/${target.projectId}/tasks/${target.taskId}`;
       }
-      if (!window.uiDialog?.close && tagManagerOpener?.isConnected) {
-        tagManagerOpener.focus();
+
+      closeTagPopover({ restoreFocus: true });
+      renderUnifiedListNow();
+      try {
+        const resp = await fetch(endpoint, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || data.ok === false) throw new Error(data.error || '标签更新失败');
+        if (target.kind === 'project' && typeof fetchProjectTodos === 'function') {
+          await fetchProjectTodos();
+        } else {
+          await fetchCustomTodos();
+        }
+        showUiToast(tagObj ? `已设为「${tagObj.name}」` : '已移除标签', { tone: 'success' });
+      } catch (err) {
+        if (target.kind === 'recurring' && Array.isArray(prevState)) {
+          prevState.forEach(({ item, tag_id, tag_name, tag_color }) => {
+            item.tag_id = tag_id;
+            item.tag_name = tag_name;
+            item.tag_color = tag_color;
+          });
+        } else if (prevState) {
+          const item = target.kind === 'project'
+            ? projectItems.find((t) => Number(t.project_id) === Number(target.projectId) && Number(t.task_id) === Number(target.taskId))
+            : customItems.find((t) => Number(t.id) === Number(target.id));
+          if (item) Object.assign(item, prevState);
+        }
+        renderUnifiedListNow();
+        showUiToast(err.message || '标签更新失败', { tone: 'danger' });
       }
     }
-    window.closeTagManagerModal = closeTagManagerModal;
 
-    function renderTagManagerList() {
-      const list = document.getElementById('tag-manager-list');
-      if (!list) return;
-      list.replaceChildren();
-      if (!customTags.length) {
-        const empty = document.createElement('div');
-        empty.className = 'ui-empty ui-empty--compact';
-        empty.innerHTML = '<strong>还没有自定义标签</strong><p>在上方输入名称即可创建一个标签，用于归类和筛选个人待办。</p>';
-        list.append(empty);
-        return;
+    async function updateTagAttributes(tag, { name, color }, errEl) {
+      const nextName = name !== undefined ? name : tag.name;
+      const nextColor = color !== undefined ? color : tag.color;
+      try {
+        const resp = await fetch(`/api/tags/${tag.id}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: nextName, color: nextColor }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || data.ok === false) throw new Error(data.error || '更新标签失败');
+        await Promise.all([
+          fetchCustomTags(),
+          fetchCustomTodos(),
+          typeof fetchProjectTodos === 'function' ? fetchProjectTodos() : Promise.resolve(),
+        ]);
+        if (name !== undefined && name !== tag.name) {
+          showUiToast(`已重命名为「${nextName}」`, { tone: 'success' });
+        }
+        return true;
+      } catch (err) {
+        if (errEl) errEl.textContent = err.message || '更新标签失败';
+        return false;
       }
-      customTags.forEach((tag) => {
-        const row = document.createElement('div');
-        row.className = 'tag-manager-row';
+    }
 
+    function buildTagEditPanel(tag, errEl, { showHeaderPreview = false, showManageAll = false } = {}) {
+      const editPanel = document.createElement('div');
+      editPanel.className = 'todo-tag-popover-edit';
+
+      let previewPill = null;
+      let previewText = null;
+      if (showHeaderPreview) {
+        const previewRow = document.createElement('div');
+        previewRow.className = 'todo-tag-preview-row';
+        previewPill = document.createElement('span');
+        previewPill.className = 'todo-tag-preview-pill';
+        previewPill.dataset.tagColor = tag.color || 'indigo';
         const dot = document.createElement('span');
         dot.className = 'todo-tag-dot';
         dot.dataset.tagColor = tag.color || 'indigo';
+        previewText = document.createElement('span');
+        previewText.className = 'todo-tag-preview-pill-text';
+        previewText.textContent = tag.name;
+        previewPill.append(dot, previewText);
+        const countHint = document.createElement('span');
+        countHint.className = 'todo-tag-preview-hint';
+        const used = countTasksUsingTag(tag.id);
+        countHint.textContent = used > 0 ? `${used} 项待办` : '暂未使用';
+        previewRow.append(previewPill, countHint);
+        editPanel.append(previewRow);
+      }
 
-        const nameInput = document.createElement('input');
-        nameInput.type = 'text';
-        nameInput.className = 'ui-control tag-manager-name-input';
-        nameInput.maxLength = 24;
-        nameInput.value = tag.name;
-        nameInput.setAttribute('aria-label', `标签名称：${tag.name}`);
+      const renameRow = document.createElement('div');
+      renameRow.className = 'todo-tag-popover-edit-row';
 
-        const colorSelect = document.createElement('select');
-        colorSelect.className = 'ui-control tag-manager-color-select';
-        colorSelect.setAttribute('aria-label', `标签颜色：${tag.name}`);
-        CUSTOM_TAG_COLORS.forEach((c) => {
-          const opt = document.createElement('option');
-          opt.value = c.key;
-          opt.textContent = c.label;
-          colorSelect.append(opt);
-        });
-        colorSelect.value = tag.color || 'indigo';
+      const renameInput = document.createElement('input');
+      renameInput.type = 'text';
+      renameInput.className = 'ui-control todo-tag-popover-rename';
+      renameInput.maxLength = 24;
+      renameInput.value = tag.name;
+      renameInput.setAttribute('aria-label', `重命名标签：${tag.name}`);
 
-        const saveBtn = document.createElement('button');
-        saveBtn.type = 'button';
-        saveBtn.className = 'ui-button ui-button--secondary ui-button--sm';
-        saveBtn.textContent = '保存';
-        saveBtn.addEventListener('click', async () => {
-          const nextName = nameInput.value.trim();
-          const errEl = document.getElementById('tag-manager-error');
-          if (!nextName) {
-            if (errEl) errEl.textContent = '标签名称不能为空';
-            return;
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'button';
+      saveBtn.className = 'ui-button ui-button--secondary todo-tag-popover-save';
+      saveBtn.textContent = '保存';
+      saveBtn.disabled = true;
+
+      let savingRename = false;
+      const syncRenameState = () => {
+        const val = renameInput.value.trim();
+        const clash = val && findCustomTagByName(val);
+        const isDup = Boolean(clash && Number(clash.id) !== Number(tag.id));
+        if (previewText) previewText.textContent = val || tag.name;
+        if (errEl) errEl.textContent = isDup ? '已有同名标签' : '';
+        saveBtn.disabled = !val || val === tag.name || isDup;
+      };
+      const commitRename = async () => {
+        if (savingRename) return;
+        const nextName = renameInput.value.trim();
+        if (!nextName || nextName === tag.name) return;
+        const clash = findCustomTagByName(nextName);
+        if (clash && Number(clash.id) !== Number(tag.id)) {
+          if (errEl) errEl.textContent = '已有同名标签';
+          return;
+        }
+        savingRename = true;
+        saveBtn.disabled = true;
+        const ok = await updateTagAttributes(tag, { name: nextName, color: tag.color }, errEl);
+        savingRename = false;
+        if (!ok) syncRenameState();
+      };
+      renameInput.addEventListener('input', syncRenameState);
+      renameInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          commitRename();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          if (activeTagPopover?.singleEditMode) {
+            closeTagPopover({ restoreFocus: true });
+          } else if (activeTagPopover) {
+            activeTagPopover.editingTagId = null;
+            renderTagPopoverContent();
           }
-          saveBtn.disabled = true;
-          try {
-            const resp = await fetch(`/api/tags/${tag.id}`, {
-              method: 'PUT',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ name: nextName, color: colorSelect.value }),
-            });
-            const data = await resp.json().catch(() => ({}));
-            if (!resp.ok || data.ok === false) throw new Error(data.error || '更新失败');
-            if (errEl) errEl.textContent = '';
-            await Promise.all([fetchCustomTags(), fetchCustomTodos()]);
-            showUiToast('标签已更新', { tone: 'success' });
-          } catch (error) {
-            if (errEl) errEl.textContent = error.message || '更新失败';
-          } finally {
-            saveBtn.disabled = false;
+        }
+      });
+      saveBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        commitRename();
+      });
+
+      renameRow.append(renameInput, saveBtn);
+
+      const swatchRow = createColorSwatchRow(tag.color || 'indigo', async (colorKey) => {
+        if (tag.color === colorKey) return;
+        if (previewPill) {
+          previewPill.dataset.tagColor = colorKey;
+          const pDot = previewPill.querySelector('.todo-tag-dot');
+          if (pDot) pDot.dataset.tagColor = colorKey;
+        }
+        await updateTagAttributes(tag, { name: tag.name, color: colorKey }, errEl);
+      });
+
+      const actionsRow = document.createElement('div');
+      actionsRow.className = 'todo-tag-popover-edit-actions';
+
+      const deleteBtn = document.createElement('button');
+      deleteBtn.type = 'button';
+      deleteBtn.className = 'ui-button ui-button--text todo-tag-popover-delete';
+      deleteBtn.textContent = '删除标签';
+      deleteBtn.addEventListener('click', async (event) => {
+        event.stopPropagation();
+        const usedCount = countTasksUsingTag(tag.id);
+        const impact = usedCount > 0
+          ? `当前有 ${usedCount} 项待办使用此标签，删除后待办本身会保留并回到「自定义」。`
+          : '删除后不可恢复。';
+        const confirmed = await confirmUiAction({
+          title: '删除自定义标签',
+          message: `确定删除标签「${tag.name}」吗？${impact}`,
+          confirmLabel: '删除标签',
+          tone: 'danger',
+        });
+        if (!confirmed) return;
+        try {
+          const resp = await fetch(`/api/tags/${tag.id}`, { method: 'DELETE' });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || data.ok === false) throw new Error(data.error || '删除失败');
+          if (activeTagPopover) {
+            if (activeTagPopover.singleEditMode) {
+              closeTagPopover({ restoreFocus: false });
+            } else {
+              activeTagPopover.editingTagId = null;
+            }
+          }
+          await Promise.all([
+            fetchCustomTags(),
+            fetchCustomTodos(),
+            typeof fetchProjectTodos === 'function' ? fetchProjectTodos() : Promise.resolve(),
+          ]);
+          showUiToast(`已删除标签「${tag.name}」`, { tone: 'info' });
+        } catch (err) {
+          if (errEl) errEl.textContent = err.message || '删除失败';
+        }
+      });
+      actionsRow.append(deleteBtn);
+
+      if (showManageAll) {
+        const allBtn = document.createElement('button');
+        allBtn.type = 'button';
+        allBtn.className = 'ui-button ui-button--text todo-tag-popover-back';
+        allBtn.textContent = '管理全部标签';
+        allBtn.addEventListener('click', (event) => {
+          event.stopPropagation();
+          if (!activeTagPopover) return;
+          activeTagPopover.singleEditMode = false;
+          activeTagPopover.editingTagId = null;
+          const addBtn = document.getElementById('btn-add-tag');
+          if (addBtn) activeTagPopover.anchor = addBtn;
+          buildTagPopoverChrome();
+          renderTagPopoverContent();
+          activeTagPopover.el.querySelector('.todo-tag-popover-input')?.focus({ preventScroll: true });
+        });
+        actionsRow.append(allBtn);
+      }
+
+      editPanel.append(renameRow, swatchRow, actionsRow);
+      return editPanel;
+    }
+
+    function syncCreateSectionUI() {
+      if (!activeTagPopover || activeTagPopover.target || activeTagPopover.singleEditMode) return;
+      const { el, query, selectedColor } = activeTagPopover;
+      const trimmed = query.trim();
+      const dup = trimmed ? findCustomTagByName(trimmed) : null;
+      const previewPill = el.querySelector('.todo-tag-preview-pill');
+      const previewDot = previewPill?.querySelector('.todo-tag-dot');
+      const previewText = previewPill?.querySelector('.todo-tag-preview-pill-text');
+      const hintEl = el.querySelector('.todo-tag-preview-hint');
+      const submitBtn = el.querySelector('.todo-tag-create-submit');
+      const swatchMount = el.querySelector('.todo-tag-create-swatches');
+
+      if (previewPill) previewPill.dataset.tagColor = selectedColor;
+      if (previewDot) previewDot.dataset.tagColor = selectedColor;
+      if (previewText) previewText.textContent = trimmed || '新标签';
+      if (hintEl) {
+        hintEl.classList.toggle('is-warning', Boolean(dup));
+        hintEl.textContent = dup ? '已有同名标签' : '选个颜色';
+      }
+      if (submitBtn) submitBtn.disabled = !trimmed || Boolean(dup);
+      if (swatchMount) {
+        swatchMount.replaceChildren(createColorSwatchRow(selectedColor, (colorKey) => {
+          if (!activeTagPopover) return;
+          activeTagPopover.selectedColor = colorKey;
+          syncCreateSectionUI();
+        }));
+      }
+    }
+
+    function buildTagPopoverChrome() {
+      if (!activeTagPopover) return;
+      const { el, target, singleEditMode } = activeTagPopover;
+      el.replaceChildren();
+
+      if (singleEditMode) {
+        const errEl = document.createElement('p');
+        errEl.className = 'todo-tag-popover-error';
+        errEl.setAttribute('role', 'alert');
+        const bodyEl = document.createElement('div');
+        bodyEl.className = 'todo-tag-popover-list';
+        el.append(bodyEl, errEl);
+        return;
+      }
+
+      if (!target) {
+        const createBox = document.createElement('div');
+        createBox.className = 'todo-tag-popover-create-box';
+
+        const previewRow = document.createElement('div');
+        previewRow.className = 'todo-tag-preview-row';
+        const previewPill = document.createElement('span');
+        previewPill.className = 'todo-tag-preview-pill';
+        previewPill.dataset.tagColor = activeTagPopover.selectedColor;
+        const previewDot = document.createElement('span');
+        previewDot.className = 'todo-tag-dot';
+        previewDot.dataset.tagColor = activeTagPopover.selectedColor;
+        const previewText = document.createElement('span');
+        previewText.className = 'todo-tag-preview-pill-text';
+        previewText.textContent = '新标签';
+        previewPill.append(previewDot, previewText);
+        const hintEl = document.createElement('span');
+        hintEl.className = 'todo-tag-preview-hint';
+        hintEl.textContent = '选个颜色';
+        previewRow.append(previewPill, hintEl);
+
+        const inputRow = document.createElement('div');
+        inputRow.className = 'todo-tag-create-input-row';
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'ui-control todo-tag-popover-input';
+        input.maxLength = 24;
+        input.placeholder = '标签名，如 英语、健身…';
+        input.setAttribute('aria-label', '输入新标签名');
+        input.value = activeTagPopover.query || '';
+
+        const createBtn = document.createElement('button');
+        createBtn.type = 'button';
+        createBtn.className = 'ui-button ui-button--primary todo-tag-create-submit';
+        createBtn.textContent = '创建';
+        createBtn.disabled = true;
+
+        input.addEventListener('input', () => {
+          if (!activeTagPopover) return;
+          activeTagPopover.query = input.value;
+          const errNode = activeTagPopover.el.querySelector('.todo-tag-popover-error');
+          if (errNode) errNode.textContent = '';
+          syncCreateSectionUI();
+        });
+        input.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' && !e.isComposing) {
+            e.preventDefault();
+            const trimmed = input.value.trim();
+            if (!trimmed || findCustomTagByName(trimmed)) return;
+            submitQuickCreateTag(trimmed, activeTagPopover.selectedColor);
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            closeTagPopover({ restoreFocus: true });
           }
         });
+        createBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const trimmed = input.value.trim();
+          if (!trimmed || findCustomTagByName(trimmed)) return;
+          submitQuickCreateTag(trimmed, activeTagPopover.selectedColor);
+        });
 
-        const delBtn = document.createElement('button');
-        delBtn.type = 'button';
-        delBtn.className = 'ui-button ui-button--danger ui-button--sm';
-        delBtn.textContent = '删除';
-        delBtn.addEventListener('click', async () => {
-          const confirmed = await confirmUiAction({
-            title: '删除自定义标签',
-            message: `确定删除标签「${tag.name}」吗？关联待办不会被删除，将恢复为“自定义”。`,
-            confirmLabel: '删除标签',
-            tone: 'danger',
+        inputRow.append(input, createBtn);
+        const swatchMount = document.createElement('div');
+        swatchMount.className = 'todo-tag-create-swatches';
+        createBox.append(previewRow, inputRow, swatchMount);
+
+        const errEl = document.createElement('p');
+        errEl.className = 'todo-tag-popover-error';
+        errEl.setAttribute('role', 'alert');
+
+        const sectionLabel = document.createElement('div');
+        sectionLabel.className = 'todo-tag-popover-section-label hidden';
+
+        const listEl = document.createElement('div');
+        listEl.className = 'todo-tag-popover-list';
+
+        el.append(createBox, errEl, sectionLabel, listEl);
+        syncCreateSectionUI();
+        return;
+      }
+
+      // Task picker mode
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.className = 'ui-control todo-tag-popover-input';
+      input.maxLength = 24;
+      input.placeholder = '搜索或新建标签…';
+      input.setAttribute('aria-label', '搜索或新建标签');
+      input.value = activeTagPopover.query || '';
+
+      const errEl = document.createElement('p');
+      errEl.className = 'todo-tag-popover-error';
+      errEl.setAttribute('role', 'alert');
+
+      const quickCreateEl = document.createElement('div');
+      quickCreateEl.className = 'todo-tag-popover-quickcreate hidden';
+
+      const listEl = document.createElement('div');
+      listEl.className = 'todo-tag-popover-list';
+
+      const footerEl = document.createElement('div');
+      footerEl.className = 'todo-tag-popover-footer hidden';
+
+      input.addEventListener('input', () => {
+        if (!activeTagPopover) return;
+        activeTagPopover.query = input.value;
+        renderTagPopoverContent();
+      });
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.isComposing) {
+          e.preventDefault();
+          const trimmed = input.value.trim();
+          if (!trimmed) return;
+          const exact = findCustomTagByName(trimmed);
+          if (exact) {
+            applyTaskTagSelection(target, exact.id);
+          } else {
+            submitQuickCreateTag(trimmed, activeTagPopover.selectedColor);
+          }
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          closeTagPopover({ restoreFocus: true });
+        }
+      });
+
+      el.append(input, errEl, quickCreateEl, listEl, footerEl);
+    }
+
+    function renderTagPopoverContent() {
+      if (!activeTagPopover) return;
+      const { el, target, query = '', editingTagId = null, singleEditMode = false, selectedColor } = activeTagPopover;
+      const listEl = el.querySelector('.todo-tag-popover-list');
+      const errEl = el.querySelector('.todo-tag-popover-error');
+      const sectionLabel = el.querySelector('.todo-tag-popover-section-label');
+      const quickCreateEl = el.querySelector('.todo-tag-popover-quickcreate');
+      const clearWrap = el.querySelector('.todo-tag-popover-footer');
+      if (!listEl) return;
+      if (errEl) errEl.textContent = '';
+
+      if (singleEditMode) {
+        const tag = getCustomTagById(editingTagId);
+        listEl.replaceChildren();
+        if (!tag) {
+          closeTagPopover({ restoreFocus: false });
+          return;
+        }
+        listEl.append(buildTagEditPanel(tag, errEl, { showHeaderPreview: true, showManageAll: true }));
+        positionFloatingPopover(el, resolveLivePopoverAnchor());
+        return;
+      }
+
+      if (!target) {
+        syncCreateSectionUI();
+        if (sectionLabel) {
+          sectionLabel.classList.toggle('hidden', customTags.length === 0);
+          sectionLabel.replaceChildren();
+          if (customTags.length > 0) {
+            const titleSpan = document.createElement('span');
+            titleSpan.textContent = '已有标签';
+            const countSpan = document.createElement('span');
+            countSpan.textContent = String(customTags.length);
+            sectionLabel.append(titleSpan, countSpan);
+          }
+        }
+        listEl.replaceChildren();
+        customTags.forEach((tag) => {
+          const isEditing = Number(editingTagId) === Number(tag.id);
+          const rowWrap = document.createElement('div');
+          rowWrap.className = `todo-tag-popover-entry${isEditing ? ' is-editing' : ''}`;
+
+          const row = document.createElement('div');
+          row.className = 'todo-tag-popover-item';
+
+          const pickBtn = document.createElement('button');
+          pickBtn.type = 'button';
+          pickBtn.className = 'todo-tag-popover-pick';
+          const dot = document.createElement('span');
+          dot.className = 'todo-tag-dot';
+          dot.dataset.tagColor = tag.color || 'indigo';
+          const nameSpan = document.createElement('span');
+          nameSpan.className = 'todo-tag-popover-name';
+          nameSpan.textContent = tag.name;
+          const countSpan = document.createElement('span');
+          countSpan.className = 'todo-tag-popover-count';
+          countSpan.textContent = String(countTasksUsingTag(tag.id));
+          pickBtn.append(dot, nameSpan, countSpan);
+          pickBtn.addEventListener('click', (event) => {
+            event.stopPropagation();
+            activeTagPopover.editingTagId = isEditing ? null : tag.id;
+            renderTagPopoverContent();
           });
-          if (!confirmed) return;
-          delBtn.disabled = true;
-          try {
-            const resp = await fetch(`/api/tags/${tag.id}`, { method: 'DELETE' });
-            const data = await resp.json().catch(() => ({}));
-            if (!resp.ok || data.ok === false) throw new Error(data.error || '删除失败');
-            await Promise.all([fetchCustomTags(), fetchCustomTodos()]);
-            showUiToast(`已删除标签「${tag.name}」`, { tone: 'info' });
-          } catch (error) {
-            const errEl = document.getElementById('tag-manager-error');
-            if (errEl) errEl.textContent = error.message || '删除失败';
-            delBtn.disabled = false;
+
+          const editToggleBtn = document.createElement('button');
+          editToggleBtn.type = 'button';
+          editToggleBtn.className = 'ui-icon-button todo-tag-popover-more';
+          editToggleBtn.title = `编辑标签：${tag.name}`;
+          editToggleBtn.setAttribute('aria-label', `编辑标签：${tag.name}`);
+          editToggleBtn.setAttribute('aria-expanded', String(isEditing));
+          editToggleBtn.innerHTML = TAG_EDIT_SVG;
+          editToggleBtn.addEventListener('click', (event) => {
+            event.stopPropagation();
+            activeTagPopover.editingTagId = isEditing ? null : tag.id;
+            renderTagPopoverContent();
+          });
+
+          row.append(pickBtn, editToggleBtn);
+          rowWrap.append(row);
+
+          if (isEditing) {
+            rowWrap.append(buildTagEditPanel(tag, errEl));
           }
+          listEl.append(rowWrap);
+        });
+        positionFloatingPopover(el, resolveLivePopoverAnchor());
+        return;
+      }
+
+      // Task picker mode
+      const trimmed = query.trim();
+      const lowerQuery = trimmed.toLowerCase();
+      const filtered = trimmed
+        ? customTags.filter((t) => t.name.toLowerCase().includes(lowerQuery))
+        : customTags;
+      const exactMatch = Boolean(trimmed && findCustomTagByName(trimmed));
+
+      if (quickCreateEl) {
+        quickCreateEl.replaceChildren();
+        const showQuick = Boolean(trimmed && !exactMatch);
+        quickCreateEl.classList.toggle('hidden', !showQuick);
+        if (showQuick) {
+          quickCreateEl.append(createColorSwatchRow(selectedColor, (colorKey) => {
+            if (!activeTagPopover) return;
+            activeTagPopover.selectedColor = colorKey;
+            renderTagPopoverContent();
+          }));
+          const createBtn = document.createElement('button');
+          createBtn.type = 'button';
+          createBtn.className = 'ui-button todo-tag-popover-create';
+          const lead = document.createElement('span');
+          lead.textContent = '＋ 创建并使用';
+          const pill = document.createElement('span');
+          pill.className = 'todo-tag-preview-pill';
+          pill.dataset.tagColor = selectedColor;
+          const dot = document.createElement('span');
+          dot.className = 'todo-tag-dot';
+          dot.dataset.tagColor = selectedColor;
+          const text = document.createElement('span');
+          text.className = 'todo-tag-preview-pill-text';
+          text.textContent = trimmed;
+          pill.append(dot, text);
+          createBtn.append(lead, pill);
+          createBtn.addEventListener('click', (event) => {
+            event.stopPropagation();
+            submitQuickCreateTag(trimmed, selectedColor);
+          });
+          quickCreateEl.append(createBtn);
+        }
+      }
+
+      listEl.replaceChildren();
+      if (!filtered.length && !trimmed) {
+        const empty = document.createElement('div');
+        empty.className = 'todo-tag-popover-empty';
+        empty.textContent = '输入名称并选色，即可创建第一个标签';
+        listEl.append(empty);
+      }
+
+      filtered.forEach((tag) => {
+        const isSelected = Boolean(target.currentTagId != null && Number(target.currentTagId) === Number(tag.id));
+        const isEditing = Number(editingTagId) === Number(tag.id);
+
+        const rowWrap = document.createElement('div');
+        rowWrap.className = `todo-tag-popover-entry${isEditing ? ' is-editing' : ''}`;
+
+        const row = document.createElement('div');
+        row.className = `todo-tag-popover-item${isSelected ? ' is-selected' : ''}`;
+
+        const pickBtn = document.createElement('button');
+        pickBtn.type = 'button';
+        pickBtn.className = 'todo-tag-popover-pick';
+        const dot = document.createElement('span');
+        dot.className = 'todo-tag-dot';
+        dot.dataset.tagColor = tag.color || 'indigo';
+        const nameSpan = document.createElement('span');
+        nameSpan.className = 'todo-tag-popover-name';
+        nameSpan.textContent = tag.name;
+        pickBtn.append(dot, nameSpan);
+        if (isSelected) {
+          const check = document.createElement('span');
+          check.className = 'todo-tag-popover-check';
+          check.setAttribute('aria-hidden', 'true');
+          check.textContent = '✓';
+          pickBtn.append(check);
+        }
+        pickBtn.addEventListener('click', (event) => {
+          event.stopPropagation();
+          applyTaskTagSelection(target, isSelected ? null : tag.id);
         });
 
-        row.append(dot, nameInput, colorSelect, saveBtn, delBtn);
-        list.append(row);
+        const editToggleBtn = document.createElement('button');
+        editToggleBtn.type = 'button';
+        editToggleBtn.className = 'ui-icon-button todo-tag-popover-more';
+        editToggleBtn.title = `编辑标签：${tag.name}`;
+        editToggleBtn.setAttribute('aria-label', `编辑标签：${tag.name}`);
+        editToggleBtn.setAttribute('aria-expanded', String(isEditing));
+        editToggleBtn.innerHTML = TAG_EDIT_SVG;
+        editToggleBtn.addEventListener('click', (event) => {
+          event.stopPropagation();
+          activeTagPopover.editingTagId = isEditing ? null : tag.id;
+          renderTagPopoverContent();
+        });
+
+        row.append(pickBtn, editToggleBtn);
+        rowWrap.append(row);
+
+        if (isEditing) {
+          rowWrap.append(buildTagEditPanel(tag, errEl));
+        }
+        listEl.append(rowWrap);
+      });
+
+      if (clearWrap) {
+        clearWrap.replaceChildren();
+        const showClear = Boolean(target.currentTagId != null && target.currentTagId !== '');
+        clearWrap.classList.toggle('hidden', !showClear);
+        if (showClear) {
+          const removeBtn = document.createElement('button');
+          removeBtn.type = 'button';
+          removeBtn.className = 'ui-button ui-button--text todo-tag-popover-clear';
+          removeBtn.textContent = '移除标签';
+          removeBtn.addEventListener('click', (event) => {
+            event.stopPropagation();
+            applyTaskTagSelection(target, null);
+          });
+          clearWrap.append(removeBtn);
+        }
+      }
+
+      positionFloatingPopover(el, resolveLivePopoverAnchor());
+    }
+
+    async function submitQuickCreateTag(rawName, color = null) {
+      const name = String(rawName || '').trim();
+      if (!name || !activeTagPopover) return;
+      const errEl = activeTagPopover.el?.querySelector('.todo-tag-popover-error');
+      const target = activeTagPopover.target;
+      const chosenColor = color || activeTagPopover.selectedColor || pickNextAutoTagColor();
+      try {
+        const resp = await fetch('/api/tags', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name, color: chosenColor }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || data.ok === false) throw new Error(data.error || '创建标签失败');
+        const createdTag = data.tag;
+        await fetchCustomTags();
+        if (target && createdTag?.id != null) {
+          await applyTaskTagSelection(target, createdTag.id);
+        } else if (activeTagPopover) {
+          activeTagPopover.query = '';
+          activeTagPopover.selectedColor = pickNextAutoTagColor();
+          const input = activeTagPopover.el.querySelector('.todo-tag-popover-input');
+          if (input) {
+            input.value = '';
+            input.focus({ preventScroll: true });
+          }
+          renderTagPopoverContent();
+          showUiToast(`已创建标签「${createdTag?.name || name}」`, { tone: 'success' });
+        }
+      } catch (err) {
+        if (errEl) errEl.textContent = err.message || '创建标签失败';
+      }
+    }
+
+    function openTagPopover(anchorEl, target = null, { focusTagId = null } = {}) {
+      if (!anchorEl) return;
+      closeTagPopover({ restoreFocus: false });
+      document.getElementById('todo-source-manager')?.removeAttribute('open');
+
+      const pop = document.createElement('div');
+      pop.id = 'todo-tag-popover';
+      pop.className = 'todo-tag-popover';
+      pop.setAttribute('role', 'dialog');
+      pop.setAttribute('aria-label', target ? '选择或创建标签' : (focusTagId ? '编辑标签' : '新建或管理标签'));
+      document.body.append(pop);
+
+      activeTagPopover = {
+        el: pop,
+        anchor: anchorEl,
+        target,
+        query: '',
+        selectedColor: pickNextAutoTagColor(),
+        editingTagId: focusTagId ? Number(focusTagId) : null,
+        singleEditMode: Boolean(focusTagId),
+      };
+
+      buildTagPopoverChrome();
+      renderTagPopoverContent();
+      syncTagTriggerExpandedState();
+
+      const focusTarget = pop.querySelector('.todo-tag-popover-input, .todo-tag-popover-rename');
+      focusTarget?.focus({ preventScroll: true });
+    }
+
+    window.openTagManagerModal = (opts = {}) => {
+      const anchor = opts?.anchor || document.getElementById('btn-add-tag') || document.getElementById('todo-source-filters');
+      if (anchor) openTagPopover(anchor, null, { focusTagId: opts?.focusTagId || null });
+    };
+    window.closeTagManagerModal = () => closeTagPopover({ restoreFocus: true });
+
+    function setupHashTagAutocomplete() {
+      const input = document.getElementById('new-todo-input');
+      if (!input) return;
+      let dropdown = null;
+      let selectedIdx = 0;
+      let currentMatch = null;
+
+      const closeDropdown = () => {
+        if (dropdown) {
+          dropdown.remove();
+          dropdown = null;
+        }
+        currentMatch = null;
+      };
+
+      const applyCandidate = (tagName) => {
+        if (!currentMatch) return;
+        const val = input.value;
+        const before = val.slice(0, currentMatch.start);
+        const after = val.slice(currentMatch.end);
+        const inserted = `#${tagName} `;
+        input.value = before + inserted + after.replace(/^\s+/, '');
+        const nextPos = before.length + inserted.length;
+        input.setSelectionRange(nextPos, nextPos);
+        closeDropdown();
+        input.focus();
+      };
+
+      const getCandidates = (query) => {
+        const q = query.trim().toLowerCase();
+        const matches = customTags
+          .filter((t) => !q || t.name.toLowerCase().includes(q))
+          .slice(0, 6)
+          .map((t) => ({ kind: 'existing', name: t.name, color: t.color || 'indigo' }));
+        if (q && !customTags.some((t) => t.name.trim().toLowerCase() === q)) {
+          matches.push({ kind: 'create', name: query.trim(), color: pickNextAutoTagColor() });
+        }
+        return matches;
+      };
+
+      const renderDropdown = () => {
+        const pos = input.selectionStart ?? input.value.length;
+        const prefix = input.value.slice(0, pos);
+        const m = prefix.match(/(?:^|\s)#([^\s#]*)$/);
+        if (!m) {
+          closeDropdown();
+          return;
+        }
+        const query = m[1];
+        const hashOffset = m[0].indexOf('#');
+        currentMatch = { start: m.index + hashOffset, end: pos, query };
+        const candidates = getCandidates(query);
+        if (!candidates.length) {
+          closeDropdown();
+          return;
+        }
+        if (selectedIdx >= candidates.length) selectedIdx = 0;
+
+        if (!dropdown) {
+          dropdown = document.createElement('div');
+          dropdown.className = 'todo-hash-autocomplete';
+          dropdown.setAttribute('role', 'listbox');
+          document.body.append(dropdown);
+        }
+        dropdown.replaceChildren();
+        candidates.forEach((cand, idx) => {
+          const opt = document.createElement('button');
+          opt.type = 'button';
+          opt.className = `todo-hash-option${idx === selectedIdx ? ' is-active' : ''}`;
+          opt.setAttribute('role', 'option');
+          opt.setAttribute('aria-selected', String(idx === selectedIdx));
+          const dot = document.createElement('span');
+          dot.className = 'todo-tag-dot';
+          dot.dataset.tagColor = cand.color;
+          const label = document.createElement('span');
+          label.textContent = cand.kind === 'create' ? `＋ 新建标签「${cand.name}」` : cand.name;
+          opt.append(dot, label);
+          opt.addEventListener('mousedown', (e) => {
+            e.preventDefault();
+            applyCandidate(cand.name);
+          });
+          dropdown.append(opt);
+        });
+        positionFloatingPopover(dropdown, input, { matchAnchorWidth: true });
+      };
+
+      input.addEventListener('input', () => {
+        selectedIdx = 0;
+        renderDropdown();
+      });
+      input.addEventListener('keydown', (e) => {
+        if (!dropdown || !currentMatch) return;
+        const candidates = getCandidates(currentMatch.query);
+        if (!candidates.length) return;
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          selectedIdx = (selectedIdx + 1) % candidates.length;
+          renderDropdown();
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          selectedIdx = (selectedIdx - 1 + candidates.length) % candidates.length;
+          renderDropdown();
+        } else if (e.key === 'Enter' || e.key === 'Tab') {
+          e.preventDefault();
+          const chosen = candidates[selectedIdx] || candidates[0];
+          if (chosen) applyCandidate(chosen.name);
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          closeDropdown();
+        }
+      });
+      input.addEventListener('blur', () => {
+        setTimeout(closeDropdown, 120);
       });
     }
 
@@ -495,6 +1360,9 @@
           result.visible_todo_sources.filter((source) => TODO_SOURCE_ORDER.includes(source))
         );
         committedVisibleTodoSources = new Set(visibleTodoSources);
+        if (typeof window.syncCompletedRetentionPreference === 'function') {
+          window.syncCompletedRetentionPreference(result.completed_retention_days);
+        }
         if (status) status.textContent = '设置会保存到你的账户；可选平台随连接状态自动更新。';
         renderUnifiedList();
         renderDashboardSyncStatus();
@@ -551,29 +1419,25 @@
 
     function syncTodoFilterGlide() {
       const filtersEl = document.getElementById('todo-source-filters');
-      const activeBtn = filtersEl?.querySelector('button[data-todo-source].is-active:not(.hidden)');
+      const activeBtn = filtersEl?.querySelector('button.f-chip.is-active:not(.hidden)');
       if (filtersEl && activeBtn && window.uiMotion?.glideIndicator) {
         window.uiMotion.glideIndicator(filtersEl, activeBtn, { indicatorClass: 'ui-glide-pill' });
       }
     }
 
-    function setTodoSourceFilter(source) {
-      todoSourceFilter = source;
-      if (source === 'all') todoTagFilter = null;
-      const selectEl = document.getElementById('todo-source-select');
-      if (selectEl && selectEl.value !== source) {
-        selectEl.value = source;
+    function setTodoSourceFilter(source, { allowToggleOff = false } = {}) {
+      let nextSource = source;
+      if (allowToggleOff && source !== 'all' && todoTagFilter === null && todoSourceFilter === source) {
+        nextSource = 'all';
       }
-      document.querySelectorAll('[data-todo-source]').forEach((element) => {
-        const sourceVal = element.dataset.todoSource || element.value;
-        const isActive = sourceVal === source;
-        element.classList.toggle('is-active', isActive);
-        element.classList.toggle('is-on', isActive);
-        if (element.tagName === 'BUTTON') {
-          element.setAttribute('aria-pressed', String(isActive));
-        }
-      });
-      syncTodoFilterGlide();
+      todoSourceFilter = nextSource;
+      todoTagFilter = null;
+      skipAutoComposerTag = false;
+      renderComposerTagContext();
+      const selectEl = document.getElementById('todo-source-select');
+      if (selectEl && selectEl.value !== nextSource) {
+        selectEl.value = nextSource;
+      }
       flipTodoList(() => renderUnifiedListNow());
     }
 
@@ -617,10 +1481,20 @@
         project: '项目',
         custom: '自定义',
       };
-      // 计数只反映真正进入清单的事项：未被选为今日行动的项目步骤不占待办，也不计入统计。
+      // 计数只反映真正进入清单的事项：自定义仅统计未贴标签项，与各自定义标签合计刚好等于全部。
       const counts = { all: items.length, canvas: 0, haoke: 0, zhixuemeng: 0, zhihuishu: 0, ketangpai: 0, tongjioj: 0, project: 0, custom: 0 };
+      const tagCounts = new Map();
       items.forEach((item) => {
-        if (counts[item.source] !== undefined) counts[item.source] += 1;
+        const hasTag = item.tagId !== null && item.tagId !== undefined && item.tagId !== '';
+        if (hasTag) {
+          const tid = Number(item.tagId);
+          tagCounts.set(tid, (tagCounts.get(tid) || 0) + 1);
+        }
+        if (item.source === 'custom') {
+          if (!hasTag) counts.custom += 1;
+        } else if (counts[item.source] !== undefined) {
+          counts[item.source] += 1;
+        }
       });
       const displayedSources = new Set(
         TODO_SOURCE_ORDER.filter((source) => todoSourceIsAvailable(source, counts) && visibleTodoSources.has(source))
@@ -629,7 +1503,7 @@
 
       const selectEl = document.getElementById('todo-source-select');
       if (selectEl) {
-        selectEl.value = todoSourceFilter;
+        selectEl.value = todoTagFilter !== null ? 'all' : todoSourceFilter;
         Array.from(selectEl.options).forEach((opt) => {
           const source = opt.value || opt.dataset.todoSource;
           if (labels[source]) {
@@ -650,7 +1524,7 @@
         } else {
           button.textContent = `${labels[source]} (${counts[source] || 0})`;
         }
-        const isActive = source === todoSourceFilter;
+        const isActive = todoTagFilter === null && source === todoSourceFilter;
         button.classList.toggle('is-on', isActive);
         button.classList.toggle('is-active', isActive);
         button.setAttribute('aria-pressed', String(isActive));
@@ -666,6 +1540,8 @@
           input.checked = visibleTodoSources.has(source);
         }
       });
+
+      renderTodoTagFilters(tagCounts);
       syncTodoFilterGlide();
     }
 
@@ -811,7 +1687,7 @@
         }
         return;
       }
-      if (todoSourceFilter !== 'all') {
+      if (todoSourceFilter !== 'all' || todoTagFilter !== null) {
         setTodoSourceFilter('all');
       }
       if (kind === 'due') {
@@ -1028,8 +1904,8 @@
       projectItems.forEach(item => {
         const category = item.project_category || '项目';
         const tagObj = getCustomTagById(item.tag_id);
-        const tagName = item.tag_name || tagObj?.name || '';
-        const tagColor = item.tag_color || tagObj?.color || '';
+        const tagName = tagObj?.name || item.tag_name || '';
+        const tagColor = tagObj?.color || item.tag_color || '';
         unified.push({
           id: `p${item.id}`,
           source: 'project',
@@ -1071,12 +1947,12 @@
         const hasTrack = item.track_id !== null && item.track_id !== undefined && item.track_id !== '';
         // Track steps are admitted via /api/projects/todos (projectItems) when due/highlighted/done;
         // undated/far-future pending steps stay in the right-rail Track card, while deferred steps fold below.
-        if (hasTrack && !deferred) {
+        if (hasTrack && (!deferred || item.done)) {
           return;
         }
         const tagObj = getCustomTagById(item.tag_id);
-        const tagName = item.tag_name || tagObj?.name || '';
-        const tagColor = item.tag_color || tagObj?.color || '';
+        const tagName = tagObj?.name || item.tag_name || '';
+        const tagColor = tagObj?.color || item.tag_color || '';
         unified.push({
           id: `x${item.id}`,
           source: 'custom',
@@ -1135,7 +2011,6 @@
       unified.forEach((item, index) => { item._stableIndex = index; });
 
       renderTodoSourceFilters(unified);
-      renderTodoTagFilters(unified);
       updateStatsBar(unified);
 
       // Render compact deadline list on Today overview
@@ -1150,17 +2025,21 @@
 
       const todayStr = getTodayDateString();
 
-      let filteredItems = todoSourceFilter === 'all'
-        ? unified
-        : unified.filter((item) => item.source === todoSourceFilter || (todoSourceFilter === 'project' && item.trackId != null));
+      let filteredItems = unified;
       if (todoTagFilter !== null) {
-        filteredItems = filteredItems.filter((item) => Number(item.tagId) === Number(todoTagFilter));
+        filteredItems = unified.filter((item) => Number(item.tagId) === Number(todoTagFilter));
+      } else if (todoSourceFilter === 'custom') {
+        filteredItems = unified.filter((item) => item.source === 'custom' && (item.tagId === null || item.tagId === undefined || item.tagId === ''));
+      } else if (todoSourceFilter !== 'all') {
+        filteredItems = unified.filter((item) => item.source === todoSourceFilter || (todoSourceFilter === 'project' && item.trackId != null));
       }
 
       if (filteredItems.length === 0) {
         const isFiltered = todoSourceFilter !== 'all' || todoTagFilter !== null;
         const emptyTitle = todoTagFilter !== null ? '该标签暂无待办事项' : (isFiltered ? '该来源暂无待办事项' : '没有待办事项');
-        const emptyDesc = isFiltered ? '切换筛选条件或查看全部待办。' : '写一句话就能记下新待办，连接平台后作业也会自动同步到这里。';
+        const emptyDesc = todoTagFilter !== null
+          ? '在上方直接添加新待办会自动归入此标签，或切回全部待办。'
+          : (isFiltered ? '切换筛选条件或查看全部待办。' : '写一句话就能记下新待办，连接平台后作业也会自动同步到这里。');
         const emptyCtaHtml = isFiltered
           ? '<button type="button" class="ui-button ui-button--secondary" onclick="setTodoSourceFilter(\'all\')">查看全部待办</button>'
           : '<button type="button" class="ui-button ui-button--primary" onclick="focusNewTodoComposer()">添加第一条待办</button>';
@@ -1309,16 +2188,21 @@
         let tagLabel = srcLabels[item.source] || item.type || '';
         let tagHtml = '';
         if (item.source === 'custom') {
-          const canInlineTag = !item.is_recurring;
-          const inlineAttr = canInlineTag
-            ? ` data-todo-tag-edit="${item.rawId}" data-tag-id="${item.tagId ?? ''}" tabindex="0" role="button" title="点击选择标签" aria-label="更改标签：${escapeHtml(item.tagName || '自定义')}"`
-            : '';
+          const targetKind = item.is_recurring ? 'recurring' : 'custom';
+          const seriesAttr = item.is_recurring ? ` data-series-id="${item.series_id}"` : '';
+          const inlineAttr = ` data-todo-tag-edit="${item.rawId}" data-tag-target-kind="${targetKind}"${seriesAttr} data-tag-id="${item.tagId ?? ''}" tabindex="0" role="button" title="点击选择或管理标签" aria-label="更改标签：${escapeHtml(item.tagName || '自定义')}"`;
           if (item.tagName) {
             tagLabel = item.tagName;
-            tagHtml = `<span class="ui-source-tag ui-source-tag--tagged${canInlineTag ? ' is-editable' : ''}" data-tag-color="${escapeHtml(item.tagColor || 'indigo')}"${inlineAttr}>${escapeHtml(item.tagName)}</span>`;
+            tagHtml = `<span class="ui-source-tag ui-source-tag--tagged is-editable" data-tag-color="${escapeHtml(item.tagColor || 'indigo')}"${inlineAttr}>${escapeHtml(item.tagName)}</span>`;
           } else {
             tagLabel = '自定义';
-            tagHtml = `<span class="ui-source-tag ui-source-tag--custom${canInlineTag ? ' is-editable' : ''}"${inlineAttr}>自定义</span>`;
+            tagHtml = `<span class="ui-source-tag ui-source-tag--custom is-editable"${inlineAttr}>自定义</span>`;
+          }
+        } else if (item.source === 'project') {
+          tagHtml = `<span class="ui-source-tag ui-source-tag--project">${escapeHtml(srcLabels.project)}</span>`;
+          if (item.projectKind === 'project_task' && item.tagName) {
+            const projTagAttr = ` data-todo-tag-edit="${item.taskId}" data-tag-target-kind="project" data-project-id="${item.projectId}" data-tag-id="${item.tagId ?? ''}" tabindex="0" role="button" title="点击更改标签" aria-label="更改标签：${escapeHtml(item.tagName)}"`;
+            tagHtml += `<span class="ui-source-tag ui-source-tag--tagged is-editable" data-tag-color="${escapeHtml(item.tagColor || 'indigo')}"${projTagAttr}>${escapeHtml(item.tagName)}</span>`;
           }
         } else if (tagLabel) {
           tagHtml = `<span class="ui-source-tag ui-source-tag--${item.source}">${escapeHtml(tagLabel)}</span>`;
@@ -1421,6 +2305,7 @@
               <span class="ui-count-pill">${group.items.length}</span>
             </div>
             <div class="todo-group-divider-line" aria-hidden="true"></div>
+            ${group.key === 'completed' ? '<button type="button" class="ui-button ui-button--text ui-button--sm todo-group-clear-btn" onclick="event.stopPropagation(); clearCompletedTodos();" onkeydown="event.stopPropagation();" aria-label="清空已完成">清空已完成</button>' : ''}
           </div>
           <div class="ui-collapse${isCollapsed ? ' is-collapsed' : ''}">
             <div class="todo-group-items ui-collapse__inner">${group.items.map(renderTodoItem).join('')}</div>
@@ -1580,6 +2465,65 @@
       },
     };
 
+    async function refreshCompletedTodoSurfaces() {
+      const tasks = [
+        fetchCustomTodos(),
+        typeof fetchProjectTodos === 'function' ? fetchProjectTodos() : Promise.resolve(),
+      ];
+      Object.entries(PLATFORM_COLLECTIONS).forEach(([platform, cfg]) => {
+        const configured = typeof isPlatformConfigured === 'function' ? isPlatformConfigured(platform) : false;
+        if (configured || (cfg.getItems && cfg.getItems().length > 0)) {
+          tasks.push(cfg.refresh());
+        }
+      });
+      await Promise.allSettled(tasks);
+      if (typeof loadTodaySchedule === 'function') loadTodaySchedule();
+    }
+    window.refreshCompletedTodoSurfaces = refreshCompletedTodoSurfaces;
+
+    async function clearCompletedTodos() {
+      const plainCustomCount = customItems.filter(
+        (t) => t.done && !t.is_recurring && (t.track_id === null || t.track_id === undefined || t.track_id === '')
+      ).length;
+      const recurringCount = customItems.filter((t) => t.done && t.is_recurring).length;
+      const trackCount = projectItems.filter((t) => t.done).length;
+      const platformCount = Object.values(PLATFORM_COLLECTIONS).reduce((sum, cfg) => {
+        const deleted = new Set(cfg.getDeleted ? cfg.getDeleted() : []);
+        const hidden = new Set(cfg.getHidden ? cfg.getHidden() : []);
+        const items = cfg.getItems ? cfg.getItems() : [];
+        return sum + items.filter((t) => !deleted.has(t.id) && (Boolean(t.done) || hidden.has(t.id))).length;
+      }, 0);
+      const archiveCount = recurringCount + trackCount + platformCount;
+      const totalCount = plainCustomCount + archiveCount;
+      if (totalCount === 0) {
+        showUiToast('当前没有可清理的已完成任务', { tone: 'info' });
+        return;
+      }
+
+      const parts = [];
+      if (plainCustomCount > 0) parts.push(`永久删除 ${plainCustomCount} 条普通自定义待办`);
+      if (archiveCount > 0) parts.push(`从首页隐藏 ${archiveCount} 条主线步骤/重复/平台任务（保留主线进度，且不会重新标为未完成）`);
+      const confirmed = await confirmUiAction({
+        title: '清空已完成任务',
+        message: `将${parts.join('，并')}。确认继续吗？`,
+        confirmLabel: '确认清空',
+        tone: plainCustomCount > 0 ? 'danger' : 'primary',
+      });
+      if (!confirmed) return;
+
+      try {
+        const result = await dashboardApi.requestJson('/api/todos/completed/clear', {
+          method: 'POST',
+        });
+        await refreshCompletedTodoSurfaces();
+        const cleared = Number(result.total_cleared ?? totalCount);
+        showUiToast(cleared > 0 ? `已清理 ${cleared} 项已完成任务` : '已完成列表已清空', { tone: 'success' });
+      } catch (error) {
+        showUiToast(error.message || '清空已完成失败，请稍后重试', { tone: 'danger' });
+      }
+    }
+    window.clearCompletedTodos = clearCompletedTodos;
+
     async function togglePlatformCompletion(platform, id, done) {
       const lockKey = `${platform}:${id}`;
       const cfg = PLATFORM_COLLECTIONS[platform];
@@ -1610,15 +2554,11 @@
           if (sendDone && cfg?.refresh) await cfg.refresh();
           if (todoDesiredToggleState.get(lockKey) === sendDone) {
             if (sendDone) {
-              if (!wasOverdue) {
-                showUiToast(`已完成「${shortTitle}」`, {
-                  tone: 'success',
-                  actionLabel: '撤销',
-                  onAction: () => togglePlatformCompletion(platform, id, true),
-                });
-              } else {
-                showUiToast(`已完成「${shortTitle}」（已过截止，自动清理）`, { tone: 'info' });
-              }
+              showUiToast(`已完成「${shortTitle}」`, {
+                tone: 'success',
+                actionLabel: '撤销',
+                onAction: () => togglePlatformCompletion(platform, id, true),
+              });
             } else {
               showUiToast(`已恢复「${shortTitle}」`, { tone: 'info' });
             }
@@ -2252,7 +3192,6 @@
       const input = document.getElementById('new-todo-input');
       const dueInput = document.getElementById('new-todo-due');
       const repeatSelect = document.getElementById('new-todo-repeat');
-      const tagSelect = document.getElementById('new-todo-tag');
       const submitBtn = document.getElementById('btn-add-todo') || document.querySelector('#add-todo-form button[type="submit"]');
       const errEl = document.getElementById('add-todo-error');
 
@@ -2265,16 +3204,21 @@
           : ('req-' + Date.now() + '-' + Math.random().toString(36).slice(2));
       }
 
-      let labels = [];
-      const parts = text.split(/\s+(#[^#\s]+)/);
-      let taskText = parts[0];
-      if (parts.length > 1) {
-        taskText = parts[0].trim();
-        labels = parts.slice(1).map(tag => tag.substring(1)).filter(tag => tag);
-      }
+      const hashTags = [];
+      const cleanedParts = [];
+      text.split(/\s+/).forEach((token) => {
+        if (/^#[^\s#]+$/.test(token)) {
+          hashTags.push(token.slice(1));
+        } else if (token) {
+          cleanedParts.push(token);
+        }
+      });
+      const taskText = cleanedParts.join(' ').trim() || text;
+      const primaryHashTag = hashTags[0] || '';
+      const labels = hashTags.slice(1);
 
       const repeatVal = repeatSelect ? repeatSelect.value : 'none';
-      const selectedTagId = (tagSelect && tagSelect.value && tagSelect.value !== '__create__') ? Number(tagSelect.value) : null;
+      const inheritedTagId = (!primaryHashTag && todoTagFilter !== null && !skipAutoComposerTag) ? Number(todoTagFilter) : null;
       const origBtnText = submitBtn ? submitBtn.textContent : '添加';
 
       isSubmittingTodo = true;
@@ -2303,7 +3247,7 @@
               first_due_date: dueInput.value || getTodayDateString(),
               interval_weeks: repeatVal === 'weekly' ? 1 : 2,
               details: labels.length ? ('标签: ' + labels.join(', ')) : '',
-              ...(selectedTagId !== null ? { tag_id: selectedTagId } : {}),
+              ...(primaryHashTag ? { tag: primaryHashTag } : (inheritedTagId !== null ? { tag_id: inheritedTagId } : {})),
               request_id: currentTodoRequestId,
             }),
           });
@@ -2315,7 +3259,7 @@
               text: taskText,
               due_date: dueInput.value,
               labels: labels,
-              ...(selectedTagId !== null ? { tag_id: selectedTagId } : {}),
+              ...(primaryHashTag ? { tag: primaryHashTag } : (inheritedTagId !== null ? { tag_id: inheritedTagId } : {})),
               request_id: currentTodoRequestId,
             }),
           });
@@ -2334,16 +3278,27 @@
           dueInput.value = '';
           delete dueInput.dataset.autoRepeatDefault;
           if (repeatSelect) repeatSelect.value = 'none';
-          if (tagSelect) tagSelect.value = '';
+          skipAutoComposerTag = false;
+          renderComposerTagContext();
           currentTodoRequestId = null;
 
-          if (todoSourceFilter !== 'all' && todoSourceFilter !== 'custom') {
+          const createdTagId = created?.todo?.tag_id ?? created?.series?.tag_id ?? null;
+          const createdTagName = created?.todo?.tag_name || created?.series?.tag_name || primaryHashTag || '';
+
+          document.getElementById('add-todo-form').dispatchEvent(new Event('todo:created'));
+          await Promise.all([fetchCustomTags(), fetchCustomTodos()]);
+
+          if (createdTagId != null) {
+            const matchesCurrentTag = todoTagFilter !== null && Number(todoTagFilter) === Number(createdTagId);
+            if (!matchesCurrentTag && (todoTagFilter !== null || todoSourceFilter !== 'all')) {
+              setTodoTagFilter(createdTagId);
+              showUiToast(`已归入标签「${createdTagName || getCustomTagById(createdTagId)?.name || ''}」`, { tone: 'info' });
+            }
+          } else if (todoTagFilter !== null || (todoSourceFilter !== 'all' && todoSourceFilter !== 'custom')) {
             setTodoSourceFilter('all');
             showUiToast('已添加到「自定义」，已切换至全部待办', { tone: 'info' });
           }
 
-          document.getElementById('add-todo-form').dispatchEvent(new Event('todo:created'));
-          await fetchCustomTodos();
           if (!window.matchMedia('(max-width: 768px)').matches) {
             input.focus({ preventScroll: true });
           }
@@ -2416,15 +3371,11 @@
           await fetchCustomTodos();
           if (todoDesiredToggleState.get(lockKey) === sendDone) {
             if (sendDone) {
-              if (!wasOverdue) {
-                showUiToast(`已完成「${shortTitle}」`, {
-                  tone: 'success',
-                  actionLabel: '撤销',
-                  onAction: () => toggleTodoCheck(id, true),
-                });
-              } else {
-                showUiToast(`已完成「${shortTitle}」（已过截止，自动清理）`, { tone: 'info' });
-              }
+              showUiToast(`已完成「${shortTitle}」`, {
+                tone: 'success',
+                actionLabel: '撤销',
+                onAction: () => toggleTodoCheck(id, true),
+              });
             } else {
               showUiToast(`已恢复「${shortTitle}」`, { tone: 'info' });
             }
@@ -2474,15 +3425,11 @@
           await fetchCustomTodos();
           if (todoDesiredToggleState.get(lockKey) === sendDone) {
             if (sendDone) {
-              if (!wasOverdue) {
-                showUiToast(`已完成「${shortTitle}」`, {
-                  tone: 'success',
-                  actionLabel: '撤销',
-                  onAction: () => toggleRecurringCheck(seriesId, origDate, true),
-                });
-              } else {
-                showUiToast(`已完成「${shortTitle}」（已过截止，自动清理）`, { tone: 'info' });
-              }
+              showUiToast(`已完成「${shortTitle}」`, {
+                tone: 'success',
+                actionLabel: '撤销',
+                onAction: () => toggleRecurringCheck(seriesId, origDate, true),
+              });
             } else {
               showUiToast(`已恢复「${shortTitle}」`, { tone: 'info' });
             }
@@ -2820,77 +3767,20 @@
 
 
     function startInlineTagEdit(pillEl) {
-      const id = parseInt(pillEl.dataset.todoTagEdit, 10);
-      if (!Number.isInteger(id)) return;
-      const currentTagId = pillEl.dataset.tagId || '';
-
-      const select = document.createElement('select');
-      select.className = 'ui-control inline-edit-tag-select';
-      select.setAttribute('aria-label', '选择自定义标签');
-
-      const noneOpt = document.createElement('option');
-      noneOpt.value = '';
-      noneOpt.textContent = '自定义（无标签）';
-      select.append(noneOpt);
-      customTags.forEach((tag) => {
-        const opt = document.createElement('option');
-        opt.value = String(tag.id);
-        opt.textContent = tag.name;
-        select.append(opt);
-      });
-      const manageOpt = document.createElement('option');
-      manageOpt.value = '__manage__';
-      manageOpt.textContent = '＋ 管理标签…';
-      select.append(manageOpt);
-      select.value = currentTagId;
-
-      pillEl.replaceWith(select);
-      select.focus();
-      let finished = false;
-
-      const finish = async (save) => {
-        if (finished) return;
-        finished = true;
-        const val = select.value;
-        select.replaceWith(pillEl);
-        if (val === '__manage__') {
-          openTagManagerModal();
-          return;
-        }
-        if (!save || val === currentTagId) return;
-        const nextTagId = val ? Number(val) : null;
-        const item = customItems.find((t) => Number(t.id) === id);
-        const tagObj = getCustomTagById(nextTagId);
-        const prev = item ? { tag_id: item.tag_id, tag_name: item.tag_name, tag_color: item.tag_color } : null;
-        if (item) {
-          item.tag_id = nextTagId;
-          item.tag_name = tagObj?.name || '';
-          item.tag_color = tagObj?.color || '';
-        }
-        renderUnifiedListNow();
-        try {
-          const payload = { tag_id: nextTagId };
-          if (item?.updated_at) payload.expected_updated_at = item.updated_at;
-          const resp = await fetch(`/api/custom/todos/${id}`, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload),
-          });
-          const data = await resp.json().catch(() => ({}));
-          if (!resp.ok || data.ok === false) throw new Error(data.error || '标签更新失败');
-          await fetchCustomTodos();
-        } catch (err) {
-          if (item && prev) Object.assign(item, prev);
-          renderUnifiedListNow();
-          showUiToast(err.message || '标签更新失败', { tone: 'danger' });
-        }
-      };
-
-      select.addEventListener('change', () => finish(true));
-      select.addEventListener('blur', () => finish(false));
-      select.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape') { e.preventDefault(); finish(false); }
-      });
+      if (!pillEl) return;
+      const kind = pillEl.dataset.tagTargetKind || 'custom';
+      const rawId = pillEl.dataset.todoTagEdit;
+      const currentTagId = pillEl.dataset.tagId ? Number(pillEl.dataset.tagId) : null;
+      const target = kind === 'project'
+        ? { kind: 'project', projectId: Number(pillEl.dataset.projectId), taskId: Number(rawId), currentTagId }
+        : kind === 'recurring'
+          ? { kind: 'recurring', seriesId: Number(pillEl.dataset.seriesId), id: rawId, currentTagId }
+          : { kind: 'custom', id: Number(rawId), currentTagId };
+      if (activeTagPopover && activeTagPopover.anchor === pillEl) {
+        closeTagPopover({ restoreFocus: false });
+        return;
+      }
+      openTagPopover(pillEl, target);
     }
 
 
@@ -2956,55 +3846,7 @@
     }
     if (typeof resetTodoRequestId === 'function') resetTodoRequestId();
   });
-  byId('new-todo-tag')?.addEventListener('change', (event) => {
-    if (event.target.value === '__create__') {
-      event.target.value = '';
-      openTagManagerModal({ selectOnCreate: true });
-    }
-    if (typeof resetTodoRequestId === 'function') resetTodoRequestId();
-  });
-  byId('btn-open-tag-manager')?.addEventListener('click', () => openTagManagerModal());
-
-  const tagManagerDialog = byId('tag-manager-dialog');
-  if (tagManagerDialog && window.uiDialog?.bindDialog) {
-    window.uiDialog.bindDialog(tagManagerDialog, {
-      onClose: () => { _tagSelectOpenerPending = false; },
-    });
-  }
-  byId('tag-create-form')?.addEventListener('submit', async (event) => {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const nameInput = byId('tag-create-name');
-    const colorSelect = byId('tag-create-color');
-    const errEl = byId('tag-manager-error');
-    const submitBtn = form.querySelector('[type="submit"]');
-    const name = nameInput?.value.trim() || '';
-    if (!name) return;
-    if (errEl) errEl.textContent = '';
-    if (submitBtn) submitBtn.disabled = true;
-    try {
-      const resp = await fetch('/api/tags', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, color: colorSelect?.value || 'indigo' }),
-      });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok || data.ok === false) throw new Error(data.error || '创建标签失败');
-      if (nameInput) nameInput.value = '';
-      const shouldSelect = _tagSelectOpenerPending;
-      await fetchCustomTags();
-      if (shouldSelect && data.tag?.id != null) {
-        const tagSel = byId('new-todo-tag');
-        if (tagSel) tagSel.value = String(data.tag.id);
-        closeTagManagerModal();
-      }
-      showUiToast(`已创建标签「${data.tag?.name || name}」`, { tone: 'success' });
-    } catch (error) {
-      if (errEl) errEl.textContent = error.message || '创建标签失败';
-    } finally {
-      if (submitBtn) submitBtn.disabled = false;
-    }
-  });
+  setupHashTagAutocomplete();
 
   byId('btn-refresh')?.addEventListener('click', async () => {
     if (workspaceRefreshing) return;
@@ -3052,7 +3894,16 @@
   byId('todo-source-select')?.addEventListener('change', (event) => setTodoSourceFilter(event.target.value));
   byId('todo-source-filters')?.addEventListener('click', (event) => {
     const button = event.target.closest('[data-todo-source]');
-    if (button) setTodoSourceFilter(button.dataset.todoSource);
+    if (button) setTodoSourceFilter(button.dataset.todoSource, { allowToggleOff: true });
+  });
+  byId('btn-add-tag')?.addEventListener('click', (event) => {
+    event.stopPropagation();
+    const addBtn = byId('btn-add-tag');
+    if (activeTagPopover && activeTagPopover.anchor === addBtn) {
+      closeTagPopover({ restoreFocus: false });
+    } else {
+      openTagPopover(addBtn, null);
+    }
   });
   byId('todo-source-visibility-options')?.addEventListener('change', (event) => {
     const input = event.target.closest('[data-todo-source-visibility]');
@@ -3061,6 +3912,9 @@
   document.addEventListener('click', (event) => {
     const manager = byId('todo-source-manager');
     if (manager?.open && !manager.contains(event.target)) manager.removeAttribute('open');
+    if (activeTagPopover && !event.target.closest('.todo-tag-popover, [data-todo-tag-edit], #btn-add-tag, .todo-tag-active-edit, dialog')) {
+      closeTagPopover({ restoreFocus: false });
+    }
     if (openMobileActionItemId && !event.target.closest('.todo-row .item-mobile-actions, .todo-row .mobile-action-trigger, dialog')) {
       closeMobileActions();
     }
@@ -3068,6 +3922,9 @@
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
       byId('todo-source-manager')?.removeAttribute('open');
+      if (activeTagPopover && !document.querySelector('dialog[open]')) {
+        closeTagPopover({ restoreFocus: true });
+      }
       if (openMobileActionItemId && !document.querySelector('dialog[open]') && !event.target?.closest?.('dialog')) {
         const insideActions = Boolean(document.activeElement?.closest('.item-mobile-actions'));
         closeMobileActions({ restoreFocus: insideActions });

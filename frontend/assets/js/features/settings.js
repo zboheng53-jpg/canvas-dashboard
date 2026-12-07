@@ -114,6 +114,50 @@ async function deleteCurrentAccount() {
   });
 }
 
+let currentCompletedRetentionDays = 7;
+
+function syncCompletedRetentionUI(days) {
+  const parsed = Number(days);
+  const validDays = [0, 3, 7, 14, 30].includes(parsed) ? parsed : 7;
+  currentCompletedRetentionDays = validDays;
+  document.querySelectorAll('[data-completed-retention]').forEach((btn) => {
+    const active = Number(btn.dataset.completedRetention) === validDays;
+    btn.classList.toggle('is-active', active);
+    btn.classList.toggle('is-on', active);
+    btn.setAttribute('aria-pressed', String(active));
+  });
+  const statusEl = document.getElementById('completed-retention-status');
+  if (statusEl) {
+    statusEl.textContent = validDays === 0
+      ? '已关闭自动清理：已完成任务会一直留在首页「已完成」中，也可随时在列表标题栏点击「清空已完成」。'
+      : `当前保留 ${validDays} 天内的已完成任务；超期后普通待办将自动删除，主线步骤、重复待办与平台作业仅从首页隐藏。`;
+  }
+}
+window.syncCompletedRetentionPreference = syncCompletedRetentionUI;
+
+async function setCompletedRetentionDays(days) {
+  const targetDays = Number(days);
+  if (![0, 3, 7, 14, 30].includes(targetDays)) return;
+  const previousDays = currentCompletedRetentionDays;
+  syncCompletedRetentionUI(targetDays);
+  try {
+    const data = await dashboardApi.requestJson('/api/dashboard/preferences', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ completed_retention_days: targetDays }),
+    });
+    syncCompletedRetentionUI(data.completed_retention_days ?? targetDays);
+    const msg = targetDays === 0 ? '已关闭已完成任务自动清理' : `已完成任务保留时长已设为 ${targetDays} 天`;
+    window.uiToast?.show(msg, { tone: 'success' });
+    if (typeof window.refreshCompletedTodoSurfaces === 'function') {
+      await window.refreshCompletedTodoSurfaces();
+    }
+  } catch (error) {
+    syncCompletedRetentionUI(previousDays);
+    window.uiToast?.show(error.message || '清理设置保存失败', { tone: 'danger' });
+  }
+}
+
 (function initializeSettingsFeature() {
   const form = document.getElementById('account-delete-form');
   form?.addEventListener('submit', (event) => {
@@ -122,6 +166,9 @@ async function deleteCurrentAccount() {
   });
   document.getElementById('account-delete-password')?.addEventListener('input', syncDeleteAccountForm);
   document.getElementById('account-delete-confirmation')?.addEventListener('input', syncDeleteAccountForm);
+  document.querySelectorAll('[data-completed-retention]').forEach((btn) => {
+    btn.addEventListener('click', () => setCompletedRetentionDays(btn.dataset.completedRetention));
+  });
   document.querySelectorAll('#dashboard-view-settings details.settings-disclosure').forEach((detailsEl) => {
     window.uiMotion?.enhanceDisclosure(detailsEl);
   });

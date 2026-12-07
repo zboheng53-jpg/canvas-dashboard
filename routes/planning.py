@@ -1,4 +1,5 @@
 """Browser routes for todos, projects, schedules and the unified workspace."""
+import dashboard_preferences
 import logging
 import project_store
 import recurring_todo_store
@@ -35,6 +36,7 @@ from services.workspace import (
     _recurring_todo_update_response,
     _recurring_todos_list_response,
     _load_todos,
+    _purge_expired_completed_custom_todos,
     _schedule_item_payload,
     _schedule_overlap,
     _schedule_update_payload,
@@ -45,6 +47,7 @@ from services.workspace import (
     _workspace_actions_response,
     _workspace_agenda_response,
     _workspace_day,
+    clear_completed_todos,
 )
 from storage import locked_json_update
 from web_common import CST, api_error, invalid_request_response, read_json_request
@@ -90,16 +93,24 @@ def api_custom_todos():
             return invalid_request_response()
         return jsonify({"ok": True, "todo": _create_custom_action(username, data)})
 
-    today = datetime.now(CST).date()
+    now_cst = datetime.now(CST)
+    today = now_cst.date()
     today_iso = today.isoformat()
+    retention_days = dashboard_preferences.completed_retention_days(username)
     tags_by_id = tag_store.tag_map(username)
     tracks_by_id = {t["id"]: t for t in project_store.load_state(username)["projects"]}
     todos = [
         _project_todo_fields(username, t, tags_by_id=tags_by_id, tracks_by_id=tracks_by_id, today_iso=today_iso)
-        for t in _load_todos(username)
+        for t in _purge_expired_completed_custom_todos(username, retention_days, now=now_cst)
     ]
 
-    for r_item in recurring_todo_store.get_homepage_items(username, today=today, include_completed=True):
+    for r_item in recurring_todo_store.get_homepage_items(
+        username,
+        today=today,
+        include_completed=True,
+        completed_retention_days=retention_days,
+        exclude_archived=True,
+    ):
         tag = tags_by_id.get(r_item.get("tag_id")) if isinstance(r_item.get("tag_id"), int) else None
         t_state = r_item.get("tracking_state") or "active"
         snooze_until = r_item.get("snooze_until")
@@ -184,6 +195,7 @@ def api_custom_todo_item(todo_id):
                         was_done = bool(t.get("done"))
                         t["done"] = data["done"]
                         t["completed_at"] = now if data["done"] else None
+                        t.pop("completed_archived", None)
                         if data["done"] and not was_done:
                             result["became_done"] = True
                     if "text" in fields:
@@ -460,9 +472,22 @@ def api_projects_overview():
     })
 
 
+@bp.route("/api/todos/completed/clear", methods=["POST"])
+def api_clear_completed_todos():
+    summary = clear_completed_todos(session["username"], actor="web")
+    return jsonify({"ok": True, **summary})
+
+
 @bp.route("/api/projects/todos")
 def api_project_todos():
-    items = _project_todo_items(session["username"], include_completed=True)
+    username = session["username"]
+    retention_days = dashboard_preferences.completed_retention_days(username)
+    items = _project_todo_items(
+        username,
+        include_completed=True,
+        completed_retention_days=retention_days,
+        exclude_archived=True,
+    )
     items.sort(key=lambda item: (item.get("due_date") or "9999-12-31", item["project_id"], item["id"]))
     return jsonify({"ok": True, "items": items, "count": len(items)})
 

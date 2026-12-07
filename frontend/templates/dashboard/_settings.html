@@ -26,6 +26,23 @@
         </div>
       </section>
 
+      <section class="ui-card-section settings-item" aria-labelledby="settings-completed-cleanup-title">
+        <div class="settings-section-heading"><span class="ui-section-label manager-section-index">待办</span><h2 class="ui-card__title" id="settings-completed-cleanup-title">已完成任务自动清理</h2></div>
+        <div class="settings-section-content">
+          <div class="appearance-mode-row">
+            <span class="ui-label settings-field-label" id="completed-retention-label">保留时长</span>
+            <div class="ui-segmented" role="group" aria-labelledby="completed-retention-label">
+              <button type="button" class="ui-button ui-button--choice" data-completed-retention="3" aria-pressed="false">3 天</button>
+              <button type="button" class="ui-button ui-button--choice" data-completed-retention="7" aria-pressed="true">7 天</button>
+              <button type="button" class="ui-button ui-button--choice" data-completed-retention="14" aria-pressed="false">14 天</button>
+              <button type="button" class="ui-button ui-button--choice" data-completed-retention="30" aria-pressed="false">30 天</button>
+              <button type="button" class="ui-button ui-button--choice" data-completed-retention="0" aria-pressed="false">关闭</button>
+            </div>
+          </div>
+          <p class="ui-help" id="completed-retention-status" role="status">普通自定义待办超期后自动删除；主线步骤、重复待办与平台作业仅从首页「已完成」隐藏，不影响主线进度或重新标为未完成。</p>
+        </div>
+      </section>
+
       <section class="ui-card-section settings-item settings-account-overview" aria-labelledby="settings-account-title">
         <div class="settings-section-heading"><span class="ui-section-label manager-section-index">账号</span><h2 class="ui-card__title" id="settings-account-title">当前账号</h2></div>
         <div class="settings-section-content settings-account-row">

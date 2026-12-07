@@ -10,7 +10,7 @@ import schedule_store
 import tag_store
 import tongji_oj_client
 import workspace_agenda
-from platform_state import include_completed_items
+from platform_state import include_completed_items, is_completed_expired
 import zhihuishu_store
 import zhixuemeng_client
 from action_contract import (
@@ -127,7 +127,98 @@ def _project_todo_fields(username, todo, *, tags_by_id=None, tracks_by_id=None, 
         "tracking_state": t_state,
         "snooze_until": snooze_until,
         "last_reviewed_at": todo.get("last_reviewed_at"),
-        "is_deferred": is_deferred(t_state, snooze_until, today_iso=today_iso),
+        "completed_archived": bool(todo.get("completed_archived", False)),
+        "is_deferred": False if todo.get("done") else is_deferred(t_state, snooze_until, today_iso=today_iso),
+    }
+
+
+def _plain_custom_completed_ts(todo: dict) -> str | None:
+    return (
+        todo.get("completed_at")
+        or todo.get("updated_at")
+        or todo.get("due_date")
+        or todo.get("created_at")
+    )
+
+
+def _purge_expired_completed_custom_todos(username: str, retention_days: int | None, now: datetime | None = None) -> list[dict]:
+    todos = _load_todos(username)
+    if retention_days is None or retention_days <= 0:
+        return todos
+    now_ref = now or datetime.now(CST)
+    has_expired = any(
+        t.get("done")
+        and t.get("track_id") is None
+        and is_completed_expired(_plain_custom_completed_ts(t), retention_days, now_ref)
+        for t in todos
+    )
+    if not has_expired:
+        return todos
+
+    deleted_ids: list[int] = []
+
+    def remove_expired(current):
+        remaining = []
+        for t in _normalize_todos(current):
+            if (
+                t.get("done")
+                and t.get("track_id") is None
+                and is_completed_expired(_plain_custom_completed_ts(t), retention_days, now_ref)
+            ):
+                deleted_ids.append(t["id"])
+            else:
+                remaining.append(t)
+        return remaining
+
+    remaining = locked_json_update(_todos_file(username), [], remove_expired)
+    for tid in deleted_ids:
+        _emit_ledger(username, "custom_todo", "deleted", tid, {"id": tid}, actor="system")
+    return _normalize_todos(remaining)
+
+
+def clear_completed_todos(username: str, *, actor: str = "web") -> dict:
+    """Delete plain completed custom todos and archive completed track/recurring/platform items."""
+    project_store.ensure_migrated(username, base_dir=user_dir(username))
+    deleted_ids: list[int] = []
+    archived_track_count = {"value": 0}
+
+    def apply_todos(current):
+        remaining = []
+        for t in _normalize_todos(current):
+            if t.get("done") and t.get("track_id") is None:
+                deleted_ids.append(t["id"])
+                continue
+            if t.get("done") and t.get("track_id") is not None and not t.get("completed_archived"):
+                t["completed_archived"] = True
+                archived_track_count["value"] += 1
+            remaining.append(t)
+        return remaining
+
+    locked_json_update(_todos_file(username), [], apply_todos)
+    for tid in deleted_ids:
+        _emit_ledger(username, "custom_todo", "deleted", tid, {"id": tid}, actor=actor)
+
+    archived_recurring_count = recurring_todo_store.archive_completed_occurrences(username)
+    archived_platform_count = 0
+    for source in ("canvas", "haoke", "zhixuemeng", "zhihuishu", "ketangpai", "tongjioj"):
+        store, _ = _platform_state_store(username, source, "0")
+        archive_fn = getattr(store, "archive_completed", None)
+        if callable(archive_fn):
+            archived_platform_count += int(archive_fn(username) or 0)
+
+    deleted_custom_count = len(deleted_ids)
+    total_cleared = (
+        deleted_custom_count
+        + archived_track_count["value"]
+        + archived_recurring_count
+        + archived_platform_count
+    )
+    return {
+        "deleted_custom_count": deleted_custom_count,
+        "archived_track_count": archived_track_count["value"],
+        "archived_recurring_count": archived_recurring_count,
+        "archived_platform_count": archived_platform_count,
+        "total_cleared": total_cleared,
     }
 
 
@@ -1086,6 +1177,7 @@ def _workspace_action_response(username, ref):
                             was_done = bool(todo.get("done"))
                             todo["done"] = fields["done"]
                             todo["completed_at"] = now if fields["done"] else None
+                            todo.pop("completed_archived", None)
                             if fields["done"] and not was_done:
                                 became_done["value"] = True
                         migrate_plan(todo)
@@ -1168,9 +1260,21 @@ def _workspace_action_response(username, ref):
     return jsonify({"ok": True, "action": action, "schedules": []})
 
 
-def _project_todo_items(username, *, include_completed=False):
+def _project_todo_items(
+    username,
+    *,
+    include_completed=False,
+    completed_retention_days: int | None = None,
+    exclude_archived: bool = False,
+):
     today = datetime.now(CST).date()
-    return project_store.todo_items(username, today=today, include_completed=include_completed)
+    return project_store.todo_items(
+        username,
+        today=today,
+        include_completed=include_completed,
+        completed_retention_days=completed_retention_days,
+        exclude_archived=exclude_archived,
+    )
 
 
 def _aggregate_agent_todos(username: str, source: str = "all", status: str = "pending", _include_focus: bool = True, *, include_ignored=False) -> list[dict]:
@@ -1409,6 +1513,7 @@ def _complete_agent_todo(username: str, todo_id: str, source: str = "custom") ->
                     if t["id"] == int_id or str(t["id"]) == str(todo_id):
                         t["done"] = True
                         t["completed_at"] = _todo_timestamp()
+                        t.pop("completed_archived", None)
                         t["updated_at"] = _todo_timestamp()
                         found["value"] = True
                         found["todo"] = dict(t)

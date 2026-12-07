@@ -320,15 +320,6 @@
     border-radius: 8px !important;
   }
 
-  .add-todo-form .new-todo-tag-select {
-    flex: 1 1 auto !important;
-    min-width: 84px !important;
-    max-width: none !important;
-    height: 38px !important;
-    font-size: 12px !important;
-    border-radius: 8px !important;
-  }
-
   .add-todo-form button {
     height: 38px !important;
     padding: 0 16px !important;
@@ -360,6 +351,19 @@
     font-size: 11px !important;
     min-height: 26px !important;
     margin-right: 0 !important;
+  }
+
+  .todo-source-filters .todo-filter-divider,
+  .todo-source-filters .todo-tag-add-btn,
+  .todo-source-filters .todo-tag-active-edit {
+    flex-shrink: 0 !important;
+  }
+
+  .todo-source-filters .todo-tag-add-btn {
+    min-height: 26px !important;
+    height: 26px !important;
+    padding: 0 9px !important;
+    font-size: 11px !important;
   }
 
   /* Title first; one aligned row for origin and deadline/plan. */
