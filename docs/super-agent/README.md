@@ -15,6 +15,8 @@
 | `meeting02.md` | 第二次会议需求草稿（PA 生态位叙事） | 同名 |
 | `meeting02-guide.md` | 第二次会议讲解提纲 | 同名 |
 | `meeting02-visual.html` | 第二次会议自包含可视化页面（800KB，单文件） | 同名 |
+| `architecture-notes.md` | 架构边界与 4 项待验证 PoC 假设留档 | `AGENTS.md` |
+| `assets/studyhub-reference.png` | StudyHub 实机界面参考截图（`meeting02-visual.html` 素材来源） | `image.png` |
 
 ## 脱敏说明
 
