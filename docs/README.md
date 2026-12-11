@@ -15,6 +15,7 @@
 - `../design.md`: UI style guide, Figma-to-CSS token map, component rules, and responsive layout constraints.
 - `../deploy/zhihuishu-login-tunnel.md`: concrete 智慧树 and Tongji browser-login production runbook.
 - `../AGENTS.md`: coding-agent rules and current implementation contracts.
+- `super-agent/`: planning baseline for the Super-Agent transformation (roadmap, MCP v2 plan and redo spec, meeting notes); merged from the former `super  agent` workspace on 2026-12-11, server connection details sanitized out.
 
 ## Historical
 
