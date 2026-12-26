@@ -263,8 +263,8 @@
 
     let canvasPollTimer = null;
     let canvasLoadVersion = 0;
-    function applyCanvasTodos(result, { deferRender = false } = {}) {
-      recordPlatformSync('canvas', result);
+    function applyCanvasTodos(result, { deferRender = false, skipSyncRecord = false } = {}) {
+      if (!skipSyncRecord) recordPlatformSync('canvas', result);
       if (result.sync?.refreshing) {
         canvasPollTimer = setTimeout(() => fetchCanvasTodos(false, true), 2000);
       }
@@ -317,7 +317,8 @@
         const resp = await fetch(`/api/canvas/todos${params.size ? '?' + params : ''}`);
         const result = await resp.json();
         if (version !== canvasLoadVersion) return;
-        applyCanvasTodos(result);
+        recordPlatformSync('canvas', result);
+        applyCanvasTodos(result, { skipSyncRecord: true });
       } catch (e) {
         if (version !== canvasLoadVersion) return;
         setCardStatus('canvas', '同步失败', 'attention');
@@ -331,8 +332,8 @@
     // ---- Haoke Todos ----
     let haokePollTimer = null;
     let haokeLoadVersion = 0;
-    function applyHaokeTodos(result, { deferRender = false } = {}) {
-      recordPlatformSync('haoke', result);
+    function applyHaokeTodos(result, { deferRender = false, skipSyncRecord = false } = {}) {
+      if (!skipSyncRecord) recordPlatformSync('haoke', result);
       if (result.sync?.refreshing) haokePollTimer = setTimeout(() => fetchHaokeTodos(false, true), 2000);
 
       if (result.need_setup && result.sync?.connection_state !== 'disconnected') {
@@ -381,7 +382,8 @@
         const resp = await fetch(`/api/haoke/todos${params.size ? '?' + params : ''}`);
         const result = await resp.json();
         if (version !== haokeLoadVersion) return;
-        applyHaokeTodos(result);
+        recordPlatformSync('haoke', result);
+        applyHaokeTodos(result, { skipSyncRecord: true });
       } catch (e) {
         if (version !== haokeLoadVersion) return;
         setCardStatus('haoke', '同步失败', 'attention');
@@ -425,8 +427,8 @@
 
     // ---- Zhixuemeng Todos ----
     let zhixuemengPollTimer = null;
-    function applyZhixuemengTodos(result, { deferRender = false } = {}) {
-      recordPlatformSync('zhixuemeng', result);
+    function applyZhixuemengTodos(result, { deferRender = false, skipSyncRecord = false } = {}) {
+      if (!skipSyncRecord) recordPlatformSync('zhixuemeng', result);
       if (result.sync?.refreshing) zhixuemengPollTimer = setTimeout(() => fetchZhixuemengTodos(false, true), 2000);
 
       if (result.need_setup && result.sync?.connection_state !== 'disconnected') {
@@ -469,7 +471,8 @@
       try {
         const resp = await fetch('/api/zhixuemeng/todos' + (refresh ? '?refresh=1' : cacheOnly ? '?cache_only=1' : ''));
         const result = await resp.json();
-        applyZhixuemengTodos(result);
+        recordPlatformSync('zhixuemeng', result);
+        applyZhixuemengTodos(result, { skipSyncRecord: true });
       } catch (e) {
         setCardStatus('zhixuemeng', '同步失败', 'attention');
         recordPlatformFailure('zhixuemeng');
@@ -778,8 +781,8 @@
     }
 
     // ---- Zhihuishu Todos ----
-    function applyZhihuishuTodos(result, { deferRender = false } = {}) {
-      recordPlatformSync('zhihuishu', result);
+    function applyZhihuishuTodos(result, { deferRender = false, skipSyncRecord = false } = {}) {
+      if (!skipSyncRecord) recordPlatformSync('zhihuishu', result);
 
       if (result.need_setup && result.sync?.connection_state !== 'disconnected') {
         const needsRelogin = Boolean((result.data && result.data.length) || result.sync?.connection_state === 'needs_reauth');
@@ -815,7 +818,8 @@
       try {
         const resp = await fetch('/api/zhihuishu/todos');
         const result = await resp.json();
-        applyZhihuishuTodos(result);
+        recordPlatformSync('zhihuishu', result);
+        applyZhihuishuTodos(result, { skipSyncRecord: true });
       } catch (e) {
         setCardStatus('zhihuishu', '同步失败', 'attention');
         recordPlatformFailure('zhihuishu');

@@ -1,12 +1,15 @@
 """Aggregated first-screen bootstrap endpoint with weak ETag / 304 support."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from datetime import datetime, timedelta
 import hashlib
+import json
 import os
+import threading
 import time
 
-from flask import Blueprint, jsonify, request, session
+from flask import Blueprint, Response, jsonify, request, session
 
 import dashboard_preferences
 import http_sync
@@ -53,6 +56,31 @@ _CACHE_FILENAMES = {
     "ketangpai": "ketangpai_cache.json",
     "tongjioj": "tongjioj_cache.json",
 }
+
+_BOOTSTRAP_CACHE_MAX_ENTRIES = 2048
+_bootstrap_cache_lock = threading.Lock()
+_bootstrap_cache: OrderedDict[tuple[str, str, int], bytes] = OrderedDict()
+
+
+def clear_bootstrap_cache() -> None:
+    with _bootstrap_cache_lock:
+        _bootstrap_cache.clear()
+
+
+def _cache_get(key: tuple[str, str, int]) -> bytes | None:
+    with _bootstrap_cache_lock:
+        value = _bootstrap_cache.get(key)
+        if value is not None:
+            _bootstrap_cache.move_to_end(key)
+        return value
+
+
+def _cache_put(key: tuple[str, str, int], value: bytes) -> None:
+    with _bootstrap_cache_lock:
+        _bootstrap_cache[key] = value
+        _bootstrap_cache.move_to_end(key)
+        while len(_bootstrap_cache) > _BOOTSTRAP_CACHE_MAX_ENTRIES:
+            _bootstrap_cache.popitem(last=False)
 
 
 def _tjoj_is_refreshing(username: str) -> bool:
@@ -507,6 +535,23 @@ def api_bootstrap():
     if _if_none_match_hit(request.headers.get("If-None-Match"), etag):
         return "", 304, {"ETag": etag}
 
+    clock = {
+        "time": now_cst.strftime("%H:%M:%S"),
+        "date": today_iso,
+        "weekday": _WEEKDAYS[now_cst.weekday()],
+        "iso": now_cst.isoformat(),
+    }
+    clock_bytes = json.dumps(clock, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    cache_key = (str(user_dir(username)), etag, int(time.time() // 60))
+    cached_tail = _cache_get(cache_key)
+    if cached_tail is not None:
+        return Response(
+            b'{"clock":' + clock_bytes + b"," + cached_tail,
+            status=200,
+            mimetype="application/json",
+            headers={"ETag": etag},
+        )
+
     # Shared single reads for the whole bootstrap response
     preferences = dashboard_preferences.load(username)
     retention_days = int(
@@ -522,13 +567,7 @@ def api_bootstrap():
     sync_platforms = platform_sync.load(username)["platforms"]
     subtask_records = read_json_file(user_dir(username) / "external_subtasks.json", {})
 
-    # Clock & Term
-    clock = {
-        "time": now_cst.strftime("%H:%M:%S"),
-        "date": today_iso,
-        "weekday": _WEEKDAYS[now_cst.weekday()],
-        "iso": now_cst.isoformat(),
-    }
+    # Term
     term_label, week_num, semester_start = get_term_info(now_cst)
     is_holiday, holiday_name = _check_today_holiday(now_cst)
     term = {
@@ -607,10 +646,9 @@ def api_bootstrap():
         if platforms[p].get("sync", {}).get("connection_state") == "needs_reauth"
     ]
 
-    response = jsonify({
+    rest_payload = {
         "ok": True,
         "today_shanghai": today_iso,
-        "clock": clock,
         "term": term,
         "weather": weather,
         "preferences": preferences,
@@ -622,6 +660,12 @@ def api_bootstrap():
         "agenda": agenda,
         "platforms": platforms,
         "reauth_platforms": reauth_platforms,
-    })
-    response.headers["ETag"] = etag
-    return response
+    }
+    rest_bytes = json.dumps(rest_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")[1:]
+    _cache_put(cache_key, rest_bytes)
+    return Response(
+        b'{"clock":' + clock_bytes + b"," + rest_bytes,
+        status=200,
+        mimetype="application/json",
+        headers={"ETag": etag},
+    )

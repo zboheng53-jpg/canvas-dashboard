@@ -266,7 +266,9 @@ def test_account_delete_clears_haoke_token_cache(isolated_data):
         haoke_client._token_cache.pop("otheruser", None)
 
 
-def test_browser_first_screen_uses_single_bootstrap_request(live_app, browser):
+def test_browser_first_screen_uses_single_bootstrap_request(live_app, browser, monkeypatch):
+    # Ensure authoring JS is served even if a checkout has a stale built/manifest.json.
+    monkeypatch.setattr(dashboard_app, "_asset_manifest", {})
     page = browser.new_page()
     api_requests = []
     page.on(
