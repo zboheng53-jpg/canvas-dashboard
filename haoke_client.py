@@ -39,13 +39,46 @@ TASK_TYPE_MAP = {
     60: "考试", 70: "通知", 80: "线下活动",
 }
 
+TASK_TYPE_TO_ITEM_TYPE = {
+    10: "checkin",
+    20: "material",
+    25: "material",
+    30: "assignment",
+    35: "assignment",
+    40: "quiz",
+    45: "quiz",
+    50: "other",
+    60: "exam",
+    70: "notice",
+    80: "other",
+}
+
+RETENTION_DAYS = 30
 KEY_FILE = DATA_DIR / ".encryption_key"
 
 # In-memory token cache, keyed by username
 _token_cache: dict[str, dict] = {}
 HAOKE_CACHE_TTL_SECONDS = 30 * 60
-_refreshing_users: set[str] = set()
 _refresh_lock = threading.Lock()
+_AUTH_ERROR_CODES = {401, 403, 10001, 10002, 20001, 20002, 40001, "401", "403", "10001", "10002"}
+_AUTH_ERROR_KEYWORDS = ("token", "登录", "过期", "失效", "未授权", "unauthorized", "expired", "认证失败")
+
+
+class HaokeAuthError(Exception):
+    """Raised when Haoke API rejects or expires the bearer token."""
+
+
+class HaokeApiError(Exception):
+    """Raised when Haoke API returns a non-auth error or fails over network."""
+
+
+def _is_auth_error(code=None, message: str = "", http_status: int | None = None) -> bool:
+    if http_status in (401, 403):
+        return True
+    if code in _AUTH_ERROR_CODES:
+        return True
+    msg_lower = str(message or "").lower()
+    return any(kw in msg_lower for kw in _AUTH_ERROR_KEYWORDS)
 
 # ---- Fernet key management for local password encryption ----
 
@@ -242,6 +275,36 @@ def _get_token(username: str) -> str | None:
 # ---- Todo fetching ----
 
 
+def _merge_retained_items(
+    fresh_items: list[dict],
+    old_items: list[dict],
+    *,
+    now: datetime | None = None,
+    retention_days: int = RETENTION_DAYS,
+) -> list[dict]:
+    """Retain previously cached unfinished items whose due date is within retention_days."""
+    now_cst = now.astimezone(CST) if now and now.tzinfo else (now.replace(tzinfo=CST) if now else datetime.now(CST))
+    cutoff = now_cst - timedelta(days=retention_days)
+    merged = list(fresh_items)
+    seen_ids = {item.get("id") for item in merged}
+
+    for old in old_items or []:
+        if not isinstance(old, dict):
+            continue
+        item_id = old.get("id")
+        if item_id in seen_ids:
+            continue
+        if old.get("remote_status") == "submitted":
+            continue
+        due_ts = _parse_date(old.get("due_ts"))
+        if due_ts is not None and due_ts >= cutoff:
+            merged.append(old)
+            seen_ids.add(item_id)
+
+    merged.sort(key=lambda x: (0 if x.get("due_ts") else 1, x.get("due_ts") or ""))
+    return merged
+
+
 def fetch_haoke_todos(username: str, publish=True) -> dict:
     """Fetch todo items from haoke platform.
 
@@ -252,22 +315,59 @@ def fetch_haoke_todos(username: str, publish=True) -> dict:
 
     token = _get_token(username)
     if not token:
-        return {"ok": False, "error": "好课平台登录失败，请检查账号密码", "data": []}
+        return {
+            "ok": False,
+            "error": "好课平台登录失败，请检查账号密码",
+            "data": [],
+            "code": "needs_reauth",
+            "needs_reauth": True,
+        }
+
+    cache_file = user_dir(username) / "haoke_cache.json"
+    old_items = read_json_file(cache_file, []) if cache_file.exists() else []
 
     try:
-        items = _fetch_all_todos(token)
+        try:
+            items = _fetch_all_todos(token)
+        except HaokeAuthError:
+            logger.info("Haoke token rejected, retrying once after re-login")
+            _token_cache.pop(username, None)
+            new_token = _get_token(username)
+            if not new_token:
+                fallback = _fallback_cache(username)
+                fallback.update(
+                    code="needs_reauth",
+                    needs_reauth=True,
+                    error="好课登录态已失效，自动重登失败，请重新配置账号密码",
+                )
+                return fallback
+            items = _fetch_all_todos(new_token)
+
+        merged = _merge_retained_items(items, old_items)
         # Cache on success
         if publish:
-            cache_file = user_dir(username) / "haoke_cache.json"
-            write_json_file(cache_file, items)
-        return {"ok": True, "data": items, "cached": False}
+            write_json_file(cache_file, merged)
+        return {"ok": True, "data": merged, "cached": False}
+    except HaokeAuthError:
+        logger.warning("Haoke auth failed after retry")
+        fallback = _fallback_cache(username)
+        fallback.update(
+            code="needs_reauth",
+            needs_reauth=True,
+            error="好课登录态已失效，请重新配置账号密码",
+        )
+        return fallback
     except Exception as e:
         logger.warning("Haoke todo fetch failed (%s)", type(e).__name__)
         return _fallback_cache(username)
 
 
-def _fetch_my_courses(token: str) -> list[dict]:
-    """Fetch the user's enrolled courses with classId and instanceId."""
+def _fetch_my_courses(token: str, session: requests.Session | None = None) -> list[dict]:
+    """Fetch the user's enrolled courses with classId and instanceId.
+
+    Fail-closed: raises HaokeAuthError on auth failure and HaokeApiError on any
+    HTTP/API/network error rather than returning [] and overwriting valid cache.
+    """
     headers = {
         "__tenant__": "tongji",
         "Content-Type": "application/json",
@@ -275,23 +375,53 @@ def _fetch_my_courses(token: str) -> list[dict]:
         "User-Agent": "Mozilla/5.0",
     }
     try:
-        r = requests.post(
-            f"{BASE_URL}/api/teach/instance/listMyClass",
-            json={"requestId": str(uuid.uuid4())},
-            headers=headers,
-            timeout=15,
-        )
-        data = r.json()
-        if data.get("code") == 200:
-            courses = data.get("data", {}).get("teachClassResponseList", [])
-            logger.info(f"Fetched {len(courses)} courses from haoke")
-            return courses
+        if session is not None:
+            r = session.post(
+                f"{BASE_URL}/api/teach/instance/listMyClass",
+                json={"requestId": str(uuid.uuid4())},
+                headers=headers,
+                timeout=15,
+            )
         else:
-            logger.warning(f"listMyClass failed: code={data.get('code')}")
-            return []
+            r = requests.post(
+                f"{BASE_URL}/api/teach/instance/listMyClass",
+                json={"requestId": str(uuid.uuid4())},
+                headers=headers,
+                timeout=15,
+            )
     except Exception as e:
         logger.warning(f"listMyClass error: {e}")
-        return []
+        raise HaokeApiError(f"listMyClass network error: {e}") from e
+
+    http_status = getattr(r, "status_code", 200)
+    if http_status in (401, 403):
+        raise HaokeAuthError(f"listMyClass auth error: HTTP {http_status}")
+    if http_status and http_status >= 400:
+        raise HaokeApiError(f"listMyClass HTTP error: {http_status}")
+
+    try:
+        data = r.json()
+    except Exception as e:
+        raise HaokeApiError(f"listMyClass invalid JSON: {e}") from e
+
+    if not isinstance(data, dict):
+        raise HaokeApiError("listMyClass returned non-dict response")
+
+    code = data.get("code")
+    msg = data.get("message") or data.get("msg") or ""
+    if code == 200:
+        payload = data.get("data")
+        if not isinstance(payload, dict) or not isinstance(payload.get("teachClassResponseList"), list):
+            raise HaokeApiError("listMyClass missing teachClassResponseList")
+        courses = payload["teachClassResponseList"]
+        logger.info(f"Fetched {len(courses)} courses from haoke")
+        return courses
+
+    if _is_auth_error(code=code, message=msg, http_status=http_status):
+        raise HaokeAuthError(f"listMyClass auth failed: code={code} message={msg}")
+
+    logger.warning(f"listMyClass failed: code={code}")
+    raise HaokeApiError(f"listMyClass failed: code={code} message={msg}")
 
 
 def _fetch_all_todos(token: str) -> list[dict]:
@@ -305,91 +435,193 @@ def _fetch_all_todos(token: str) -> list[dict]:
     session = requests.Session()
     session.headers.update(headers)
 
-    # First, get the user's courses
-    courses = _fetch_my_courses(token)
-    if not courses:
-        # Fallback: try without course context (unlikely to return data)
-        logger.warning("No courses found, trying unscoped task endpoints as fallback")
-        courses = [{"classId": None, "instanceId": None, "instanceName": ""}]
+    try:
+        # First, get the user's courses (reusing the same Session; fail-closed on error)
+        courses = _fetch_my_courses(token, session=session)
+        if not courses:
+            return []
 
-    all_items = []
-    seen_task_ids = set()
+        all_items = []
+        seen_task_ids = set()
 
-    for course in courses:
-        class_id = course.get("classId")
-        instance_id = course.get("instanceId")
-        course_name = course.get("instanceName") or course.get("className") or ""
+        for course in courses:
+            class_id = course.get("classId")
+            instance_id = course.get("instanceId")
+            course_name = course.get("instanceName") or course.get("className") or ""
 
-        # 1. listTask with classId (flat task list)
-        if class_id:
-            try:
-                body = {"page": {"pageNo": 1, "pageSize": 200}, "classId": class_id, "requestId": str(uuid.uuid4())}
-                r = session.post(f"{BASE_URL}/api/learn/task/listTask", json=body, timeout=20)
-                if r.status_code == 200:
-                    data = r.json()
-                    if data.get("code") == 200:
-                        row_list = data.get("data", {}).get("rowList", [])
-                        for task in row_list:
-                            tid = task.get("taskId")
-                            if tid and tid not in seen_task_ids:
-                                seen_task_ids.add(tid)
-                                norm = _normalize_task(task, course_name)
-                                if norm:
-                                    all_items.append(norm)
-                        logger.info(f"Fetched {len(row_list)} tasks via listTask for course {course_name}")
-                    else:
-                        logger.warning(f"listTask for classId={class_id}: code={data.get('code')}")
-            except Exception as e:
-                logger.warning(f"listTask failed for classId={class_id}: {e}")
+            # 1. listTask with classId (flat task list)
+            if class_id:
+                try:
+                    body = {"page": {"pageNo": 1, "pageSize": 200}, "classId": class_id, "requestId": str(uuid.uuid4())}
+                    r = session.post(f"{BASE_URL}/api/learn/task/listTask", json=body, timeout=20)
+                    if r.status_code in (401, 403):
+                        raise HaokeAuthError(f"listTask HTTP {r.status_code}")
+                    if r.status_code == 200:
+                        data = r.json()
+                        if data.get("code") == 200:
+                            row_list = data.get("data", {}).get("rowList", [])
+                            for task in row_list:
+                                tid = task.get("taskId")
+                                if tid and tid not in seen_task_ids:
+                                    seen_task_ids.add(tid)
+                                    norm = _normalize_task(task, course_name)
+                                    if norm:
+                                        all_items.append(norm)
+                            logger.info(f"Fetched {len(row_list)} tasks via listTask for course {course_name}")
+                        elif _is_auth_error(code=data.get("code"), message=data.get("message", "")):
+                            raise HaokeAuthError(f"listTask auth error: code={data.get('code')}")
+                        else:
+                            logger.warning(f"listTask for classId={class_id}: code={data.get('code')}")
+                except HaokeAuthError:
+                    raise
+                except Exception as e:
+                    logger.warning(f"listTask failed for classId={class_id}: {e}")
 
-        # 2. listEasyTask with classId
-        if class_id:
-            try:
-                body = {"page": {"pageNo": 1, "pageSize": 200}, "classId": class_id, "requestId": str(uuid.uuid4())}
-                r = session.post(f"{BASE_URL}/api/learn/task/listEasyTask", json=body, timeout=20)
-                if r.status_code == 200:
-                    data = r.json()
-                    if data.get("code") == 200:
-                        row_list = data.get("data", {}).get("rowList", [])
-                        for task in row_list:
-                            tid = task.get("taskId")
-                            if tid and tid not in seen_task_ids:
-                                seen_task_ids.add(tid)
-                                norm = _normalize_task(task, course_name)
-                                if norm:
-                                    all_items.append(norm)
-                        logger.info(f"Fetched {len(row_list)} tasks via listEasyTask for course {course_name}")
-            except Exception as e:
-                logger.warning(f"listEasyTask failed for classId={class_id}: {e}")
+            # 2. listEasyTask with classId
+            if class_id:
+                try:
+                    body = {"page": {"pageNo": 1, "pageSize": 200}, "classId": class_id, "requestId": str(uuid.uuid4())}
+                    r = session.post(f"{BASE_URL}/api/learn/task/listEasyTask", json=body, timeout=20)
+                    if r.status_code in (401, 403):
+                        raise HaokeAuthError(f"listEasyTask HTTP {r.status_code}")
+                    if r.status_code == 200:
+                        data = r.json()
+                        if data.get("code") == 200:
+                            row_list = data.get("data", {}).get("rowList", [])
+                            for task in row_list:
+                                tid = task.get("taskId")
+                                if tid and tid not in seen_task_ids:
+                                    seen_task_ids.add(tid)
+                                    norm = _normalize_task(task, course_name)
+                                    if norm:
+                                        all_items.append(norm)
+                            logger.info(f"Fetched {len(row_list)} tasks via listEasyTask for course {course_name}")
+                        elif _is_auth_error(code=data.get("code"), message=data.get("message", "")):
+                            raise HaokeAuthError(f"listEasyTask auth error: code={data.get('code')}")
+                        else:
+                            logger.warning(f"listEasyTask for classId={class_id}: code={data.get('code')}")
+                except HaokeAuthError:
+                    raise
+                except Exception as e:
+                    logger.warning(f"listEasyTask failed for classId={class_id}: {e}")
 
-        # 3. listUnitTask with instanceId (chapter-organized tasks)
-        if instance_id:
-            try:
-                body = {"instanceId": instance_id, "requestId": str(uuid.uuid4())}
-                r = session.post(f"{BASE_URL}/api/learn/task/listUnitTask", json=body, timeout=20)
-                if r.status_code == 200:
-                    data = r.json()
-                    if data.get("code") == 200:
-                        chapter_list = data.get("data", {}).get("chapterList", [])
-                        for chapter in chapter_list:
-                            for lecture in chapter.get("lectureList", []):
-                                for task in lecture.get("taskList", []):
-                                    tid = task.get("taskId")
-                                    if tid and tid not in seen_task_ids:
-                                        seen_task_ids.add(tid)
-                                        norm = _normalize_task(task, course_name)
-                                        if norm:
-                                            all_items.append(norm)
-                        logger.info(f"Fetched unit tasks for course {course_name} across {len(chapter_list)} chapters")
-            except Exception as e:
-                logger.warning(f"listUnitTask failed for instanceId={instance_id}: {e}")
+            # 3. listUnitTask with instanceId (chapter-organized tasks)
+            if instance_id:
+                try:
+                    body = {"instanceId": instance_id, "requestId": str(uuid.uuid4())}
+                    r = session.post(f"{BASE_URL}/api/learn/task/listUnitTask", json=body, timeout=20)
+                    if r.status_code in (401, 403):
+                        raise HaokeAuthError(f"listUnitTask HTTP {r.status_code}")
+                    if r.status_code == 200:
+                        data = r.json()
+                        if data.get("code") == 200:
+                            chapter_list = data.get("data", {}).get("chapterList", [])
+                            for chapter in chapter_list:
+                                for lecture in chapter.get("lectureList", []):
+                                    for task in lecture.get("taskList", []):
+                                        tid = task.get("taskId")
+                                        if tid and tid not in seen_task_ids:
+                                            seen_task_ids.add(tid)
+                                            norm = _normalize_task(task, course_name)
+                                            if norm:
+                                                all_items.append(norm)
+                            logger.info(f"Fetched unit tasks for course {course_name} across {len(chapter_list)} chapters")
+                        elif _is_auth_error(code=data.get("code"), message=data.get("message", "")):
+                            raise HaokeAuthError(f"listUnitTask auth error: code={data.get('code')}")
+                except HaokeAuthError:
+                    raise
+                except Exception as e:
+                    logger.warning(f"listUnitTask failed for instanceId={instance_id}: {e}")
 
-    # Deduplicate and sort
-    all_items.sort(key=lambda x: (0 if x["due_ts"] else 1, x["due_ts"] or ""))
-    return all_items
+        # Deduplicate and sort
+        all_items.sort(key=lambda x: (0 if x["due_ts"] else 1, x["due_ts"] or ""))
+        return all_items
+    finally:
+        session.close()
 
 
-def _normalize_task(raw: dict, course_name: str) -> dict:
+def _infer_item_type(raw_type, type_name: str) -> str:
+    if isinstance(raw_type, int) and raw_type in TASK_TYPE_TO_ITEM_TYPE:
+        return TASK_TYPE_TO_ITEM_TYPE[raw_type]
+    if isinstance(raw_type, str) and raw_type.strip().isdigit():
+        num = int(raw_type.strip())
+        if num in TASK_TYPE_TO_ITEM_TYPE:
+            return TASK_TYPE_TO_ITEM_TYPE[num]
+    label = str(type_name or "").lower()
+    if any(k in label for k in ("作业", "写作", "assignment", "homework")):
+        return "assignment"
+    if any(k in label for k in ("测验", "问卷", "测试", "quiz")):
+        return "quiz"
+    if any(k in label for k in ("考试", "exam")):
+        return "exam"
+    if any(k in label for k in ("签到", "考勤", "checkin")):
+        return "checkin"
+    if any(k in label for k in ("资料", "课件", "链接", "视频", "学习", "material")):
+        return "material"
+    if any(k in label for k in ("通知", "公告", "notice")):
+        return "notice"
+    return "other"
+
+
+def _parse_remote_status(raw: dict) -> str:
+    """Map raw Haoke task completion/submission fields to canonical remote_status."""
+    for bool_field in ("isFinish", "isFinished", "isSubmit", "isSubmitted", "completed", "submitted"):
+        if bool_field in raw and raw[bool_field] is not None:
+            val = raw[bool_field]
+            if isinstance(val, bool):
+                return "submitted" if val else "pending"
+            if isinstance(val, int):
+                return "submitted" if val != 0 else "pending"
+            if isinstance(val, str):
+                s = val.strip().lower()
+                if s in ("true", "1", "yes"):
+                    return "submitted"
+                if s in ("false", "0", "no"):
+                    return "pending"
+
+    submitted_strings = {
+        "submitted", "graded", "completed", "finished", "done", "pass", "passed",
+        "已提交", "已完成", "已批改", "已批阅", "待批改", "已签到", "已阅读", "已观看", "已参与",
+    }
+    pending_strings = {
+        "pending", "unsubmitted", "unfinished", "not_submitted", "returned", "rejected",
+        "doing", "in_progress", "not_started", "未提交", "未完成", "待提交", "进行中", "已退回", "未开始",
+    }
+
+    for field in ("submitStatus", "finishStatus", "stuTaskStatus", "finishFlag", "submitFlag", "taskStatus", "status", "state"):
+        if field not in raw or raw[field] is None:
+            continue
+        val = raw[field]
+        if isinstance(val, bool):
+            return "submitted" if val else "pending"
+        if isinstance(val, int):
+            if field in ("submitStatus", "finishStatus", "stuTaskStatus", "finishFlag", "submitFlag"):
+                if val == 0:
+                    return "pending"
+                if val in (1, 2):
+                    return "submitted"
+                if val == 3:
+                    return "pending"  # returned / redo
+            continue
+        if isinstance(val, str):
+            key = val.strip().lower()
+            if not key:
+                continue
+            if key in submitted_strings:
+                return "submitted"
+            if key in pending_strings:
+                return "pending"
+            if key.isdigit() and field in ("submitStatus", "finishStatus", "stuTaskStatus", "finishFlag", "submitFlag"):
+                num = int(key)
+                if num == 0 or num == 3:
+                    return "pending"
+                if num in (1, 2):
+                    return "submitted"
+
+    return "unknown"
+
+
+def _normalize_task(raw: dict, course_name: str, now: datetime | None = None) -> dict | None:
     """Normalize a single haoke task into the unified todo format."""
 
     title = (
@@ -403,17 +635,21 @@ def _normalize_task(raw: dict, course_name: str) -> dict:
 
     item_id = raw.get("taskId") or raw.get("id") or raw.get("courseTaskId") or abs(hash(str(raw))) % 1000000
 
-    # Task type: numeric code from API → human readable
+    # Task type: numeric code from API → human readable + canonical item_type
     raw_type = raw.get("taskType")
     if isinstance(raw_type, int):
         type_name = TASK_TYPE_MAP.get(raw_type, f"任务({raw_type})")
     else:
         type_name = raw.get("taskTypeName") or raw.get("typeName") or "任务"
+    item_type = _infer_item_type(raw_type, type_name)
+    remote_status = _parse_remote_status(raw)
 
     # Due date — check endTime first (the actual field name)
     due_str = ""
     due_ts = None
-    today = datetime.now(CST).replace(hour=0, minute=0, second=0, microsecond=0)
+    now_cst = now.astimezone(CST) if now and now.tzinfo else (now.replace(tzinfo=CST) if now else datetime.now(CST))
+    retention_cutoff = now_cst - timedelta(days=RETENTION_DAYS)
+
     for date_field in ("endTime", "gmtEnd", "endDate", "dueDate", "deadline", "expireTime", "limitTime"):
         raw_date = raw.get(date_field)
         if raw_date:
@@ -425,14 +661,12 @@ def _normalize_task(raw: dict, course_name: str) -> dict:
         # Year >= 9999 is a sentinel for "no deadline"
         if due_ts.year >= 9999:
             return None  # sentinel — no deadline
-        if due_ts < today:
-            return None  # expired
-        elif due_ts.hour == 0 and due_ts.minute == 0:
+        if due_ts < retention_cutoff:
+            return None  # expired beyond 30-day retention window
+        if due_ts.hour == 0 and due_ts.minute == 0:
             due_str = due_ts.strftime("%m-%d")
         else:
             due_str = due_ts.strftime("%m-%d %H:%M")
-    else:
-        return None  # no due date
 
     # URL
     url = ""
@@ -449,6 +683,8 @@ def _normalize_task(raw: dict, course_name: str) -> dict:
         "due_ts": due_ts.isoformat() if due_ts else None,
         "type": type_name,
         "type_raw": str(raw_type),
+        "item_type": item_type,
+        "remote_status": remote_status,
         "url": url,
     }
 
@@ -502,7 +738,7 @@ def get_cached_todos(username: str, now: float | None = None) -> dict | None:
     with _refresh_lock:
         result = _get_cached_todos(username, now)
         if result is not None:
-            result["refreshing"] = username in _refreshing_users
+            result["refreshing"] = is_refreshing(username)
         return result
 
 
@@ -527,24 +763,25 @@ def _run_background_refresh(username: str, initial_identity=None, revision=None)
     import http_sync
     initial_identity = initial_identity or http_sync.get_account_identity(username)
     revision = _connection_revision(username) if revision is None else revision
-    try:
-        if initial_identity is None or not has_credentials(username):
+    if initial_identity is None or not has_credentials(username):
+        return
+    result = fetch_haoke_todos(username, publish=False)
+    with auth.account_operation(username):
+        if http_sync.get_account_identity(username) != initial_identity or not has_credentials(username) or _connection_revision(username) != revision:
             return
-        result = fetch_haoke_todos(username, publish=False)
-        with auth.account_operation(username):
-            if http_sync.get_account_identity(username) != initial_identity or not has_credentials(username) or _connection_revision(username) != revision:
-                return
-            if result.get("ok") and not result.get("cached"):
-                write_json_file(_cache_file(username), result["data"])
-            platform_sync.record_result(
-                username, "haoke", ok=bool(result.get("ok")) and not bool(result.get("cached")),
-                has_cache=_cache_file(username).exists(), cached=bool(result.get("cached")),
-                error_code=result.get("code"), error_message="好课刷新失败，已保留上次数据" if not result.get("ok") or result.get("cached") else None,
-            )
-        return result
-    finally:
-        with _refresh_lock:
-            _refreshing_users.discard(username)
+        needs_reauth = bool(result.get("needs_reauth") or result.get("code") == "needs_reauth")
+        if result.get("ok") and not result.get("cached") and not needs_reauth:
+            write_json_file(_cache_file(username), result["data"])
+        platform_sync.record_result(
+            username, "haoke",
+            ok=bool(result.get("ok")) and not bool(result.get("cached")) and not needs_reauth,
+            has_cache=_cache_file(username).exists(),
+            cached=bool(result.get("cached")),
+            error_code="needs_reauth" if needs_reauth else result.get("code"),
+            error_message=result.get("error") or ("好课刷新失败，已保留上次数据" if not result.get("ok") or result.get("cached") else None),
+            needs_reauth=needs_reauth,
+        )
+    return result
 
 
 def start_background_refresh(username: str) -> bool:
@@ -557,8 +794,7 @@ def start_background_refresh(username: str) -> bool:
 
 def is_refreshing(username: str) -> bool:
     import http_sync
-    with _refresh_lock:
-        return username in _refreshing_users or http_sync.is_refreshing(username, "haoke")
+    return http_sync.is_refreshing(username, "haoke")
 
 
 

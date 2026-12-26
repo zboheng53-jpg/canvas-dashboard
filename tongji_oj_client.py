@@ -888,11 +888,21 @@ def parse_assignments_html(html: str) -> tuple[list[dict], list[dict]]:
     return courses, assignments
 
 
+RETENTION_DAYS = 30
+
+
 def build_assignment_todos(
     assignments: list[dict],
     selected_course: str | None = None,
+    now: datetime | None = None,
 ) -> list[dict]:
-    """Project open assignments; manual completion is overlaid by PlatformStateStore."""
+    """Project open assignments and Closed assignments within the 30-day retention window.
+
+    Manual completion is overlaid by PlatformStateStore; strictly read-only top-level list.
+    """
+    now_cst = now.astimezone(CST) if now and now.tzinfo else (now.replace(tzinfo=CST) if now else datetime.now(CST))
+    retention_cutoff = now_cst - timedelta(days=RETENTION_DAYS)
+
     todos: list[dict] = []
     for asg in assignments:
         course_id = str(asg.get("course_id") or "")
@@ -904,15 +914,24 @@ def build_assignment_todos(
         title = asg.get("title") or ""
         status_text = (asg.get("status") or "").strip().lower()
 
-        # Only include open assignments
-        if status_text and status_text != "open":
-            continue
-
         problem_count = int(asg.get("problem_count") or 0)
         if problem_count <= 0:
             continue
 
         due_str, due_date, due_ts = _parse_finish_time(asg.get("finish_time") or "")
+
+        # Keep open assignments always; retain Closed assignments for 30 days after finish_time
+        if status_text and status_text != "open":
+            if not due_ts:
+                continue
+            try:
+                finish_dt = datetime.fromisoformat(due_ts)
+                if finish_dt.tzinfo is None:
+                    finish_dt = finish_dt.replace(tzinfo=CST)
+            except ValueError:
+                continue
+            if finish_dt < retention_cutoff:
+                continue
 
         todos.append({
             "id": f"tjoj_{assignment_id}",
@@ -923,8 +942,13 @@ def build_assignment_todos(
             "due_str": due_str,
             "due_date": due_date or (asg.get("finish_time") or ""),
             "due_ts": due_ts,
+            "start_time": asg.get("start_time") or "",
+            "coefficient": asg.get("coefficient") or "",
             "type": "编程作业",
             "type_raw": "assignment",
+            "item_type": "assignment",
+            "remote_status": "unknown",
+            "status": status_text or "open",
             "problem_count": problem_count,
             "url": OJ_ASSIGNMENTS_URL,
         })

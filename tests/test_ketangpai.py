@@ -24,9 +24,7 @@ def _user_dir(root: Path):
 
 @pytest.fixture(autouse=True)
 def clear_token_cache():
-    ketangpai_client._token_cache.clear()
     yield
-    ketangpai_client._token_cache.clear()
 
 
 @pytest.fixture
@@ -302,23 +300,32 @@ def test_fetch_assignments_filters_term_and_maps_todos(monkeypatch, test_env):
     res = ketangpai_client.fetch_assignments(user, force_fetch=True)
     assert res["ok"] is True
     todos = res["items"]
-    # Only pending/unsubmitted homework and test
-    assert len(todos) == 2
+    # Keeps both pending and submitted items with canonical remote_status & item_type
+    assert len(todos) == 3
     hw = next(t for t in todos if t["id"] == "ktp_hw_hw1")
     assert hw["title"] == "Homework 1"
     assert hw["course"] == "Active Course"
     assert hw["due_str"] == "09-22 23:59"
     assert hw["due_ts"] == "2026-09-22T23:59:00+08:00"
     assert hw["type"] == "作业"
+    assert hw["item_type"] == "assignment"
+    assert hw["remote_status"] == "pending"
+
+    hw_done = next(t for t in todos if t["id"] == "ktp_hw_hw_done")
+    assert hw_done["remote_status"] == "submitted"
+    assert hw_done["submitted"] is True
+    assert hw_done["item_type"] == "assignment"
 
     quiz = next(t for t in todos if t["id"] == "ktp_test_test1")
     assert quiz["title"] == "Quiz 1"
     assert quiz["type"] == "测验"
+    assert quiz["item_type"] == "quiz"
+    assert quiz["remote_status"] == "pending"
 
     # Verify cache written
     cache = read_json_file(test_env / "users" / user / "ketangpai_cache.json", {})
     assert "items" in cache
-    assert len(cache["items"]) == 2
+    assert len(cache["items"]) == 3
 
 
 def test_state_actions(test_env):
@@ -551,13 +558,23 @@ def test_homework_mstatus_graded_and_returned_filtering(monkeypatch, test_env):
 
     res = ketangpai_client.fetch_assignments(user, force_fetch=True)
     assert res["ok"] is True
-    todo_ids = [t["id"] for t in res["items"]]
-    assert set(todo_ids) == {
+    by_id = {t["id"]: t for t in res["items"]}
+    assert set(by_id) == {
         "ktp_hw_hw_m0_int",
         "ktp_hw_hw_m0_str",
+        "ktp_hw_hw_m1_int",
+        "ktp_hw_hw_m1_str",
+        "ktp_hw_hw_m2_int",
+        "ktp_hw_hw_m2_str",
+        "ktp_hw_hw_m4_int",
+        "ktp_hw_hw_m4_str",
         "ktp_hw_hw_m3_int",
         "ktp_hw_hw_m3_str",
     }
+    for pending_id in ("ktp_hw_hw_m0_int", "ktp_hw_hw_m0_str", "ktp_hw_hw_m3_int", "ktp_hw_hw_m3_str"):
+        assert by_id[pending_id]["remote_status"] == "pending"
+    for submitted_id in ("ktp_hw_hw_m1_int", "ktp_hw_hw_m1_str", "ktp_hw_hw_m2_int", "ktp_hw_hw_m2_str", "ktp_hw_hw_m4_int", "ktp_hw_hw_m4_str"):
+        assert by_id[submitted_id]["remote_status"] == "submitted"
 
 
 def test_cached_graded_homework_filtered_on_read(test_env):
@@ -617,17 +634,27 @@ def test_cached_graded_homework_filtered_on_read(test_env):
         },
     )
 
-    # 1. Read from fresh cache (logged in)
+    # 1. Read from fresh cache (logged in) — completed items are preserved (no secondary filter)
     res = ketangpai_client.fetch_assignments(user, force_fetch=False)
     assert res["ok"] is True
     assert res["cached"] is True
-    assert [i["id"] for i in res["items"]] == ["ktp_hw_pending", "ktp_hw_returned"]
+    assert [i["id"] for i in res["items"]] == [
+        "ktp_hw_pending",
+        "ktp_hw_returned",
+        "ktp_hw_graded_4",
+        "ktp_hw_graded_str4",
+    ]
 
     # 2. Read from fallback cache (logged out / disconnected)
     ketangpai_client.logout(user)
     fallback_res = ketangpai_client.fetch_assignments(user, force_fetch=False)
     assert fallback_res["ok"] is True
     assert fallback_res["disconnected"] is True
-    assert [i["id"] for i in fallback_res["items"]] == ["ktp_hw_pending", "ktp_hw_returned"]
+    assert [i["id"] for i in fallback_res["items"]] == [
+        "ktp_hw_pending",
+        "ktp_hw_returned",
+        "ktp_hw_graded_4",
+        "ktp_hw_graded_str4",
+    ]
 
 
