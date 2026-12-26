@@ -7,6 +7,14 @@ from typing import Callable
 
 from storage import locked_json_update, read_json_file, write_json_file
 
+from task_state import (
+    SHANGHAI_TZ,
+    format_due_display,
+    normalize_remote_status,
+    parse_due_shanghai,
+    resolve_task_state,
+)
+
 STATE_KEYS = ("hidden", "highlighted", "deleted", "completed")
 DEFAULT_STATE = {"hidden": [], "highlighted": [], "deleted": [], "completed": [], "overrides": {}}
 VALID_STATE_ACTIONS = {"hide", "unhide", "highlight", "unhighlight", "delete", "undelete", "complete", "uncomplete"}
@@ -14,28 +22,12 @@ VALID_TRACKING_STATES = frozenset({"active", "snoozed", "someday"})
 _KNOWN_PLATFORMS = frozenset({"canvas", "haoke", "zhixuemeng", "zhihuishu", "ketangpai", "tongjioj"})
 
 
-CST = timezone(timedelta(hours=8))
+CST = SHANGHAI_TZ
 
 
 def _parse_due_datetime(raw: str | None) -> datetime | None:
-    if not raw or not isinstance(raw, str):
-        return None
-    raw = raw.strip()
-    if not raw:
-        return None
-    if len(raw) == 10:
-        try:
-            d = datetime.strptime(raw, "%Y-%m-%d").date()
-            return datetime.combine(d, datetime.max.time().replace(microsecond=0), tzinfo=CST)
-        except ValueError:
-            pass
-    try:
-        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            return dt.replace(tzinfo=CST)
-        return dt.astimezone(CST)
-    except (ValueError, TypeError):
-        return None
+    info = parse_due_shanghai(raw)
+    return info.effective_dt if info is not None else None
 
 
 def is_completed_expired(raw_ts: str | None, retention_days: int | None, now: datetime | None = None) -> bool:
@@ -105,6 +97,14 @@ def normalize_state(state: dict | None, id_type: Callable = str) -> dict:
         archived = list(dict.fromkeys(id_type(item) for item in raw["completed_archived"]))
         if archived:
             normalized["completed_archived"] = archived
+    if raw.get("reopened"):
+        completed_set = set(normalized["completed"])
+        reopened = [
+            item for item in dict.fromkeys(id_type(item) for item in raw["reopened"])
+            if item not in completed_set
+        ]
+        if reopened:
+            normalized["reopened"] = reopened
     if raw.get("expired_deleted"):
         normalized["expired_deleted"] = [id_type(item) for item in raw["expired_deleted"]]
     if isinstance(raw.get("tracking"), dict):
@@ -153,6 +153,11 @@ class PlatformStateStore:
                 kept_archived = [item for item in old["completed_archived"] if item in active_done_ids]
                 if kept_archived:
                     normalized["completed_archived"] = kept_archived
+            if old.get("reopened") and "reopened" not in normalized:
+                blocked = set(normalized["completed"]) | set(normalized["deleted"])
+                kept_reopened = [item for item in old["reopened"] if item not in blocked]
+                if kept_reopened:
+                    normalized["reopened"] = kept_reopened
             return normalized
         return locked_json_update(self._state_path(username), DEFAULT_STATE.copy(), apply)
 
@@ -187,31 +192,51 @@ class PlatformStateStore:
                     notes[str(item_id)] = note
                 else:
                     notes.pop(str(item_id), None)
+
+            was_hidden = item_id in state["hidden"]
+            was_completed = item_id in state["completed"]
+            was_reopened = item_id in (state.get("reopened") or [])
+
+            def _clear_reopened():
+                if state.get("reopened"):
+                    state["reopened"] = [x for x in state["reopened"] if x != item_id]
+                    if not state["reopened"]:
+                        state.pop("reopened", None)
+
+            def _clear_archived():
+                if state.get("completed_archived"):
+                    state["completed_archived"] = [x for x in state["completed_archived"] if x != item_id]
+                    if not state["completed_archived"]:
+                        state.pop("completed_archived", None)
+
+            def _clear_completed_at():
+                if isinstance(state.get("completed_at"), dict):
+                    state["completed_at"].pop(str(item_id), None)
+                    if not state["completed_at"]:
+                        state.pop("completed_at", None)
+
             if exclusive:
                 if action in {"complete", "uncomplete"}:
                     state["hidden"] = [existing for existing in state["hidden"] if existing != item_id]
                 if action == "hide":
                     state["completed"] = [existing for existing in state["completed"] if existing != item_id]
-                    state.get("completed_items", {}).pop(str(item_id), None)
+                    if isinstance(state.get("completed_items"), dict):
+                        state["completed_items"].pop(str(item_id), None)
+                        if not state["completed_items"]:
+                            state.pop("completed_items", None)
+                    _clear_reopened()
+
             if action == "hide":
                 if item_id not in state["hidden"]:
                     state["hidden"].append(item_id)
                     changed_meta["action"] = "hide"
                 state.setdefault("completed_at", {}).setdefault(str(item_id), datetime.now(CST).isoformat())
-                if state.get("completed_archived"):
-                    state["completed_archived"] = [x for x in state["completed_archived"] if x != item_id]
-                    if not state["completed_archived"]:
-                        state.pop("completed_archived", None)
-            elif action == "unhide" and item_id in state["hidden"]:
+                _clear_archived()
+            elif action == "unhide" and was_hidden:
                 state["hidden"] = [existing for existing in state["hidden"] if existing != item_id]
-                if state.get("completed_archived"):
-                    state["completed_archived"] = [x for x in state["completed_archived"] if x != item_id]
-                    if not state["completed_archived"]:
-                        state.pop("completed_archived", None)
-                if item_id not in state["completed"] and isinstance(state.get("completed_at"), dict):
-                    state["completed_at"].pop(str(item_id), None)
-                    if not state["completed_at"]:
-                        state.pop("completed_at", None)
+                _clear_archived()
+                if item_id not in state["completed"]:
+                    _clear_completed_at()
                 changed_meta["action"] = "unhide"
             elif action == "highlight" and item_id not in state["highlighted"]:
                 state["highlighted"].append(item_id)
@@ -221,14 +246,14 @@ class PlatformStateStore:
                 state["deleted"].append(item_id)
                 state["hidden"] = [existing for existing in state["hidden"] if existing != item_id]
                 state["highlighted"] = [existing for existing in state["highlighted"] if existing != item_id]
-                if state.get("completed_archived"):
-                    state["completed_archived"] = [x for x in state["completed_archived"] if x != item_id]
-                    if not state["completed_archived"]:
-                        state.pop("completed_archived", None)
-                if isinstance(state.get("completed_at"), dict):
-                    state["completed_at"].pop(str(item_id), None)
-                    if not state["completed_at"]:
-                        state.pop("completed_at", None)
+                state["completed"] = [existing for existing in state["completed"] if existing != item_id]
+                if isinstance(state.get("completed_items"), dict):
+                    state["completed_items"].pop(str(item_id), None)
+                    if not state["completed_items"]:
+                        state.pop("completed_items", None)
+                _clear_reopened()
+                _clear_archived()
+                _clear_completed_at()
                 changed_meta["action"] = "delete"
             elif action == "undelete":
                 state["deleted"] = [existing for existing in state["deleted"] if existing != item_id]
@@ -237,34 +262,50 @@ class PlatformStateStore:
                 if item_id not in state["completed"]:
                     state["completed"].append(item_id)
                     changed_meta["action"] = "complete"
+                elif exclusive and was_hidden:
+                    changed_meta["action"] = "complete"
+                _clear_reopened()
                 state.setdefault("completed_at", {})[str(item_id)] = now_iso
-                if state.get("completed_archived"):
-                    state["completed_archived"] = [x for x in state["completed_archived"] if x != item_id]
-                    if not state["completed_archived"]:
-                        state.pop("completed_archived", None)
+                _clear_archived()
                 if snapshot:
                     snap = state.setdefault("completed_items", {}).setdefault(str(item_id), {
-                        field: snapshot[field] for field in ("id", "title", "course", "due_ts", "due_str", "type", "url")
+                        field: snapshot[field] for field in ("id", "title", "course", "due_ts", "due_str", "type", "url", "remote_status")
                         if field in snapshot
                     })
                     if isinstance(snap, dict):
                         snap["completed_at"] = now_iso
                 elif isinstance((state.get("completed_items") or {}).get(str(item_id)), dict):
                     state["completed_items"][str(item_id)]["completed_at"] = now_iso
-            elif action == "uncomplete" and item_id in state["completed"]:
+            elif action == "uncomplete":
                 state["completed"] = [existing for existing in state["completed"] if existing != item_id]
-                state.get("completed_items", {}).pop(str(item_id), None)
-                if not state.get("completed_items"):
-                    state.pop("completed_items", None)
-                if state.get("completed_archived"):
-                    state["completed_archived"] = [x for x in state["completed_archived"] if x != item_id]
-                    if not state["completed_archived"]:
-                        state.pop("completed_archived", None)
-                if item_id not in state["hidden"] and isinstance(state.get("completed_at"), dict):
-                    state["completed_at"].pop(str(item_id), None)
-                    if not state["completed_at"]:
-                        state.pop("completed_at", None)
-                changed_meta["action"] = "uncomplete"
+                if isinstance(state.get("completed_items"), dict):
+                    state["completed_items"].pop(str(item_id), None)
+                    if not state["completed_items"]:
+                        state.pop("completed_items", None)
+                _clear_archived()
+                if item_id not in state["hidden"]:
+                    _clear_completed_at()
+
+                remote_submitted = False
+                if isinstance(snapshot, dict):
+                    remote_submitted = (
+                        normalize_remote_status(
+                            snapshot.get("remote_status"),
+                            raw_done=snapshot.get("done") if "done" in snapshot else None,
+                        )
+                        == "submitted"
+                    )
+                newly_reopened = False
+                if remote_submitted or (not was_completed and not (exclusive and was_hidden)):
+                    reopened_list = state.setdefault("reopened", [])
+                    if item_id not in reopened_list:
+                        reopened_list.append(item_id)
+                        newly_reopened = True
+
+                if was_completed or newly_reopened:
+                    changed_meta["action"] = "uncomplete"
+                elif exclusive and was_hidden:
+                    changed_meta["action"] = "unhide"
             return state
 
         result = locked_json_update(self._state_path(username), DEFAULT_STATE.copy(), apply_update)
@@ -375,45 +416,67 @@ class PlatformStateStore:
                 pass
         return result
 
-    def update_override(self, username: str, item_id, patch: dict | None = None, restore: bool = False) -> dict:
+    def update_override(
+        self,
+        username: str,
+        item_id,
+        patch: dict | None = None,
+        restore: bool = False,
+        *,
+        actor: str = "web",
+    ) -> dict:
         item_id = self._id_type(item_id)
         allowed = {field: value for field, value in (patch or {}).items() if field in {"title", "due_ts"}}
+        path = self._state_path(username)
+        source_name = path.name[:-len("_state.json")] if path.name.endswith("_state.json") else None
+        change_info = {"changed": False, "override": None}
+
         def apply_update(raw_state):
             state = normalize_state(raw_state, self._id_type)
             if item_id in state.get("expired_deleted", []):
                 return state
             key = str(item_id)
+            prev = dict(state["overrides"].get(key) or {}) if key in state["overrides"] else None
             if restore:
-                state["overrides"].pop(key, None)
+                if key in state["overrides"]:
+                    state["overrides"].pop(key, None)
+                    change_info["changed"] = True
+                    change_info["override"] = None
             elif allowed:
-                state["overrides"][key] = {**state["overrides"].get(key, {}), **allowed}
-            return state
-        return locked_json_update(self._state_path(username), DEFAULT_STATE.copy(), apply_update)
-
-    def archive_completed(self, username: str) -> int:
-        """Archive all completed/hidden items from homepage display without deleting state."""
-        path = self._state_path(username)
-        if not path.exists():
-            return 0
-        archived_count = {"value": 0}
-
-        def apply_update(raw_state):
-            state = normalize_state(raw_state, self._id_type)
-            deleted_set = set(state.get("deleted", []))
-            existing_archived = list(state.get("completed_archived") or [])
-            archived_set = set(existing_archived)
-            targets = [
-                item_id
-                for item_id in dict.fromkeys(state.get("completed", []) + state.get("hidden", []))
-                if item_id not in deleted_set and item_id not in archived_set
-            ]
-            archived_count["value"] = len(targets)
-            if targets:
-                state["completed_archived"] = [*existing_archived, *targets]
+                updated = {**(prev or {}), **allowed}
+                if updated != prev:
+                    state["overrides"][key] = updated
+                    change_info["changed"] = True
+                    change_info["override"] = updated
             return state
 
-        locked_json_update(path, DEFAULT_STATE.copy(), apply_update)
-        return archived_count["value"]
+        result = locked_json_update(path, DEFAULT_STATE.copy(), apply_update)
+        if source_name in _KNOWN_PLATFORMS and change_info["changed"]:
+            try:
+                import agent_ledger
+                emit = getattr(agent_ledger, "record_entity_event", None)
+                if emit:
+                    canon_id = getattr(agent_ledger, "canonical_entity_id", None)
+                    eid = (
+                        canon_id("platform_assignment", item_id, source=source_name)
+                        if callable(canon_id)
+                        else agent_ledger.assignment_id(source_name, item_id)
+                    )
+                    emit(
+                        username,
+                        "platform_assignment",
+                        "override_restored" if restore else "override_updated",
+                        eid,
+                        {
+                            "source": source_name,
+                            "override": change_info["override"],
+                            "restore": bool(restore),
+                        },
+                        actor=actor,
+                    )
+            except Exception:
+                pass
+        return result
 
     def delete_expired_hidden(self, username: str, expired_ids: list) -> dict:
         if not expired_ids:
@@ -521,6 +584,8 @@ def build_platform_todos_response(
     deleted = set(state["deleted"])
     completed = set(state["completed"])
     hidden = set(state["hidden"])
+    reopened_list = list(input_state.get("reopened") or [])
+    reopened = set(reopened_list)
     archived = set(input_state.get("completed_archived") or [])
     completed_at_map = input_state.get("completed_at") if isinstance(input_state.get("completed_at"), dict) else {}
     completed_items_map = input_state.get("completed_items") if isinstance(input_state.get("completed_items"), dict) else {}
@@ -536,20 +601,46 @@ def build_platform_todos_response(
         # Normalize the response projection, including old Canvas caches and
         # local date overrides. Never rewrite the upstream cache for display.
         if item.get("due_ts"):
-            try:
-                due = datetime.fromisoformat(str(item["due_ts"]).replace("Z", "+00:00"))
-                if due.tzinfo:
-                    due = due.astimezone(timezone(timedelta(hours=8)))
-                item["due_str"] = due.strftime("%Y-%m-%d" if due.hour == due.minute == 0 else "%Y-%m-%d %H:%M")
-            except (ValueError, TypeError):
-                pass
+            formatted_due = format_due_display(str(item["due_ts"]))
+            if formatted_due:
+                item["due_str"] = formatted_due
         elif "due_ts" in override:
             item["due_str"] = "—"
         item_id = item.get("id")
-        is_completed_or_hidden = item_id in completed or item_id in hidden
-        if item_id in completed:
+        is_hidden = item_id in hidden
+        local_completion = (
+            "completed"
+            if item_id in completed
+            else ("reopened" if item_id in reopened else "none")
+        )
+        has_remote_info = ("remote_status" in item) or ("done" in item)
+        raw_remote = normalize_remote_status(
+            item.get("remote_status"),
+            raw_done=item.get("done") if "done" in item else None,
+        )
+        track_entry = tracking_map.get(str(item_id))
+        t_state = track_entry.get("tracking_state", "active") if isinstance(track_entry, dict) else "active"
+        t_snooze = track_entry.get("snooze_until") if isinstance(track_entry, dict) else None
+        resolved = resolve_task_state(
+            is_platform=True,
+            remote_status=raw_remote,
+            local_completion=local_completion,
+            ignored=is_hidden,
+            tracking_state=t_state,
+            snooze_until=t_snooze,
+        )
+        is_completed_or_hidden = resolved.is_done or is_hidden
+        if resolved.is_done:
             item["done"] = True
-            item["local_completed"] = True
+            if local_completion == "completed":
+                item["local_completed"] = True
+        elif local_completion == "reopened" or item.get("done"):
+            item["done"] = False
+        if local_completion != "none":
+            item["local_completion"] = local_completion
+        if has_remote_info or local_completion != "none" or resolved.unsubmitted_warning:
+            item["remote_status"] = resolved.remote_status
+            item["unsubmitted_warning"] = resolved.unsubmitted_warning
         if is_completed_or_hidden:
             snap_completed_at = (
                 completed_items_map.get(str(item_id), {}).get("completed_at")
@@ -559,7 +650,6 @@ def build_platform_todos_response(
             recorded_completed_at = completed_at_map.get(str(item_id)) or snap_completed_at
             if recorded_completed_at:
                 item["completed_at"] = recorded_completed_at
-        track_entry = tracking_map.get(str(item_id))
         if isinstance(track_entry, dict):
             item["tracking_state"] = track_entry.get("tracking_state", "active")
             item["snooze_until"] = track_entry.get("snooze_until")
@@ -580,6 +670,8 @@ def build_platform_todos_response(
     response["deleted"] = state["deleted"]
     response["completed"] = state["completed"]
     response["overrides"] = state["overrides"]
+    if reopened_list:
+        response["reopened"] = reopened_list
     if tracking_map:
         response["tracking"] = tracking_map
     return response
