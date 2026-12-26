@@ -280,6 +280,23 @@
       ctxEl.append(label, pill, clearBtn);
     }
 
+    function applyCustomTags(tags, { deferRender = false } = {}) {
+      customTags = Array.isArray(tags) ? tags : [];
+      if (todoTagFilter !== null && !customTags.some((t) => Number(t.id) === Number(todoTagFilter))) {
+        todoTagFilter = null;
+        skipAutoComposerTag = false;
+      }
+      renderComposerTagContext();
+      if (activeTagPopover) {
+        if (activeTagPopover.singleEditMode && !getCustomTagById(activeTagPopover.editingTagId)) {
+          closeTagPopover({ restoreFocus: false });
+        } else {
+          renderTagPopoverContent();
+        }
+      }
+      if (!deferRender) renderUnifiedList();
+    }
+
     async function fetchCustomTags() {
       try {
         const resp = await fetch('/api/tags');
@@ -290,20 +307,7 @@
         }
         const result = await resp.json().catch(() => ({}));
         if (!resp.ok || result.ok === false) return;
-        customTags = Array.isArray(result.tags) ? result.tags : [];
-        if (todoTagFilter !== null && !customTags.some((t) => Number(t.id) === Number(todoTagFilter))) {
-          todoTagFilter = null;
-          skipAutoComposerTag = false;
-        }
-        renderComposerTagContext();
-        if (activeTagPopover) {
-          if (activeTagPopover.singleEditMode && !getCustomTagById(activeTagPopover.editingTagId)) {
-            closeTagPopover({ restoreFocus: false });
-          } else {
-            renderTagPopoverContent();
-          }
-        }
-        renderUnifiedList();
+        applyCustomTags(result.tags);
       } catch (e) {
         console.warn('Failed to fetch custom tags:', e);
       }
@@ -1302,6 +1306,28 @@
       });
     }
 
+    function applyCustomTodos(result, { deferRender = false } = {}) {
+      customItems = result?.data || [];
+      customItems.forEach(todo => {
+        const overrideKey = todo.is_recurring && todo.series_id != null && todo.original_due_date
+          ? `recurring:${todo.series_id}:${todo.original_due_date}`
+          : `custom:${todo.id}`;
+        if (todoDesiredToggleState.has(overrideKey)) {
+          todo.done = todoDesiredToggleState.get(overrideKey);
+        }
+        if (todo.subtasks) {
+          todo.subtasks.forEach((subtask, idx) => {
+            if (subtask.id == null) {
+              subtask.id = idx + 1;
+            }
+          });
+          todo.subtasks = sortSubtasks(todo.subtasks);
+        }
+      });
+      window.customToday = result?.today || getTodayDateString();
+      if (!deferRender) renderUnifiedList();
+    }
+
     async function fetchCustomTodos() {
       const revision = customDataRevision;
       const requestId = ++customFetchRequest;
@@ -1309,25 +1335,7 @@
         const resp = await fetch('/api/custom/todos');
         const result = await resp.json();
         if (revision !== customDataRevision || requestId !== customFetchRequest) return;
-        customItems = result.data || [];
-        customItems.forEach(todo => {
-          const overrideKey = todo.is_recurring && todo.series_id != null && todo.original_due_date
-            ? `recurring:${todo.series_id}:${todo.original_due_date}`
-            : `custom:${todo.id}`;
-          if (todoDesiredToggleState.has(overrideKey)) {
-            todo.done = todoDesiredToggleState.get(overrideKey);
-          }
-          if (todo.subtasks) {
-            todo.subtasks.forEach((subtask, idx) => {
-              if (subtask.id == null) {
-                subtask.id = idx + 1;
-              }
-            });
-            todo.subtasks = sortSubtasks(todo.subtasks);
-          }
-        });
-        window.customToday = result.today || getTodayDateString();
-        renderUnifiedList();
+        applyCustomTodos(result);
       } catch (e) {
         console.error('Failed to fetch custom todos:', e);
         window.customToday = window.customToday || getTodayDateString();
@@ -1348,6 +1356,25 @@
       return (counts[source] || 0) > 0 || Boolean(sync && sync.connection_state !== 'unconfigured');
     }
 
+    function applyTodoSourcePreferences(result, { deferRender = false } = {}) {
+      const status = document.getElementById('todo-source-manager-status');
+      if (!result || !Array.isArray(result.visible_todo_sources)) return false;
+      visibleTodoSources = new Set(
+        result.visible_todo_sources.filter((source) => TODO_SOURCE_ORDER.includes(source))
+      );
+      committedVisibleTodoSources = new Set(visibleTodoSources);
+      if (typeof window.syncCompletedRetentionPreference === 'function') {
+        window.syncCompletedRetentionPreference(result.completed_retention_days);
+      }
+      if (status) status.textContent = '设置会保存到你的账户；可选平台随连接状态自动更新。';
+      if (!deferRender) {
+        renderUnifiedList();
+        renderDashboardSyncStatus();
+        updateAttentionStatus();
+      }
+      return true;
+    }
+
     async function loadTodoSourcePreferences() {
       const status = document.getElementById('todo-source-manager-status');
       try {
@@ -1356,17 +1383,7 @@
         if (!response.ok || !result.ok || !Array.isArray(result.visible_todo_sources)) {
           throw new Error(result.error || '读取失败');
         }
-        visibleTodoSources = new Set(
-          result.visible_todo_sources.filter((source) => TODO_SOURCE_ORDER.includes(source))
-        );
-        committedVisibleTodoSources = new Set(visibleTodoSources);
-        if (typeof window.syncCompletedRetentionPreference === 'function') {
-          window.syncCompletedRetentionPreference(result.completed_retention_days);
-        }
-        if (status) status.textContent = '设置会保存到你的账户；可选平台随连接状态自动更新。';
-        renderUnifiedList();
-        renderDashboardSyncStatus();
-        updateAttentionStatus();
+        applyTodoSourcePreferences(result);
       } catch (error) {
         if (status) status.textContent = '暂时无法读取设置，当前使用默认标签。';
       }

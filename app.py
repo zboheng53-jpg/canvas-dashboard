@@ -77,6 +77,7 @@ from login_capacity import LoginCapacityError
 from pathlib import Path
 from platform_state import VALID_STATE_ACTIONS, build_platform_todos_response
 from routes.agent_v2 import bp as agent_v2_bp
+from routes.bootstrap import bp as bootstrap_bp
 from routes.planning import bp as planning_bp
 from services.academic import _check_today_holiday, get_term_info
 from services.workspace import CALENDAR_CATEGORIES, CATEGORY_ALIASES, _calendar_items, _parse_calendar_due
@@ -136,7 +137,7 @@ app.json.ensure_ascii = False
 app.secret_key = auth.get_secret_key()
 app.permanent_session_lifetime = auth.SESSION_LIFETIME
 app.config["MAX_CONTENT_LENGTH"] = settings.MAX_CONTENT_LENGTH_BYTES
-app.config["TEMPLATES_AUTO_RELOAD"] = True
+app.config["TEMPLATES_AUTO_RELOAD"] = bool(app.debug or settings.env_bool("FLASK_DEBUG", False))
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
@@ -1015,6 +1016,11 @@ def api_account():
     def cleanup_resources():
         zhihuishu_login_sessions.stop_session(username)
         tongji_login_sessions.stop_session(username)
+        try:
+            haoke_client = __import__("haoke_client")
+            haoke_client._token_cache.pop(username, None)
+        except Exception:
+            logger.warning("Could not clear in-memory 好课 state for account deletion")
         try:
             zhixuemeng_client = __import__("zhixuemeng_client")
             zhixuemeng_client.logout(username)
@@ -2044,6 +2050,7 @@ def api_term():
 
 app.register_blueprint(planning_bp)
 app.register_blueprint(agent_v2_bp)
+app.register_blueprint(bootstrap_bp)
 
 
 if __name__ == "__main__":

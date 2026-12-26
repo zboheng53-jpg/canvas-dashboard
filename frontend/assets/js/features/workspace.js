@@ -814,6 +814,24 @@ function closePeriodEntriesDialog() {
   }
 }
 
+function applyForwardAgenda(data) {
+  if (!data || !Array.isArray(data.days) || !data.days.length) return;
+  workspaceTodayData = data;
+  renderForwardAgenda();
+  const courses = (data.days[0].timed || []).filter(e => e.kind === 'course');
+  const courseCountEl = document.getElementById('stat-course-count');
+  if (courseCountEl) {
+    if (window.uiMotion?.animateNumber) window.uiMotion.animateNumber(courseCountEl, courses.length);
+    else courseCountEl.textContent = courses.length;
+  }
+  const currentTime = new Intl.DateTimeFormat('en-GB', {timeZone:'Asia/Shanghai', hour:'2-digit', minute:'2-digit'}).format(new Date());
+  const next = courses.find(c => c.end_time > currentTime);
+  const nextEl = document.getElementById('stat-course-next');
+  if (nextEl) {
+    nextEl.textContent = next ? `${next.start_time} ${next.title}` : courses.length ? '今日课程已结束' : '今天没有课程';
+  }
+}
+
 async function loadForwardAgenda() {
   if (typeof fetchProjectTodos === 'function') fetchProjectTodos();
   const requestId = ++workspaceTodayRequest;
@@ -823,16 +841,7 @@ async function loadForwardAgenda() {
   try {
     const data = await workspaceRequest(`/api/agenda?start=${start}&end=${endISO}`);
     if (requestId !== workspaceTodayRequest) return;
-    workspaceTodayData = data; renderForwardAgenda();
-    const courses = data.days[0].timed.filter(e => e.kind === 'course');
-    const courseCountEl = document.getElementById('stat-course-count');
-    if (courseCountEl) {
-      if (window.uiMotion?.animateNumber) window.uiMotion.animateNumber(courseCountEl, courses.length);
-      else courseCountEl.textContent = courses.length;
-    }
-    const currentTime = new Intl.DateTimeFormat('en-GB', {timeZone:'Asia/Shanghai', hour:'2-digit', minute:'2-digit'}).format(new Date());
-    const next = courses.find(c => c.end_time > currentTime);
-    document.getElementById('stat-course-next').textContent = next ? `${next.start_time} ${next.title}` : courses.length ? '今日课程已结束' : '今天没有课程';
+    applyForwardAgenda(data);
   } catch (error) { renderTodayScheduleState('日程加载失败', error.message, true); }
 }
 function renderTodayScheduleEmptyState(container, title, detail) {

@@ -263,6 +263,48 @@
 
     let canvasPollTimer = null;
     let canvasLoadVersion = 0;
+    function applyCanvasTodos(result, { deferRender = false } = {}) {
+      recordPlatformSync('canvas', result);
+      if (result.sync?.refreshing) {
+        canvasPollTimer = setTimeout(() => fetchCanvasTodos(false, true), 2000);
+      }
+
+      if (result.need_setup && result.sync?.connection_state !== 'disconnected') {
+        setCardStatus('canvas', '未连接', 'neutral');
+        canvasItems = [];
+        hiddenIds = [];
+        highlightedIds = [];
+        updateConnectionDataActions('canvas', { connected: false });
+        if (!deferRender) renderUnifiedList();
+        return;
+      }
+
+      if (!result.ok) {
+        setCardStatus('canvas', '同步失败', 'attention');
+      } else if (result.sync?.refreshing) {
+        setCardStatus('canvas', '同步中…', 'info');
+      } else {
+        setCardStatus('canvas', '已连接', 'connected');
+      }
+
+      if (result.data && (result.data.length > 0 || !result.sync?.refreshing || !canvasItems.length)) {
+        canvasItems = result.data || [];
+        canvasItems.forEach(item => {
+          if (item.subtasks) {
+            item.subtasks.forEach((subtask, idx) => {
+              if (subtask.id == null) subtask.id = idx + 1;
+            });
+            item.subtasks = sortSubtasks(item.subtasks);
+          }
+        });
+        hiddenIds = result.hidden || [];
+        highlightedIds = result.highlighted || [];
+        canvasDeletedIds = result.deleted || [];
+      }
+      updateConnectionDataActions('canvas');
+      if (!deferRender) renderUnifiedList();
+    }
+
     async function fetchCanvasTodos(force = false, cacheOnly = false) {
       if (cacheOnly && document.visibilityState === 'hidden') return;
       const version = ++canvasLoadVersion;
@@ -275,45 +317,7 @@
         const resp = await fetch(`/api/canvas/todos${params.size ? '?' + params : ''}`);
         const result = await resp.json();
         if (version !== canvasLoadVersion) return;
-        recordPlatformSync('canvas', result);
-        if (result.sync?.refreshing) {
-          canvasPollTimer = setTimeout(() => fetchCanvasTodos(false, true), 2000);
-        }
-
-        if (result.need_setup && result.sync?.connection_state !== 'disconnected') {
-          setCardStatus('canvas', '未连接', 'neutral');
-          canvasItems = [];
-          hiddenIds = [];
-          highlightedIds = [];
-          updateConnectionDataActions('canvas', { connected: false });
-          renderUnifiedList();
-          return;
-        }
-
-        if (!result.ok) {
-          setCardStatus('canvas', '同步失败', 'attention');
-        } else if (result.sync?.refreshing) {
-          setCardStatus('canvas', '同步中…', 'info');
-        } else {
-          setCardStatus('canvas', '已连接', 'connected');
-        }
-
-        if (result.data && (result.data.length > 0 || !result.sync?.refreshing || !canvasItems.length)) {
-          canvasItems = result.data || [];
-          canvasItems.forEach(item => {
-            if (item.subtasks) {
-              item.subtasks.forEach((subtask, idx) => {
-                if (subtask.id == null) subtask.id = idx + 1;
-              });
-              item.subtasks = sortSubtasks(item.subtasks);
-            }
-          });
-          hiddenIds = result.hidden || [];
-          highlightedIds = result.highlighted || [];
-          canvasDeletedIds = result.deleted || [];
-        }
-        updateConnectionDataActions('canvas');
-        renderUnifiedList();
+        applyCanvasTodos(result);
       } catch (e) {
         if (version !== canvasLoadVersion) return;
         setCardStatus('canvas', '同步失败', 'attention');
@@ -327,6 +331,44 @@
     // ---- Haoke Todos ----
     let haokePollTimer = null;
     let haokeLoadVersion = 0;
+    function applyHaokeTodos(result, { deferRender = false } = {}) {
+      recordPlatformSync('haoke', result);
+      if (result.sync?.refreshing) haokePollTimer = setTimeout(() => fetchHaokeTodos(false, true), 2000);
+
+      if (result.need_setup && result.sync?.connection_state !== 'disconnected') {
+        setCardStatus('haoke', '未连接', 'neutral');
+        haokeItems = [];
+        haokeHiddenIds = [];
+        haokeHighlightedIds = [];
+        updateConnectionDataActions('haoke', { connected: false });
+        if (!deferRender) renderUnifiedList();
+        return;
+      }
+
+      if (!result.ok) {
+        setCardStatus('haoke', '同步失败', 'attention');
+      } else if (result.sync?.refreshing) {
+        setCardStatus('haoke', '同步中…', 'info');
+      } else {
+        setCardStatus('haoke', '已连接', 'connected');
+      }
+
+      haokeItems = result.data || [];
+      haokeItems.forEach(item => {
+        if (item.subtasks) {
+          item.subtasks.forEach((subtask, idx) => {
+            if (subtask.id == null) subtask.id = idx + 1;
+          });
+          item.subtasks = sortSubtasks(item.subtasks);
+        }
+      });
+      haokeHiddenIds = result.hidden || [];
+      haokeHighlightedIds = result.highlighted || [];
+      haokeDeletedIds = result.deleted || [];
+      updateConnectionDataActions('haoke');
+      if (!deferRender) renderUnifiedList();
+    }
+
     async function fetchHaokeTodos(force = false, cacheOnly = false) {
       if (cacheOnly && document.visibilityState === 'hidden') return;
       const version = ++haokeLoadVersion;
@@ -339,41 +381,7 @@
         const resp = await fetch(`/api/haoke/todos${params.size ? '?' + params : ''}`);
         const result = await resp.json();
         if (version !== haokeLoadVersion) return;
-        recordPlatformSync('haoke', result);
-        if (result.sync?.refreshing) haokePollTimer = setTimeout(() => fetchHaokeTodos(false, true), 2000);
-
-        if (result.need_setup && result.sync?.connection_state !== 'disconnected') {
-          setCardStatus('haoke', '未连接', 'neutral');
-          haokeItems = [];
-          haokeHiddenIds = [];
-          haokeHighlightedIds = [];
-          updateConnectionDataActions('haoke', { connected: false });
-          renderUnifiedList();
-          return;
-        }
-
-        if (!result.ok) {
-          setCardStatus('haoke', '同步失败', 'attention');
-        } else if (result.sync?.refreshing) {
-          setCardStatus('haoke', '同步中…', 'info');
-        } else {
-          setCardStatus('haoke', '已连接', 'connected');
-        }
-
-        haokeItems = result.data || [];
-        haokeItems.forEach(item => {
-          if (item.subtasks) {
-            item.subtasks.forEach((subtask, idx) => {
-              if (subtask.id == null) subtask.id = idx + 1;
-            });
-            item.subtasks = sortSubtasks(item.subtasks);
-          }
-        });
-        haokeHiddenIds = result.hidden || [];
-        haokeHighlightedIds = result.highlighted || [];
-        haokeDeletedIds = result.deleted || [];
-        updateConnectionDataActions('haoke');
-        renderUnifiedList();
+        applyHaokeTodos(result);
       } catch (e) {
         if (version !== haokeLoadVersion) return;
         setCardStatus('haoke', '同步失败', 'attention');
@@ -417,47 +425,51 @@
 
     // ---- Zhixuemeng Todos ----
     let zhixuemengPollTimer = null;
+    function applyZhixuemengTodos(result, { deferRender = false } = {}) {
+      recordPlatformSync('zhixuemeng', result);
+      if (result.sync?.refreshing) zhixuemengPollTimer = setTimeout(() => fetchZhixuemengTodos(false, true), 2000);
+
+      if (result.need_setup && result.sync?.connection_state !== 'disconnected') {
+        setCardStatus('zhixuemeng', '未连接', 'neutral');
+        zhixuemengItems = [];
+        zhixuemengHiddenIds = [];
+        zhixuemengHighlightedIds = [];
+        updateConnectionDataActions('zhixuemeng', { connected: false });
+        if (!deferRender) renderUnifiedList();
+        return;
+      }
+
+      if (!result.ok) {
+        setCardStatus('zhixuemeng', '同步失败', 'attention');
+      } else if (result.sync?.refreshing) {
+        setCardStatus('zhixuemeng', '同步中…', 'info');
+      } else {
+        setCardStatus('zhixuemeng', '已连接', 'connected');
+      }
+
+      zhixuemengItems = result.data || [];
+      zhixuemengItems.forEach(item => {
+        if (item.subtasks) {
+          item.subtasks.forEach((subtask, idx) => {
+            if (subtask.id == null) subtask.id = idx + 1;
+          });
+          item.subtasks = sortSubtasks(item.subtasks);
+        }
+      });
+      zhixuemengHiddenIds = result.hidden || [];
+      zhixuemengHighlightedIds = result.highlighted || [];
+      zhixuemengDeletedIds = result.deleted || [];
+      updateConnectionDataActions('zhixuemeng');
+      if (!deferRender) renderUnifiedList();
+    }
+
     async function fetchZhixuemengTodos(refresh = false, cacheOnly = false) {
       clearTimeout(zhixuemengPollTimer);
       const finish = beginPlatformRequest('zhixuemeng');
       try {
         const resp = await fetch('/api/zhixuemeng/todos' + (refresh ? '?refresh=1' : cacheOnly ? '?cache_only=1' : ''));
         const result = await resp.json();
-        recordPlatformSync('zhixuemeng', result);
-        if (result.sync?.refreshing) zhixuemengPollTimer = setTimeout(() => fetchZhixuemengTodos(false, true), 2000);
-
-        if (result.need_setup && result.sync?.connection_state !== 'disconnected') {
-          setCardStatus('zhixuemeng', '未连接', 'neutral');
-          zhixuemengItems = [];
-          zhixuemengHiddenIds = [];
-          zhixuemengHighlightedIds = [];
-          updateConnectionDataActions('zhixuemeng', { connected: false });
-          renderUnifiedList();
-          return;
-        }
-
-        if (!result.ok) {
-          setCardStatus('zhixuemeng', '同步失败', 'attention');
-        } else if (result.sync?.refreshing) {
-          setCardStatus('zhixuemeng', '同步中…', 'info');
-        } else {
-          setCardStatus('zhixuemeng', '已连接', 'connected');
-        }
-
-        zhixuemengItems = result.data || [];
-        zhixuemengItems.forEach(item => {
-          if (item.subtasks) {
-            item.subtasks.forEach((subtask, idx) => {
-              if (subtask.id == null) subtask.id = idx + 1;
-            });
-            item.subtasks = sortSubtasks(item.subtasks);
-          }
-        });
-        zhixuemengHiddenIds = result.hidden || [];
-        zhixuemengHighlightedIds = result.highlighted || [];
-        zhixuemengDeletedIds = result.deleted || [];
-        updateConnectionDataActions('zhixuemeng');
-        renderUnifiedList();
+        applyZhixuemengTodos(result);
       } catch (e) {
         setCardStatus('zhixuemeng', '同步失败', 'attention');
         recordPlatformFailure('zhixuemeng');
@@ -498,6 +510,44 @@
 
     // ---- Ketangpai Todos ----
     let ketangpaiPollTimer = null;
+    function applyKetangpaiTodos(result, courseId = '', { deferRender = false } = {}) {
+      recordPlatformSync('ketangpai', result);
+      if (result.sync?.refreshing) ketangpaiPollTimer = setTimeout(() => fetchKetangpaiTodos(courseId, false, true), 2000);
+
+      if (result.need_setup && result.sync?.connection_state !== 'disconnected') {
+        setCardStatus('ketangpai', '未连接', 'neutral');
+        ketangpaiItems = [];
+        ketangpaiHiddenIds = [];
+        ketangpaiHighlightedIds = [];
+        updateConnectionDataActions('ketangpai', { connected: false });
+        if (!deferRender) renderUnifiedList();
+        return;
+      }
+
+      if (!result.ok) {
+        setCardStatus('ketangpai', '同步失败', 'attention');
+      } else if (result.sync?.refreshing) {
+        setCardStatus('ketangpai', '同步中…', 'info');
+      } else {
+        setCardStatus('ketangpai', '已连接', 'connected');
+      }
+
+      ketangpaiItems = result.data || [];
+      ketangpaiItems.forEach(item => {
+        if (item.subtasks) {
+          item.subtasks.forEach((subtask, idx) => {
+            if (subtask.id == null) subtask.id = idx + 1;
+          });
+          item.subtasks = sortSubtasks(item.subtasks);
+        }
+      });
+      ketangpaiHiddenIds = result.hidden || [];
+      ketangpaiHighlightedIds = result.highlighted || [];
+      ketangpaiDeletedIds = result.deleted || [];
+      updateConnectionDataActions('ketangpai');
+      if (!deferRender) renderUnifiedList();
+    }
+
     async function fetchKetangpaiTodos(courseId = '', refresh = false, cacheOnly = false) {
       clearTimeout(ketangpaiPollTimer);
       const finish = beginPlatformRequest('ketangpai');
@@ -506,41 +556,7 @@
         const query = refresh ? 'refresh=1' : cacheOnly ? 'cache_only=1' : '';
         const resp = await fetch(url + (query ? (url.includes('?') ? '&' : '?') + query : ''));
         const result = await resp.json();
-        recordPlatformSync('ketangpai', result);
-        if (result.sync?.refreshing) ketangpaiPollTimer = setTimeout(() => fetchKetangpaiTodos(courseId, false, true), 2000);
-
-        if (result.need_setup && result.sync?.connection_state !== 'disconnected') {
-          setCardStatus('ketangpai', '未连接', 'neutral');
-          ketangpaiItems = [];
-          ketangpaiHiddenIds = [];
-          ketangpaiHighlightedIds = [];
-          updateConnectionDataActions('ketangpai', { connected: false });
-          renderUnifiedList();
-          return;
-        }
-
-        if (!result.ok) {
-          setCardStatus('ketangpai', '同步失败', 'attention');
-        } else if (result.sync?.refreshing) {
-          setCardStatus('ketangpai', '同步中…', 'info');
-        } else {
-          setCardStatus('ketangpai', '已连接', 'connected');
-        }
-
-        ketangpaiItems = result.data || [];
-        ketangpaiItems.forEach(item => {
-          if (item.subtasks) {
-            item.subtasks.forEach((subtask, idx) => {
-              if (subtask.id == null) subtask.id = idx + 1;
-            });
-            item.subtasks = sortSubtasks(item.subtasks);
-          }
-        });
-        ketangpaiHiddenIds = result.hidden || [];
-        ketangpaiHighlightedIds = result.highlighted || [];
-        ketangpaiDeletedIds = result.deleted || [];
-        updateConnectionDataActions('ketangpai');
-        renderUnifiedList();
+        applyKetangpaiTodos(result, courseId);
       } catch (e) {
         setCardStatus('ketangpai', '同步失败', 'attention');
         recordPlatformFailure('ketangpai');
@@ -648,7 +664,37 @@
       }, 2000);
     }
 
-    function applyTongjiojTodos(result) {
+    function triggerTongjiojBackgroundRefresh(courseId = '') {
+      if (tongjiojPending?.courseId === courseId) {
+        tongjiojPending.force = true;
+        return tongjiojPending.promise;
+      }
+      const version = ++tongjiojLoadVersion;
+      clearTimeout(tongjiojPollTimer);
+      const finish = beginPlatformRequest('tongjioj');
+      const promise = (async () => {
+        try {
+          const params = new URLSearchParams();
+          if (courseId) params.set('course_id', courseId);
+          params.set('refresh', '1');
+          const result = await (await fetch(`/api/tongjioj/todos?${params}`)).json();
+          if (version !== tongjiojLoadVersion) return;
+          applyTongjiojTodos(result);
+          scheduleTongjiojPoll(courseId, version, result);
+        } catch (e) {
+          if (version !== tongjiojLoadVersion) return;
+          setCardStatus('tongjioj', '同步失败', 'attention');
+          recordPlatformFailure('tongjioj');
+        }
+      })().finally(() => {
+        if (tongjiojPending?.promise === promise) tongjiojPending = null;
+        finish();
+      });
+      tongjiojPending = {courseId, promise, force: true};
+      return promise;
+    }
+
+    function applyTongjiojTodos(result, { deferRender = false } = {}) {
         // HTTP errors can omit sync/state metadata; keep the already rendered projection.
         if (!result.sync) {
           result.has_cache = platformSyncs.tongjioj?.has_cache || false;
@@ -664,7 +710,7 @@
           tongjiojHiddenIds = [];
           tongjiojHighlightedIds = [];
           updateConnectionDataActions('tongjioj', { connected: false, hasCache: Boolean(result.has_cache) });
-          renderUnifiedList();
+          if (!deferRender) renderUnifiedList();
           return;
         }
 
@@ -698,7 +744,7 @@
           if (select) populateTongjiojCourseSelectInline(select, result.courses, selected);
         }
         updateConnectionDataActions('tongjioj', { hasCache: Boolean(result.has_cache || tongjiojItems.length) });
-        renderUnifiedList();
+        if (!deferRender) renderUnifiedList();
     }
 
     async function toggleTongjiojHide(itemId, current) {
@@ -732,40 +778,44 @@
     }
 
     // ---- Zhihuishu Todos ----
+    function applyZhihuishuTodos(result, { deferRender = false } = {}) {
+      recordPlatformSync('zhihuishu', result);
+
+      if (result.need_setup && result.sync?.connection_state !== 'disconnected') {
+        const needsRelogin = Boolean((result.data && result.data.length) || result.sync?.connection_state === 'needs_reauth');
+        setCardStatus('zhihuishu', needsRelogin ? '需重新登录' : '未连接', needsRelogin ? 'attention' : 'neutral');
+      } else if (!result.ok) {
+        setCardStatus('zhihuishu', '同步失败', 'attention');
+      } else if (result.stale) {
+        setCardStatus('zhihuishu', '需重新登录', 'attention');
+      } else if (result.sync?.refreshing) {
+        setCardStatus('zhihuishu', '同步中…', 'info');
+      } else {
+        setCardStatus('zhihuishu', '已连接', 'connected');
+      }
+
+      zhihuishuItems = result.data || [];
+      zhihuishuItems.forEach(item => {
+        if (item.subtasks) {
+          item.subtasks.forEach((subtask, idx) => {
+            if (subtask.id == null) subtask.id = idx + 1;
+          });
+          item.subtasks = sortSubtasks(item.subtasks);
+        }
+      });
+      zhihuishuHiddenIds = result.hidden || [];
+      zhihuishuHighlightedIds = result.highlighted || [];
+      zhihuishuDeletedIds = result.deleted || [];
+      updateConnectionDataActions('zhihuishu');
+      if (!deferRender) renderUnifiedList();
+    }
+
     async function fetchZhihuishuTodos() {
       const finish = beginPlatformRequest('zhihuishu');
       try {
         const resp = await fetch('/api/zhihuishu/todos');
         const result = await resp.json();
-        recordPlatformSync('zhihuishu', result);
-
-        if (result.need_setup && result.sync?.connection_state !== 'disconnected') {
-          const needsRelogin = Boolean((result.data && result.data.length) || result.sync?.connection_state === 'needs_reauth');
-          setCardStatus('zhihuishu', needsRelogin ? '需重新登录' : '未连接', needsRelogin ? 'attention' : 'neutral');
-        } else if (!result.ok) {
-          setCardStatus('zhihuishu', '同步失败', 'attention');
-        } else if (result.stale) {
-          setCardStatus('zhihuishu', '需重新登录', 'attention');
-        } else if (result.sync?.refreshing) {
-          setCardStatus('zhihuishu', '同步中…', 'info');
-        } else {
-          setCardStatus('zhihuishu', '已连接', 'connected');
-        }
-
-        zhihuishuItems = result.data || [];
-        zhihuishuItems.forEach(item => {
-          if (item.subtasks) {
-            item.subtasks.forEach((subtask, idx) => {
-              if (subtask.id == null) subtask.id = idx + 1;
-            });
-            item.subtasks = sortSubtasks(item.subtasks);
-          }
-        });
-        zhihuishuHiddenIds = result.hidden || [];
-        zhihuishuHighlightedIds = result.highlighted || [];
-        zhihuishuDeletedIds = result.deleted || [];
-        updateConnectionDataActions('zhihuishu');
-        renderUnifiedList();
+        applyZhihuishuTodos(result);
       } catch (e) {
         setCardStatus('zhihuishu', '同步失败', 'attention');
         recordPlatformFailure('zhihuishu');
