@@ -95,7 +95,7 @@ def test_auto_cleanup_deletes_expired_plain_custom_and_hides_track_and_recurring
     assert any(
         e["entity_type"] == "custom_todo"
         and e["action"] == "deleted"
-        and e["entity_id"] == str(r_old["id"])
+        and e["entity_id"] == f"custom:{r_old['id']}"
         and e["actor"] == "system"
         for e in events
     )

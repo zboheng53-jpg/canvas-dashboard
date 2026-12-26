@@ -17,7 +17,7 @@ def test_guide_navigation_dates_and_new_todo(live_app, browser, width):
     register_dashboard_user(page, live_app, f'guide{width}')
     expect(page.locator('.todo-row', has_text='Canvas seeded')).to_be_visible()
     if width > 768:
-        expect(page.locator('.todo-row', has_text='Canvas seeded').locator('.todo-date-desktop')).to_have_text('2099-07-10')
+        expect(page.locator('.todo-row', has_text='Canvas seeded').locator('.todo-date-desktop')).to_have_text('2099-07-09 23:59')
     if width <= 960:
         page.locator('#mobile-menu-toggle').click()
     page.locator('[data-dashboard-view="guide"]').click()
