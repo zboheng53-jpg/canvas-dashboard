@@ -16,12 +16,16 @@ Architecture (Phase 3):
 """
 from __future__ import annotations
 
+import argparse
 import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime
 import json
 import logging
+import os
 from pathlib import Path
+import signal
+import sys
 import time
 from typing import Any
 
@@ -172,7 +176,11 @@ class AsyncSyncWorker:
         self.per_account_course_concurrency = max(1, int(per_account_course_concurrency))
         self.retry_base_seconds = float(retry_base_seconds)
 
-        self._adapters: dict[str, PlatformAdapter] = dict(adapters or {})
+        if adapters is None:
+            from platforms.adapters import build_default_adapters
+            self._adapters: dict[str, PlatformAdapter] = build_default_adapters(data_dir=data_dir)
+        else:
+            self._adapters = dict(adapters)
         self._vault = CredentialVault(data_dir)
         self._platform_repo = db.PlatformRepo(data_dir)
         self._job_repo = db.SyncJobRepo(data_dir)
@@ -186,6 +194,7 @@ class AsyncSyncWorker:
         self._global_sem: asyncio.Semaphore | None = None
         self._account_sems: dict[str, asyncio.Semaphore] = {}
         self._stop_event: asyncio.Event | None = None
+        self._stop_requested: bool = False
         self.stats = WorkerStats()
 
     def register_adapter(self, adapter: PlatformAdapter) -> None:
@@ -222,6 +231,7 @@ class AsyncSyncWorker:
                 "timeout": self._http_timeout,
                 "limits": limits,
                 "follow_redirects": True,
+                "trust_env": False,
             }
             if self._http_transport is not None:
                 kwargs["transport"] = self._http_transport
@@ -668,16 +678,228 @@ class AsyncSyncWorker:
         return all_results
 
     def stop(self) -> None:
+        self._stop_requested = True
         if self._stop_event is not None:
             self._stop_event.set()
 
     async def run_forever(self, *, poll_interval: float = 0.5, batch_size: int | None = None) -> None:
         """Continuous worker loop until ``stop()`` is called."""
         self._stop_event = asyncio.Event()
+        if self._stop_requested:
+            self._stop_event.set()
         while not self._stop_event.is_set():
             results = await self.run_once(batch_size=batch_size)
-            if not results:
+            if not results and not self._stop_event.is_set():
                 try:
                     await asyncio.wait_for(self._stop_event.wait(), timeout=poll_interval)
                 except asyncio.TimeoutError:
                     pass
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        val = float(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        val = int(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
+def _needs_sqlite_migration_first(data_dir: Path) -> bool:
+    """Guard against creating an empty app.db that would shadow unmigrated users.json."""
+    return (data_dir / "users.json").exists() and not (data_dir / db.DB_FILENAME).exists()
+
+
+def _install_signal_handlers(loop: asyncio.AbstractEventLoop, worker: AsyncSyncWorker) -> None:
+    def _request_stop(signum: int | None = None, _frame: Any = None) -> None:
+        logger.info("Received shutdown signal (%s); stopping sync worker gracefully", signum)
+        try:
+            loop.call_soon_threadsafe(worker.stop)
+        except RuntimeError:
+            worker.stop()
+
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is None:
+            continue
+        try:
+            loop.add_signal_handler(sig, _request_stop, sig)
+        except (NotImplementedError, RuntimeError, ValueError):
+            try:
+                signal.signal(sig, _request_stop)
+            except (ValueError, OSError):
+                pass
+
+
+async def _run_cli_async(args: argparse.Namespace) -> dict[str, Any]:
+    data_dir = db.resolve_data_dir(args.data_dir)
+    poll_interval = max(0.05, float(args.poll_interval))
+
+    if _needs_sqlite_migration_first(data_dir):
+        logger.warning(
+            "Legacy users.json exists without %s in %s; run scripts/migrate_to_sqlite.py --migrate first.",
+            db.DB_FILENAME,
+            data_dir,
+        )
+        if args.once:
+            return {
+                "ok": True,
+                "status": "waiting_for_sqlite_migration",
+                "processed": 0,
+                "adapters": sorted(AsyncSyncWorker(data_dir=data_dir)._adapters.keys()),
+            }
+
+    async with AsyncSyncWorker(
+        data_dir=data_dir,
+        worker_id=args.worker_id,
+        global_concurrency=args.global_concurrency,
+        per_account_course_concurrency=args.per_account_concurrency,
+    ) as worker:
+        loop = asyncio.get_running_loop()
+        _install_signal_handlers(loop, worker)
+        registered = sorted(worker._adapters.keys())
+        logger.info(
+            "AsyncSyncWorker starting: worker_id=%s data_dir=%s adapters=%s once=%s poll_interval=%.2fs",
+            worker.worker_id,
+            data_dir,
+            ",".join(registered),
+            args.once,
+            poll_interval,
+        )
+
+        if args.once:
+            results = await worker.run_once(batch_size=args.batch_size)
+            return {
+                "ok": True,
+                "status": "completed",
+                "worker_id": worker.worker_id,
+                "adapters": registered,
+                "processed": len(results),
+                "succeeded": worker.stats.succeeded,
+                "failed": worker.stats.failed,
+                "cancelled": worker.stats.cancelled,
+                "skipped": worker.stats.skipped,
+            }
+
+        # Continuous mode: if legacy JSON is still waiting for migration, idle until app.db appears.
+        worker._stop_event = asyncio.Event()
+        if worker._stop_requested:
+            worker._stop_event.set()
+        while not worker._stop_event.is_set() and _needs_sqlite_migration_first(data_dir):
+            try:
+                await asyncio.wait_for(worker._stop_event.wait(), timeout=poll_interval)
+            except asyncio.TimeoutError:
+                pass
+        if not worker._stop_event.is_set():
+            await worker.run_forever(poll_interval=poll_interval, batch_size=args.batch_size)
+        return {
+            "ok": True,
+            "status": "stopped",
+            "worker_id": worker.worker_id,
+            "adapters": registered,
+            "succeeded": worker.stats.succeeded,
+            "failed": worker.stats.failed,
+            "cancelled": worker.stats.cancelled,
+            "skipped": worker.stats.skipped,
+        }
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Canvas Dashboard unified async platform sync worker.")
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help="Target data directory (defaults to CANVAS_DASHBOARD_DATA_DIR or ./data).",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Claim and process one batch of due sync jobs, then exit.",
+    )
+    parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=_env_float("CANVAS_SYNC_WORKER_POLL_INTERVAL", 2.0),
+        help="Seconds to sleep between empty queue polls (default: 2.0).",
+    )
+    parser.add_argument(
+        "--global-concurrency",
+        type=int,
+        default=_env_int("CANVAS_SYNC_WORKER_CONCURRENCY", DEFAULT_GLOBAL_CONCURRENCY),
+        help=f"Maximum concurrent sync jobs across accounts (default: {DEFAULT_GLOBAL_CONCURRENCY}).",
+    )
+    parser.add_argument(
+        "--per-account-concurrency",
+        type=int,
+        default=_env_int("CANVAS_SYNC_WORKER_PER_ACCOUNT_CONCURRENCY", DEFAULT_PER_ACCOUNT_COURSE_CONCURRENCY),
+        help=f"Maximum concurrent course fetches per account (default: {DEFAULT_PER_ACCOUNT_COURSE_CONCURRENCY}).",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="Maximum due jobs to claim per poll cycle (defaults to --global-concurrency).",
+    )
+    parser.add_argument(
+        "--worker-id",
+        type=str,
+        default=f"sync-worker-{os.getpid()}",
+        help="Unique worker identifier recorded on claimed sync_jobs rows.",
+    )
+    parser.add_argument(
+        "--log-level",
+        type=str,
+        default=os.environ.get("CANVAS_SYNC_WORKER_LOG_LEVEL", "INFO"),
+        help="Logging level (DEBUG, INFO, WARNING, ERROR).",
+    )
+    parser.add_argument(
+        "--json-summary",
+        action="store_true",
+        help="Print a JSON summary to stdout on exit.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    if args.poll_interval <= 0:
+        parser.error("--poll-interval must be positive")
+    if args.global_concurrency < 1:
+        parser.error("--global-concurrency must be >= 1")
+    if args.per_account_concurrency < 1:
+        parser.error("--per-account-concurrency must be >= 1")
+
+    logging.basicConfig(
+        level=getattr(logging, str(args.log_level).upper(), logging.INFO),
+        format="%(asctime)s [canvas-sync-worker] %(levelname)s: %(message)s",
+    )
+    try:
+        summary = asyncio.run(_run_cli_async(args))
+    except KeyboardInterrupt:
+        logger.info("Interrupted by user; exiting cleanly")
+        return 0
+    finally:
+        db.close_all_connections(args.data_dir)
+
+    if args.json_summary:
+        print(json.dumps(summary, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

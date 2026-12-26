@@ -6,6 +6,13 @@ After=network.target
 Type=simple
 User=ubuntu
 WorkingDirectory=/home/ubuntu/canvas-dashboard/current
+# Safe single-worker default: in-process state (remote_operations._tasks,
+# tongji_oj_client._pending_iam_sessions, http_sync, and local caches) is not
+# shared across Gunicorn workers. Only override CANVAS_DASHBOARD_WEB_WORKERS=2
+# in /etc/canvas-dashboard/canvas-dashboard.env AFTER _tasks and
+# _pending_iam_sessions are migrated into SQLite.
+Environment=CANVAS_DASHBOARD_WEB_WORKERS=1
+Environment=CANVAS_DASHBOARD_WEB_THREADS=16
 EnvironmentFile=-/etc/canvas-dashboard/canvas-dashboard.env
 EnvironmentFile=-/home/ubuntu/canvas-dashboard/current/release.env
 Environment=CANVAS_DASHBOARD_MAINTENANCE_TARGET=/home/ubuntu/canvas-dashboard/maintenance
@@ -15,7 +22,7 @@ Environment=CANVAS_DASHBOARD_PUBLIC_BASE_URL=https://canvas-dashboard.xyz
 Environment=CANVAS_DASHBOARD_TRUSTED_HOSTS=canvas-dashboard.xyz,www.canvas-dashboard.xyz
 Environment=TONGJIOJ_VPN_PROXY_URL=http://127.0.0.1:18080
 Environment=ZHIHUISHU_CHROMIUM_EXECUTABLE=/usr/bin/google-chrome-stable
-ExecStart=/home/ubuntu/canvas-dashboard/current/.venv/bin/python -m gunicorn --workers 2 --threads 8 --worker-class gthread --bind 127.0.0.1:5000 --timeout 120 --graceful-timeout 30 --access-logfile - --error-logfile - app:app
+ExecStart=/home/ubuntu/canvas-dashboard/current/.venv/bin/python -m gunicorn --workers ${CANVAS_DASHBOARD_WEB_WORKERS} --threads ${CANVAS_DASHBOARD_WEB_THREADS} --worker-class gthread --bind 127.0.0.1:5000 --timeout 120 --graceful-timeout 30 --access-logfile - --error-logfile - app:app
 Restart=on-failure
 RestartSec=3
 StandardOutput=journal
