@@ -169,6 +169,13 @@ def _attach_subtasks_from_records(records: dict, source: str, payload: dict) -> 
     return result
 
 
+def _effective_connection_state(sync_platforms: dict, platform: str, has_creds: bool) -> str:
+    recorded = sync_platforms[platform]["connection_state"]
+    if recorded == "needs_reauth":
+        return "needs_reauth"
+    return "connected" if has_creds else recorded
+
+
 def _build_sync_summary(
     sync_platforms: dict,
     platform: str,
@@ -331,7 +338,7 @@ def _build_platforms(
     c_res = _attach_subtasks_from_records(subtask_records, "canvas", c_res)
     c_refreshing = dashboard_app.is_canvas_refreshing(username)
     c_res["refreshing"] = c_refreshing
-    c_conn = "connected" if canvas_has_feed else sync_platforms["canvas"]["connection_state"]
+    c_conn = _effective_connection_state(sync_platforms, "canvas", canvas_has_feed)
     c_res["sync"] = _build_sync_summary(
         sync_platforms,
         "canvas",
@@ -379,7 +386,7 @@ def _build_platforms(
         completed_retention_days=retention_days,
     )
     h_res = _attach_subtasks_from_records(subtask_records, "haoke", h_res)
-    h_conn = "connected" if haoke_has_creds else sync_platforms["haoke"]["connection_state"]
+    h_conn = _effective_connection_state(sync_platforms, "haoke", haoke_has_creds)
     h_res["sync"] = _build_sync_summary(
         sync_platforms,
         "haoke",
@@ -404,7 +411,7 @@ def _build_platforms(
     )
     z_res = _attach_subtasks_from_records(subtask_records, "zhixuemeng", z_res)
     z_has_tok = dashboard_app.has_zxm_token(username)
-    z_conn = "connected" if z_has_tok else sync_platforms["zhixuemeng"]["connection_state"]
+    z_conn = _effective_connection_state(sync_platforms, "zhixuemeng", z_has_tok)
     z_res["sync"] = _build_sync_summary(
         sync_platforms,
         "zhixuemeng",
@@ -478,7 +485,7 @@ def _build_platforms(
     )
     k_res = _attach_subtasks_from_records(subtask_records, "ketangpai", k_res)
     k_has_tok = dashboard_app.has_ktp_token(username)
-    k_conn = "connected" if k_has_tok else sync_platforms["ketangpai"]["connection_state"]
+    k_conn = _effective_connection_state(sync_platforms, "ketangpai", k_has_tok)
     k_res["sync"] = _build_sync_summary(
         sync_platforms,
         "ketangpai",
@@ -502,7 +509,7 @@ def _build_platforms(
     )
     t_res = _attach_subtasks_from_records(subtask_records, "tongjioj", t_res)
     t_has_creds = dashboard_app.has_tjoj_credentials(username)
-    t_conn = "connected" if t_has_creds else sync_platforms["tongjioj"]["connection_state"]
+    t_conn = _effective_connection_state(sync_platforms, "tongjioj", t_has_creds)
     t_res["sync"] = _build_sync_summary(
         sync_platforms,
         "tongjioj",

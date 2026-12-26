@@ -501,6 +501,13 @@ def _platform_cache_path(username: str, platform: str) -> Path:
     }[platform]
 
 
+def _effective_connection_state(username: str, platform: str, has_credentials: bool) -> str:
+    recorded = platform_sync.get(username, platform)["connection_state"]
+    if recorded == "needs_reauth":
+        return "needs_reauth"
+    return "connected" if has_credentials else recorded
+
+
 def _attach_sync(result: dict, platform: str, *, connection_state: str, refreshing: bool = False) -> dict:
     result = dict(result)
     result["sync"] = platform_sync.response_sync(
@@ -1213,7 +1220,7 @@ def api_canvas_todos():
         completed_retention_days=dashboard_preferences.completed_retention_days(username),
     )
     result = attach_subtasks(username, "canvas", result)
-    state_name = "connected" if has_feed_url(username) else platform_sync.get(username, "canvas")["connection_state"]
+    state_name = _effective_connection_state(username, "canvas", has_feed_url(username))
     refreshing = is_canvas_refreshing(username)
     result["refreshing"] = refreshing
     return jsonify(_attach_sync(result, "canvas", connection_state=state_name, refreshing=refreshing))
@@ -1310,7 +1317,7 @@ def api_haoke_todos():
         completed_retention_days=dashboard_preferences.completed_retention_days(username),
     )
     result = attach_subtasks(username, "haoke", result)
-    connection_state = "connected" if has_credentials else platform_sync.get(username, "haoke")["connection_state"]
+    connection_state = _effective_connection_state(username, "haoke", has_credentials)
     return jsonify(_attach_sync(result, "haoke", connection_state=connection_state, refreshing=result.get("refreshing", False)))
 
 
@@ -1451,7 +1458,7 @@ def api_zxm_todos():
         completed_retention_days=dashboard_preferences.completed_retention_days(username),
     )
     result = attach_subtasks(username, "zhixuemeng", result)
-    connection_state = "connected" if has_zxm_token(username) else platform_sync.get(username, "zhixuemeng")["connection_state"]
+    connection_state = _effective_connection_state(username, "zhixuemeng", has_zxm_token(username))
     return jsonify(_attach_sync(result, "zhixuemeng", connection_state=connection_state,
                                       refreshing=http_sync.is_refreshing(username, "zhixuemeng")))
 
@@ -1576,7 +1583,7 @@ def api_ktp_todos():
         completed_retention_days=dashboard_preferences.completed_retention_days(username),
     )
     result = attach_subtasks(username, "ketangpai", result)
-    connection_state = "connected" if has_ktp_token(username) else platform_sync.get(username, "ketangpai")["connection_state"]
+    connection_state = _effective_connection_state(username, "ketangpai", has_ktp_token(username))
     return jsonify(_attach_sync(result, "ketangpai", connection_state=connection_state,
                                       refreshing=http_sync.is_refreshing(username, "ketangpai")))
 
@@ -1724,7 +1731,7 @@ def api_tjoj_todos():
         completed_retention_days=dashboard_preferences.completed_retention_days(username),
     )
     result = attach_subtasks(username, "tongjioj", result)
-    connection_state = "connected" if has_tjoj_credentials(username) else platform_sync.get(username, "tongjioj")["connection_state"]
+    connection_state = _effective_connection_state(username, "tongjioj", has_tjoj_credentials(username))
     return jsonify(_attach_sync(result, "tongjioj", connection_state=connection_state, refreshing=result.get("refreshing", False)))
 
 

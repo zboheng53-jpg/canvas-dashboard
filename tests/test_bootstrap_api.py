@@ -311,3 +311,25 @@ def test_browser_first_screen_uses_single_bootstrap_request(live_app, browser, m
         "session/activity",
     ):
         assert legacy not in paths, f"Unexpected legacy first-screen request: /api/{legacy} (all={paths})"
+
+
+def test_needs_reauth_overrides_saved_credentials_in_bootstrap_and_platform_api(isolated_data):
+    client = _authed_client(isolated_data, username="reauthprec")
+    haoke_client.save_credentials("reauthprec", "2450001", "secret-pass")
+    platform_sync.record_result(
+        "reauthprec",
+        "haoke",
+        ok=False,
+        has_cache=False,
+        error_code="needs_reauth",
+        error_message="好课会话已过期",
+        needs_reauth=True,
+    )
+
+    boot = client.get("/api/bootstrap").get_json()
+    assert boot["ok"] is True
+    assert "haoke" in boot["reauth_platforms"]
+    assert boot["platforms"]["haoke"]["sync"]["connection_state"] == "needs_reauth"
+
+    haoke_resp = client.get("/api/haoke/todos").get_json()
+    assert haoke_resp["sync"]["connection_state"] == "needs_reauth"
