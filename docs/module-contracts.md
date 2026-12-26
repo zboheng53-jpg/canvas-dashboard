@@ -17,7 +17,7 @@ canvas-dashboard/
 ├── auth.py                        # 站点多用户系统、密码哈希与旧数据迁移
 ├── user_paths.py                  # 用户独立数据路径管理 (data/users/<username>/)
 ├── storage.py                     # 并发安全 JSON 读写与原子替换
-├── db.py                          # SQLite WAL 引擎、20 表 DDL、零丢失 JSON 迁移器、Repository 与热备
+├── db.py                          # SQLite WAL 引擎、23 表 DDL（20 业务 + 3 全局/迁移）、零丢失 JSON 迁移器、Repository 与热备
 ├── credential_vault.py            # 凭据保险库：HKDF-SHA256 账户×平台隔离密钥与自动续期中间件
 ├── platforms/                     # 统一平台适配器协议 (base.py)、30 天未完成留存与 6 平台桥接 (adapters.py)
 ├── sync_worker.py                 # 独立异步同步 Worker：P0/P1/P2 分层队列、双级限流与版本护栏
@@ -42,7 +42,7 @@ canvas-dashboard/
 ├── ketangpai_client.py            # 课堂派客户端 (短信/密码/课程/作业与可选记住密码自动续期)
 ├── tongji_oj_client.py            # 同济OJ竞教融合实训平台客户端 (统一身份认证/作业列表)
 ├── agent_auth.py                  # Agent API 独立安全凭据、三档权限与 Token 管理
-├── agent_ledger.py                # 账户级全实体变动游标账本 (agent_changes.json)
+├── agent_ledger.py                # 账户级全实体变动游标账本 (agent_changes.json + 解耦快照 agent_snapshots.json)
 ├── frontend/                      # 可独立打开的前端工作区
 │   ├── templates/                 # index.html 壳层；dashboard 各视图独立模板
 │   └── assets/                    # css、js 与 downloads；仍通过 /static/ 提供
@@ -78,16 +78,16 @@ canvas-dashboard/
   - **暂停 / 完成主线步骤同步隐藏**：所属主线状态为 `paused` 或 `completed` 时，`hidden_by_track=True`、`visible=False`，在 Web 待办清单与 MCP / Agent v2 列表及概览中同步隐藏。
   - 平台缓存不得被本地完成、忽略、标红、删除或标题/截止时间覆盖直接改写；统一通过各平台 `PlatformStateStore` 状态文件叠加，并允许恢复上游显示值。平台完成时保存最小快照（含 `item_type` 与 `remote_status`），以便上游列表移除后仍能查看并撤销完成。
   - 已完成任务集中显示在「已完成」区，可撤销；支持按完成时间自动清理（偏好设置 `completed_retention_days`，支持 `3`/`7`/`14`/`30` 天或 `0` 关闭，默认 `7` 天）及「已完成」标题栏右侧「清空已完成」手动清理（`POST /api/todos/completed/clear`）。普通自定义待办超期或清空后永久删除并记入 `agent_ledger`；主线步骤、重复待办及 6 平台作业仅标记首页隐藏（`completed_archived`）而不删除源记录或完成状态，从而保留长期主线进度与抽屉历史、防止重复或平台作业重新标为未完成，重新打开或再次完成时恢复显示。设为「暂缓（`snoozed`，需指定 `snooze_until`）」或「搁置（`someday`）」的事项折叠进首页「暂缓与搁置」桶且不计入活跃待办统计，到达 `snooze_until` 当日自动唤醒回到常规清单。平台作业的 `tracking_state`、`snooze_until` 与 `last_reviewed_at` 同样持久化于 `PlatformStateStore` 的 `tracking` 字段。
-  - 待办清单依次展示逾期、今天（含手动星标）、近三天、以后、无日期、暂缓与搁置及已完成；前端新增内容类型筛选（全部 / 作业测验 / 资料通知签到），缺失 `item_type` 的旧缓存兼容回退为 `assignment`。
+  - 待办清单依次展示逾期、今天（含手动星标）、近三天、以后、无日期、已完成、已忽略与暂缓与搁置；前端新增内容类型筛选（全部 / 作业测验 / 资料通知签到），缺失 `item_type` 的旧缓存兼容回退为 `assignment`。
 - **首屏聚合、交互泳道隔离与后台并发 (`routes/bootstrap.py`, `remote_operations.py`, `http_sync.py`)**：
   - `GET /api/bootstrap` 将首屏所需的时钟、学期、天气、偏好、标签、待办、主线、14 天议程、6 平台缓存投影与 `reauth_platforms` 聚合为单次响应（13→1），支持弱 `ETag` / `304` 协商及进程内片段缓存；接口异常时前端自动降级回退至各独立接口。
   - **交互泳道物理隔离**：`remote_operations.py` 的 `@background_operation`（登录、发短信、验证码、MFA/IAM、noVNC 启动等用户显式交互）运行在独立线程池 `interactive_lane`（默认 `CANVAS_DASHBOARD_INTERACTIVE_LANE_WORKERS=16`，任务表上限 `REMOTE_OPERATIONS_MAX_TASKS=192`），与 `http_sync.py` 后台周期/缓存刷新池（默认 6 线程、96 运行及排队任务）物理隔离，避免慢速同步阻塞登录或触发误 429。按账户、平台及任务类型去重；账户锁仅覆盖身份变更和最终关键写入，不覆盖整段读取或网络操作。
 - **6 平台统一 30 天未完成留存与自动续期 (`platforms/`, `platform_http.py`, `platform_sync.py`)**：
   - 6 平台统一产出规范化 `item_type`（`assignment`/`exam`/`quiz`/`checkin`/`material`/`notice`/`discussion`/`other`）与 `remote_status`（`pending`/`submitted`/`unknown`），并全链路透传至 Web、`/api/bootstrap` 与 MCP / Agent v2（含 `agent_ledger` 快照）。
   - 同步写回前统一通过 `platforms/base.py::merge_platform_items_with_retention()` 结合对应平台本地状态合并旧缓存：若上游列表移出某事项，仅当其尚未忽略/删除、尚未本地完成、且非上游已交（除非本地 `reopened`）且距有效截止（或最近可见）不超过 **30 天** 时保留（标记 `retained_after_upstream_drop=True` 并累加 `missing_streak`），超期或已终态项自动淘汰。
-  - 智学盟与课堂派支持可选加密记住密码以在后台刷新遇会话失效时自动续期（续期写回须传 `bump_revision=False`，避免自触发 `http_sync` 的 `write_check` 中止）；不可续期或 401/403 时标记 `connection_state="needs_reauth"` 并驱动首页顶部重连横幅（支持暂隐而不清空失效状态）。
+  - 智学盟与课堂派支持可选加密记住密码以在后台刷新遇会话失效时自动续期（续期写回须传 `bump_revision=False`，避免自触发 `http_sync` 的 `write_check` 中止）；不可续期或 401/403 时标记 `connection_state="needs_reauth"` 并驱动首页顶部重连横幅（支持暂隐而不清空失效状态）。`/api/bootstrap` 与 `/api/<platform>/todos` 中已记录的 `needs_reauth` 优先级高于「存在已保存凭据」，直到重新认证或同步成功清除。
 - **凭据保险库、SQLite WAL 与异步 Sync Worker 架构契约 (`credential_vault.py`, `db.py`, `sync_worker.py`)**：
-  - **`db.py`（SQLite WAL 引擎）**：动态解析 `CANVAS_DASHBOARD_DATA_DIR` 并按数据库路径隔离线程局部连接池，固定 `WAL` / `synchronous=NORMAL` / `busy_timeout=5000` / `foreign_keys=ON` 与显式 `BEGIN IMMEDIATE` 写事务；维护 20 张核心表 DDL 与 5 个 Repository（`UserRepo`、`LedgerRepo`、`TodoRepo`、`PlatformRepo`、`SyncJobRepo`）。零丢失幂等迁移器先写入 `app.db.migrating` 并校验 9 类实体计数、`PRAGMA integrity_check` 与 `PRAGMA foreign_key_check`，通过后再原子替换 `app.db`（不修改/删除源 JSON）；提供 `sqlite3.Connection.backup()` 在线热备（配合 `deploy/run-backup.sh` 零停机热备，且 `scripts/backup_data.py` 的删除账本应用与凭据吊销同时覆盖 JSON 与 `app.db`）。主 Web 路径当前仍以 `storage.py` JSON 为权威存储，`db.py` 与 `scripts/migrate_to_sqlite.py` 作为并行演进和运维迁移底座。
+  - **`db.py`（SQLite WAL 引擎）**：动态解析 `CANVAS_DASHBOARD_DATA_DIR` 并按数据库路径隔离线程局部连接池，固定 `WAL` / `synchronous=NORMAL` / `busy_timeout=5000` / `foreign_keys=ON` 与显式 `BEGIN IMMEDIATE` 写事务；维护 23 张表 DDL（20 张业务表 + 3 张全局/迁移表）与 5 个 Repository（`UserRepo`、`LedgerRepo`、`TodoRepo`、`PlatformRepo`、`SyncJobRepo`）。零丢失幂等迁移器先写入 `app.db.migrating` 并校验 9 类实体计数、`PRAGMA integrity_check` 与 `PRAGMA foreign_key_check`，通过后再原子替换 `app.db`（不修改/删除源 JSON）；提供 `sqlite3.Connection.backup()` 在线热备（配合 `deploy/run-backup.sh` 零停机热备，且 `scripts/backup_data.py` 的删除账本应用与凭据吊销同时覆盖 JSON 与 `app.db`）。主 Web 路径当前仍以 `storage.py` JSON 为权威存储，`db.py` 与 `scripts/migrate_to_sqlite.py` 作为并行演进和运维迁移底座。
   - **`credential_vault.py`（凭据保险库）**：从 `<DATA_DIR>/.encryption_key` 主密钥经 `HKDF-SHA256(ikm=master_key, salt=account_id, info="cred:<platform>")` 派生 `(account_id, platform)` 隔离 Fernet 密钥（密文前缀 `v2:`，严格阻止跨账户解密，并兼容旧全局密文解密与按需升级）；定义 `AuthExpiredError`、`ReauthRequiredError`、`UpstreamTransientError`、`IncompleteSyncError` 与 `run_with_reauth` 自动续期中间件。
   - **`sync_worker.py`（异步同步 Worker）**：消费 SQLite `sync_jobs` 队列，执行 `P0 (interactive) > P1 (agent) > P2 (silent 仅按需提权)` 分层调度与双级并发信号量（全局默认 24、单账户课程默认 4），优先使用 `httpx.AsyncClient`（无 `httpx` 时可降级），写回前核验 `(account_id, session_version, connection_revision)` 防旧任务回写；通过 `platforms/adapters.py` 注册 6 平台 `PlatformAdapter`，并由 `deploy/canvas-sync-worker.service` 托管运行。
 - **Gunicorn 单 / 多 Worker 安全约束 (`deploy/canvas-dashboard.service`)**：
@@ -118,16 +118,16 @@ canvas-dashboard/
   - 待办清单中每个系列最多展示一条待完成记录：按实际截止排序，取最早未完成且未跳过的单次；该次已逾期或截止距今不超过 7 天时进入清单。今天页只为其中今日截止或已逾期的普通事项显示截止提醒。旧次未完成持续展示旧次，不阻碍后续次数在日程与全量展开中生成；完成或跳过旧次后顺延推选下一次。
   - 议程与 Apple 日历支持范围展开（UID 稳定前缀 `recurring-<series_id>-<orig_date>`），单次修改、跳过、完成与系列管理独立操作。
 - **第三方平台特点**：
-  - **Canvas**：解析 iCal feed，缓存于 `canvas_cache.json`。
-  - **好课**：凭据加密存储，`/api/haoke/todos` 缓存优先，通过共享有界执行器异步刷新。
-  - **智学盟**：使用 `X-Access-Token`，支持课程与作业列表抓取。
-  - **智慧树**：路由只读缓存/状态；后台通过 `zhihuishu_worker.py --all-users` 定时拉取（默认最多 `ZHIHUISHU_WORKER_MAX_CONCURRENCY=2` 路并发，且当 `LOGIN_MAX_SESSIONS >= 2` 时受 `LOGIN_MAX_SESSIONS - 1` 约束，始终为交互式 noVNC 登录预留 1 个浏览器槽位）；独立 Chromium profile 运行；支持 noVNC 远程登录窗口，`POST /api/zhihuishu/login-session/complete` 按当前活跃会话完成收尾（保留 `<token>/complete` 路由）。
+  - **Canvas**：解析 iCal feed（纯 `date` 保持 `YYYY-MM-DD`，不再转为 `00:00:00+08:00`），缓存于 `canvas_cache.json`；遇 HTTP 401/403 标 `needs_reauth=True`。
+  - **好课**：凭据加密存储，`/api/haoke/todos` 缓存优先，通过共享有界执行器异步刷新；课程接口异常或鉴权失败采取 fail-closed（绝不返回空列表覆盖有效缓存）。
+  - **智学盟**：使用 `X-Access-Token`（支持可选 `remember_password` 加密记住密码自动续期），默认扫描活跃/当前学期课程，统一 30 天未完成留存。
+  - **智慧树**：路由只读缓存/状态；后台通过 `zhihuishu_worker.py --all-users` 定时拉取（默认最多 `ZHIHUISHU_WORKER_MAX_CONCURRENCY=2` 路并发，且当 `LOGIN_MAX_SESSIONS >= 2` 时受 `LOGIN_MAX_SESSIONS - 1` 约束，始终为交互式 noVNC 登录预留 1 个浏览器槽位）；优先尝试 `fetch_assignments_via_api()` 直调 JSON 接口，失效/风控时回退独立 Chromium profile 无头浏览器并保留「已完成」Tab（`remote_status="submitted"`）；支持 noVNC 远程登录窗口，`POST /api/zhihuishu/login-session/complete` 按当前活跃会话完成收尾（保留 `<token>/complete` 路由）。
   - **同济课表**：前端直接打开短时 noVNC 认证窗口；用户完成微信扫码或短信加强认证后，后端通过该窗口的 CDP 读取当前可见课表。只解析渲染中的表格并展开 `rowspan`/`colspan`，失败时保留上次成功缓存，认证结束或过期后删除临时 profile。
-  - **课堂派**：凭据加密存储，支持短信验证码与账号密码双模式登录；动态获取当学期有效课程，按顺序抓取作业与随堂测验，自动滤除已交项；使用 `PlatformStateStore` 叠加本地状态。
-  - **同济OJ**：凭据与会话加密存储，默认支持同济统一身份认证登录（`Unified_Certification`）并提供平台密码登录回退；仅只读抓取顶层作业列表，将每次作业作为一条待办事项导入，不读取提交记录或按分数判定完成，绝不打开题目详情或提交任何作业。完成与撤销由用户手动操作，沿用稳定作业 ID，并通过独立的 `PlatformStateStore` 叠加本地状态；同步与缓存版本更新不得重置这些状态或外部作业子任务。
+  - **课堂派**：凭据加密存储，支持短信验证码与账号密码双模式登录（支持可选 `remember_password` 加密记住密码自动续期）；动态获取当学期有效课程，抓取作业与随堂测验并保留已提交项（映射为 `remote_status="submitted"`，不再丢弃）；使用 `PlatformStateStore` 叠加本地状态。
+  - **同济OJ**：凭据与会话加密存储，默认支持同济统一身份认证登录（`Unified_Certification`）并提供平台密码登录回退；仅只读抓取顶层作业列表，将每次作业作为一条待办事项导入，不读取提交记录或按分数判定完成，绝不打开题目详情或提交任何作业。完成与撤销由用户手动操作，沿用稳定作业 ID，并通过独立的 `PlatformStateStore` 叠加本地状态；已关闭但未完成的作业同样走 30 天留存合并，同步与缓存版本更新不得重置本地状态或外部作业子任务。
     生产环境的 OJ 与统一认证 HTTP 会话通过本机专用 VPN 网关；网关不可用时请求失败并保留缓存，不退回公网。网关只允许到 OJ 和统一认证主机的 HTTPS 隧道，使用独立容器和校园 DNS，不改变宿主机路由或其他平台会话。
 - **Agent v2（`routes/agent_v2.py`、`agent_auth.py`、`agent_ledger.py`）**
   - `/mcp` 使用 Streamable HTTP。直连客户端可用 `/api/agent/v2/tools/<name>`。两者共用同一组工具、Bearer 鉴权和账户隔离，并按连接权限档位控制可见与可调用工具。
   - v2 连接支持三档权限：`read`（`read`，仅查看）、`academic_collaborate`（`read` + `academic_write`，可调 `update_assignment` 标记 6 平台作业完成/忽略/备注）、`full_collaborate`（`read` + `academic_write` + `write`，默认包含个人工作区读写，开放 `upsert_schedule` / `delete_schedule`、`create_task` / `update_task` / `delete_task`、`manage_track` 与 `manage_tag`）。首次成功读取时在同一锁内标记连接为已验证，多连接互不踢线、各自独立撤销。
   - `agent_preferences.json` 保存提醒规则、课程关注度、免打扰、习惯与 `include_personal`（仅控制 `read` 与 `academic_collaborate` 对个人待办/日程的只读可见性）。工具层不再维护固定 `daily_briefing` 模板，改用 `get_overview` 返回的客观时间信号（`days_since_review`、`days_overdue`、`days_since_progress`、`surfaced_from_snooze`）、`review_and_triage` Prompt 与内置 Routing Harness 规则；`upsert_schedule` 返回与课表及已有日程的 `conflicts`，`manage_track` 在进行中主线 > 5 条时返回 `soft_limit_warning`。
-  - `agent_changes.json`（`agent_ledger.py`）覆盖 `platform_assignment`、`custom_todo`、`recurring_todo`、`track`、`tag`、`schedule_item`、`timetable` 与 `preferences` 全实体变动（上限 `MAX_EVENTS=512`），每条事件均记录 `actor`（如 `web`、`system`、`agent:<token_id>`）以便增量同步与客户端防回声。平台快照对比对失败和空列表保留最近可信快照，两次非空成功同步均缺项才记录移出；过期游标要求重新读取概览。
+  - `agent_changes.json`（`agent_ledger.py`）覆盖 `platform_assignment`、`custom_todo`、`recurring_todo`、`track`、`tag`、`schedule_item`、`timetable` 与 `preferences` 全实体变动（上限 `MAX_EVENTS=512`），并通过 `canonical_entity_id()` 统一全端 `entity_id`；大体积 6 平台快照已拆离至 `agent_snapshots.json`（兼容读取旧文件内嵌快照并在写入时平滑分离）。每条事件均记录 `actor`（如 `web`、`system`、`agent:<token_id>`）以便增量同步与客户端防回声，快照同时保留 `item_type` 与 `remote_status`。平台快照对比对失败和空列表保留最近可信快照，两次非空成功同步均缺项才记录移出；过期游标要求重新读取概览。

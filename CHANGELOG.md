@@ -4,9 +4,9 @@
 
 - 首屏聚合与核心 I/O 性能优化：新增 `GET /api/bootstrap` 首屏聚合接口（支持弱 `ETag` / `304` 协商与响应片段缓存），将首页启动由 13 个分散请求合并为 1 次加载并在失败时自动降级回退；同步优化核心存储身份校验、缓存读取、容量守卫与运行指标开销。
 - 统一时间语义引擎（`time_semantics.py`）：全站日历、课表与截止日统一锁定上海时区（`Asia/Shanghai`），统一纯日期（当日 `23:59:59`、日历保持全天）与精确零点（归算前一日 `23:59`）规则、学期周一对齐及课表周次纯上海日期计算（修复周一跨日偏移至上一周的问题）；重复待办升级为数学跳跃展开，解除长期系列 100 周上限。
-- 统一任务状态机（`task_state.py`）：确立二元完成态与四维正交模型（`remote_status` / `local_completion` / `ignored` / `tracking_state`），将「已忽略」与「已完成」彻底拆分，本地取消完成优先于上游已交状态，新增平台「本地已勾·平台未交」提示；暂停或已完成长期主线的步骤在 Web 首页与 MCP / Agent v2 视图中同步隐藏。
-- 6 平台同步、类型筛选与认证体验升级：统一 6 大平台 `item_type` / `remote_status` 与 30 天未完成留存合并，首页新增内容类型筛选（全部 / 作业测验 / 资料通知签到）以及平台掉线顶部重连横幅（支持暂隐不丢状态）；智学盟与课堂派新增可选加密记住密码以支持后台自动续期，智慧树增加直连 API 快速路径并保留浏览器回退；登录、发短信、验证码与 noVNC 等交互操作迁移至独立物理隔离线程池（`interactive_lane`），避免被后台同步阻塞。
-- 存储、凭据与部署运维底座升级：新增 `db.py` SQLite WAL 存储引擎（20 张表、零丢失幂等 JSON 迁移器、在线零停机热备与 `scripts/migrate_to_sqlite.py` 运维工具）、`credential_vault.py`（HKDF-SHA256 账户×平台隔离密钥）、`platforms/` 统一适配器协议与 `sync_worker.py` 异步分层同步 Worker；完善 Gunicorn 单 Worker 多线程安全配置、`canvas-sync-worker.service` 与 JSON/SQLite 双轨灾备恢复校验。
+- 统一任务状态机（`task_state.py`）：确立二元完成态与四维正交模型（`remote_status` / `local_completion` / `ignored` / `tracking_state`），将「已忽略」与「已完成」彻底拆分，本地取消完成优先于上游已交状态，新增平台「本地已勾·平台未交」提示；暂停或已完成长期主线的步骤在 Web 首页与 MCP / Agent v2 视图中同步隐藏，并将 `agent_ledger.py` 大体积平台快照解耦至 `agent_snapshots.json` 与统一 `canonical_entity_id()`。
+- 6 平台同步、类型筛选与认证体验升级：统一 6 大平台 `item_type` / `remote_status` 与 30 天未完成留存合并，首页新增内容类型筛选（全部 / 作业测验 / 资料通知签到）以及平台掉线顶部重连横幅（支持暂隐不丢状态；已记录的 `needs_reauth` 优先级高于「存在已保存凭据」）；智学盟与课堂派新增可选加密记住密码以支持后台自动续期，智慧树增加直连 API 快速路径并保留浏览器回退；登录、发短信、验证码与 noVNC 等交互操作迁移至独立物理隔离线程池（`interactive_lane`），避免被后台同步阻塞。
+- 存储、凭据与部署运维底座升级：新增 `db.py` SQLite WAL 存储引擎（23 张表：20 张业务表 + 3 张全局/迁移表、零丢失幂等 JSON 迁移器、在线零停机热备与 `scripts/migrate_to_sqlite.py` 运维工具）、`credential_vault.py`（HKDF-SHA256 账户×平台隔离密钥）、`platforms/` 统一适配器协议与 `sync_worker.py` 异步分层同步 Worker；完善 Gunicorn 单 Worker 多线程安全配置、`canvas-sync-worker.service` 与 JSON/SQLite 双轨灾备恢复校验。
 
 ## 未发布 · 已完成任务自动清理与一键清空
 

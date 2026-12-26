@@ -1,7 +1,7 @@
 # 「启枢」后端架构、状态语义与 100x 性能重构蓝图
 
 > **日期**：2026-12-26  
-> **状态**：设计定稿（基于全仓只读代码审计 + 隔离压测实证 + 用户 7 项产品决策）  
+> **状态**：Phase 1–4 改造已在本地分支 `codex/arch-refactor-phase4`（`6ca7e5b`）实现并完成隔离回归与压测验证；**尚未合入 `main`、未推送远端、未部署生产**。主 Web 路径当前仍运行优化后的 JSON 存储（`db.py` SQLite WAL 23 表底座、`credential_vault.py`、`platforms/`、`sync_worker.py` 与 `scripts/migrate_to_sqlite.py` 已就绪待切换，切换前 Gunicorn 保持 `WORKERS=1, THREADS=16`）。  
 > **核心原则**：**给用户减负，性能只在不影响用户体感的情况下尽可能省**；不增加 2C8G 服务器资源，不牺牲功能、正确性、稳定性与可维护性。
 
 ---

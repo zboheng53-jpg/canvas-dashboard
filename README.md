@@ -31,7 +31,7 @@ Canvas Dashboard 面向同济学生，聚合 Canvas、好课、智学盟、智�
 - **整理日程与课表**：通过同济统一身份认证导入当前课表，或导入浏览器导出的课表文件，手动创建单次与周期日程。
 - **推进长期项目**：记录项目、任务分组和下一步行动，避免重要但不紧急的事被日常作业淹没。
 - **日历订阅（Apple / Google 等）**：生成私有 iCalendar 地址，将有日期的未完成事项同步到日历。
-- **AI Agent 接入 (MCP & Skills)**：支持 Claude Desktop、Cursor、Cline、Claude Code、Antigravity 等 AI 助手通过专属安全 Token 直接接入控制台，自主查询课表日程、聚合待办、添加待办和管理项目。
+- **AI Agent 接入 (Agent v2 / MCP)**：支持通过在线 `/mcp`（Streamable HTTP）或 `/api/agent/v2/tools/<name>` 以专属安全 Token 接入 AI 助手，按三档权限查询与协作管理课表、日程、待办、标签与长期主线。
 - **按账户隔离数据**：每位用户独立保存配置、待办、课表、项目和平台缓存。
 
 ## 本地运行
@@ -89,9 +89,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\dev.ps1
 
 平台页面会说明各自的登录方式和缓存状态。断开连接只删除凭据并保留已有缓存；如需同时删除缓存和本地状态，请使用“清除平台数据”。缓存刷新遇到异常时，系统会尽量保留上一次成功结果，避免空数据覆盖原有信息。
 
-### AI Agent 接入 (MCP & Skills)
+### AI Agent 接入 (Agent v2 / MCP)
 
-在侧边栏【管理】中打开“Agent 接入”，可一键生成专属 Agent API Token。用户可下载零外部依赖的通用 MCP Server 脚本（`canvas_mcp.py`）与一键配置包，直接接入 Claude Desktop、Cursor、Cline 等工具；也可以下载 Agent Skill 包供终端 Agent（如 Claude Code、Antigravity）直接调用。Token 采用 SHA-256 哈希存储（不保存原始 Token），随时可以独立撤销与重新生成。
+在侧边栏【管理】中打开“Agent 接入”，可创建多个具名 AI 连接并按需选择权限档位（仅查看 / 学业轻协作 / 全协作）。客户端通过在线 `/mcp`（Streamable HTTP）或 `/api/agent/v2/tools/<name>` 使用 Bearer Token 接入，Token 采用 SHA-256 哈希存储（不保存原始 Token），多连接互不踢线且可随时独立撤销。旧版 `canvas_mcp.py` 与独立 Skill 下载包已移除。
 
 ## 数据与账户安全
 

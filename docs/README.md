@@ -7,6 +7,7 @@
 - `../CHANGELOG.md`: user-visible changes; unreleased work is not a deployment record.
 
 - `../README.md`: project entry point and local quick start.
+- `module-contracts.md`: current module boundaries, data contracts, and business invariants.
 - `architecture.md`: runtime architecture, data boundaries, refresh flows, and release layout.
 - `operations.md`: production deployment, rollback, services, health, TLS, and incident commands.
 - `github-deploy.md`: GitHub Actions deployment, restricted deploy user, environment secrets, rollback workflow, and the backup-policy tradeoff.
