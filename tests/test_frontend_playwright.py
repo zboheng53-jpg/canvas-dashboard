@@ -731,14 +731,28 @@ def test_frontend_schedule_uses_one_academic_week_for_all_seven_days(live_app, b
     page = context.new_page()
     register_dashboard_user(page, live_app, "scheduleweek")
 
-    week_numbers = page.evaluate(
-        """() => Array.from(
-          {length: 7},
-          (_, day) => calculateWeekNumber(new Date(2026, 5, 22 + day), '2026-03-02')
-        )"""
+    result = page.evaluate(
+        """() => ({
+          fromDates: Array.from(
+            {length: 7},
+            (_, day) => calculateWeekNumber(new Date(2026, 5, 22 + day), '2026-03-02')
+          ),
+          fromISOStrings: Array.from(
+            {length: 7},
+            (_, day) => calculateWeekNumber(`2026-06-${String(22 + day).padStart(2, '0')}`, '2026-03-04')
+          ),
+          formattedDates: Array.from(
+            {length: 7},
+            (_, day) => formatDateISO(new Date(2026, 5, 22 + day))
+          ),
+          weekDates: getWeekDates(0).map((d) => calculateWeekNumber(d, '2026-03-02')),
+        })"""
     )
 
-    assert week_numbers == [17, 17, 17, 17, 17, 17, 17]
+    assert result["fromDates"] == [17, 17, 17, 17, 17, 17, 17]
+    assert result["fromISOStrings"] == [17, 17, 17, 17, 17, 17, 17]
+    assert result["formattedDates"] == [f"2026-06-{22 + day:02d}" for day in range(7)]
+    assert len(set(result["weekDates"])) == 1
     context.close()
 
 
@@ -940,6 +954,14 @@ def test_frontend_projects_narrow_screen_has_no_horizontal_overflow(live_app, br
 
 def test_frontend_right_rail_distinguishes_loading_failures_from_empty_states(live_app, browser):
     page = browser.new_page(viewport={"width": 1440, "height": 1000})
+    page.route(
+        "**/api/bootstrap*",
+        lambda route: route.fulfill(
+            status=503,
+            content_type="application/json",
+            body='{"ok":false,"error":"unavailable"}',
+        ),
+    )
     page.route(
         "**/api/tracks/overview",
         lambda route: route.fulfill(

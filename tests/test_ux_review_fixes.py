@@ -102,7 +102,8 @@ def test_collapsible_groups_and_counts(live_app, browser, test_now):
     """UI-05: Verify in-place collapsible todo groups, aria-expanded, and group count badges."""
     page = browser.new_page(viewport={"width": 1280, "height": 800})
     agenda_url = re.compile(r"/api/agenda\?")
-    with page.expect_response(agenda_url):
+    initial_load_url = re.compile(r"/api/(?:bootstrap(?:\?|$)|agenda\?)")
+    with page.expect_response(initial_load_url):
         register_user(page, live_app, "grp_collapse")
     page.wait_for_function("() => workspaceTodayData !== null")
     previous_agenda = page.evaluate_handle("workspaceTodayData")

@@ -116,15 +116,17 @@ main 受分支保护：协作者经 PR 合入，至少一次批准，触及 `dep
 
 | 功能 | 前端入口 | 后端与存储 | 优先检查 |
 | --- | --- | --- | --- |
+| 首屏聚合与核心 I/O | `bootstrap.js` | `routes/bootstrap.py`、`storage.py`、`auth.py`、`capacity_guard.py`、`runtime_metrics.py` | `test_bootstrap_api.py`、`test_phase1_core_io.py` |
+| 时间与任务状态引擎 | `features/schedule.js`、`features/todos.js` | `time_semantics.py`、`task_state.py`、`platform_state.py`、`recurring_todo_store.py` | `test_time_semantics.py`、`test_unified_task_state.py`、`test_todo_deadlines.py` |
 | 待办 | `features/todos.js`、`dashboard/_overview.html` | `routes/planning.py`、`services/workspace.py`、`platform_state.py`、`tag_store.py` | `test_custom_todo_subtasks.py`、`test_custom_tags.py`、`test_task_tracking.py`、`test_platform_state.py`、`test_frontend_playwright.py` |
 | 长期主线 | `projects.js`、`dashboard/_long_term_projects.html`、`_projects.html` | `routes/planning.py`、`services/workspace.py`、`project_store.py` | `test_projects.py`、`test_project_todos.py`、`test_project_focus_browser.py` |
 | 事项与排程 | `features/workspace.js`、`features/schedule.js` | `action_contract.py`、`workspace_agenda.py`、`schedule_store.py` | `test_action_workspace.py`、`test_schedule.py`、`test_workspace_layout.py` |
-| 账户与数据 | 设置、认证模板 | `auth.py`、`user_paths.py`、`storage.py` | `test_account_lifecycle.py`、`test_p0_safety.py`、`test_concurrent_writes.py` |
-| 平台同步 | `features/connections.js` | 各平台 client/store/worker、`platform_sync.py` | 对应平台测试、`test_session_and_platform_sync.py` |
-| Agent | `features/agent.js`、`dashboard/_agent.html` | `routes/agent_v2.py`、`agent_auth.py`、`agent_ledger.py` | `test_agent_auth.py`、`test_agent_v2.py` |
+| 账户、SQLite 与迁移 | 设置、认证模板 | `auth.py`、`user_paths.py`、`storage.py`、`db.py`、`scripts/migrate_to_sqlite.py` | `test_account_lifecycle.py`、`test_p0_safety.py`、`test_concurrent_writes.py`、`test_sqlite_migration.py` |
+| 平台同步与凭据保险库 | `features/connections.js`、`features/integrations.js` | 各平台 client/store/worker、`platforms/`、`platform_http.py`、`platform_sync.py`、`credential_vault.py`、`sync_worker.py`、`remote_operations.py` | 对应平台测试、`test_session_and_platform_sync.py`、`test_phase3_platform_adapters.py`、`test_phase3_vault_and_worker.py`、`test_phase3_ui_reauth_and_filter.py` |
+| Agent | `features/agent.js`、`dashboard/_agent.html` | `routes/agent_v2.py`、`agent_auth.py`、`agent_ledger.py` | `test_agent_auth.py`、`test_agent_v2.py`、`test_unified_task_state.py` |
 | 新手与公开展示 | `dashboard/_guide.html`、`_auth_landing_showcase.html` | `app.py`、`login_capacity.py`、`settings.py` | `test_release_onboarding.py`、`test_login_capacity.py` |
 | 样式与响应式 | `frontend/assets/css/` | `frontend/DESIGN_SYSTEM.md` | `test_control_components.py`、`test_visual_regression.py` |
-| 开发与发布 | `scripts/dev.ps1`、`scripts/test.ps1` | `scripts/check_release.py`、`scripts/check_test_env.py`、`scripts/clean_test_artifacts.py`、`scripts/recommend_tests.py`、部署 skill 脚本 | `test_development_workflow.py`、`test_scripts.py`、`test_deploy_configs.py` |
+| 开发、部署与灾备 | `scripts/dev.ps1`、`scripts/test.ps1` | `scripts/check_release.py`、`scripts/check_test_env.py`、`scripts/clean_test_artifacts.py`、`scripts/recommend_tests.py`、`scripts/backup_data.py`、`scripts/migrate_to_sqlite.py`、`deploy/`、部署 skill 脚本 | `test_development_workflow.py`、`test_scripts.py`、`test_deploy_configs.py`、`test_github_deploy.py`、`test_backup_data.py` |
 
 表内 JS 路径相对 `frontend/assets/js/`，测试路径相对 `tests/`。变更行为时同步负责该约定的当前文档；历史计划保留，不作为新任务清单。
 
@@ -138,7 +140,7 @@ main 受分支保护：协作者经 PR 合入，至少一次批准，触及 `dep
 
 Canvas、好课、智学盟、课堂派和同济 OJ 的冷缓存也立即返回 pending/refreshing，共用 `http_sync.py` 的有界执行器（`HTTP_SYNC_MAX_WORKERS=6`、`HTTP_SYNC_MAX_JOBS=96`；任务上限包括排队和运行）。按 `(username, platform, job_type)` 去重，平台内部按顺序抓取。发布缓存和错误状态前复核账户不可变身份及连接版本，断开后重连不会接收旧任务结果。浏览器隐藏时暂停缓存轮询和周期刷新，回前台按需恢复；轮询使用 `cache_only=1`，失败结束后不重新发起同步。
 
-第三方短信、验证码、登录及临时浏览器启动／读取通过同一预算提交后台操作，原接口返回 202 与 `status_url`，`GET /api/operations/<token>` 只供原账户身份读取。网页 `csrf.js` 等待任务结果，接口本身不占着 Waitress 线程等外网。队列满或同类任务已有返回带 Retry-After 的 429。天气也采用缓存优先；节假日只读本地缓存，普通页面不再通过 CDP 创建浏览器标签。旧 `POST /api/schedule/refresh` 返回 410，不接收密码或启动浏览器。
+第三方短信、验证码、登录及临时浏览器启动／读取通过 `remote_operations.py` 物理隔离的交互泳道线程池（`interactive_lane`，默认 16 线程，与 `http_sync.py` 6 线程后台刷新池解耦）提交异步操作，原接口返回 202 与 `status_url`，`GET /api/operations/<token>` 只供原账户身份读取。网页 `csrf.js` 等待任务结果，接口本身不占着 Web 请求线程等外网。队列满或同类任务已有返回带 Retry-After 的 429。生产 Gunicorn 主服务在进程内异步任务表与 IAM 会话未外部化前默认锁定单 Worker 多线程（`--workers 1 --threads 16`），防止 `/api/operations/<token>` 跨进程 404。天气也采用缓存优先；节假日只读本地缓存，普通页面不再通过 CDP 创建浏览器标签。旧 `POST /api/schedule/refresh` 返回 410，不接收密码或启动浏览器。
 
 普通请求绑定不可变账户身份，读取不持有账户独占锁；`storage.py` 的关键写入短暂获取账户锁并复核身份，锁顺序为账户锁后文件锁。删除、身份变化仍在账户锁中完成。跨模块验证包括旧后台任务遇到删除重注册不回写，以及同用户慢请求期间本地接口正常响应。
 

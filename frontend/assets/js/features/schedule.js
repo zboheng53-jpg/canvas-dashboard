@@ -55,6 +55,7 @@
     }
 
     const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
+    const MS_PER_DAY = 86400000;
 
     function shanghaiNowParts(now = new Date()) {
       const shifted = new Date(now.getTime() + SHANGHAI_OFFSET_MS);
@@ -68,16 +69,60 @@
       };
     }
 
-    function parseISODateUTC(isoStr) {
-      const parts = String(isoStr || '').trim().slice(0, 10).split('-').map(Number);
-      if (parts.length !== 3 || parts.some((value) => !Number.isInteger(value))) return null;
-      return new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+    function parseShanghaiDateParts(value) {
+      if (value === null || value === undefined || value === '') return null;
+      if (value instanceof Date) {
+        if (Number.isNaN(value.getTime())) return null;
+        const { year, month, day, weekday } = shanghaiNowParts(value);
+        return { year, month, day, weekday };
+      }
+      if (typeof value === 'string') {
+        const text = value.trim();
+        if (!text) return null;
+        if (text.includes('T') && /[zZ]|[+-]\d{2}:?\d{2}$/.test(text)) {
+          const parsed = new Date(text);
+          if (!Number.isNaN(parsed.getTime())) {
+            const { year, month, day, weekday } = shanghaiNowParts(parsed);
+            return { year, month, day, weekday };
+          }
+        }
+        const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(text);
+        if (!match) return null;
+        const year = Number(match[1]);
+        const month = Number(match[2]);
+        const day = Number(match[3]);
+        const canonical = new Date(Date.UTC(year, month - 1, day));
+        if (
+          canonical.getUTCFullYear() !== year ||
+          canonical.getUTCMonth() + 1 !== month ||
+          canonical.getUTCDate() !== day
+        ) {
+          return null;
+        }
+        return { year, month, day, weekday: (canonical.getUTCDay() + 6) % 7 };
+      }
+      return null;
+    }
+
+    function shanghaiDateFromParts(year, month, day) {
+      // Anchor pure calendar dates at 12:00+08:00 (04:00 UTC) so Asia/Shanghai
+      // date parts never drift across midnight regardless of host timezone.
+      return new Date(Date.UTC(year, month - 1, day, 4, 0, 0));
+    }
+
+    function shanghaiDayIndex(value) {
+      const parts = parseShanghaiDateParts(value);
+      if (!parts) return null;
+      return Math.floor(Date.UTC(parts.year, parts.month - 1, parts.day) / MS_PER_DAY);
+    }
+
+    function formatDatePartsISO(parts) {
+      return `${parts.year}-${String(parts.month).padStart(2, '0')}-${String(parts.day).padStart(2, '0')}`;
     }
 
     function scheduleTodayISO() {
       if (typeof getShanghaiTodayISO === 'function') return getShanghaiTodayISO();
-      const parts = shanghaiNowParts();
-      return `${parts.year}-${String(parts.month).padStart(2, '0')}-${String(parts.day).padStart(2, '0')}`;
+      return formatDatePartsISO(shanghaiNowParts());
     }
 
     async function confirmScheduleAction(options) {
@@ -150,45 +195,33 @@
     let schedulePendingTrackStep = null;
 
     function scheduleHorizonISO(baseISO, days = 3) {
-      const base = new Date(`${baseISO}T00:00:00+08:00`);
-      if (Number.isNaN(base.getTime())) return baseISO;
-      const target = new Date(base.getTime() + days * 86400000);
-      return new Intl.DateTimeFormat('en-CA', {
-        timeZone: 'Asia/Shanghai',
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit',
-      }).format(target);
+      const parts = parseShanghaiDateParts(baseISO);
+      if (!parts) return baseISO;
+      return formatDateISO(shanghaiDateFromParts(parts.year, parts.month, parts.day + days));
     }
     let scheduleNowTimer = null;
     let scheduleResizeFrame = null;
 
     function getMondayOfOffset(offset = 0) {
-      const today = parseISODateUTC(scheduleTodayISO());
-      const day = today.getUTCDay();
-      const diffToMon = day === 0 ? -6 : 1 - day;
-      return new Date(Date.UTC(
-        today.getUTCFullYear(),
-        today.getUTCMonth(),
-        today.getUTCDate() + diffToMon + (offset * 7)
-      ));
+      const today = parseShanghaiDateParts(scheduleTodayISO());
+      if (!today) return shanghaiDateFromParts(1970, 1, 1);
+      return shanghaiDateFromParts(today.year, today.month, today.day - today.weekday + (offset * 7));
     }
 
     function getWeekDates(offset = 0) {
-      const monday = getMondayOfOffset(offset);
-      return Array.from({length: 7}, (_, index) => new Date(Date.UTC(
-        monday.getUTCFullYear(),
-        monday.getUTCMonth(),
-        monday.getUTCDate() + index
-      )));
+      const monday = parseShanghaiDateParts(getMondayOfOffset(offset));
+      if (!monday) return [];
+      return Array.from({length: 7}, (_, index) => shanghaiDateFromParts(
+        monday.year,
+        monday.month,
+        monday.day + index
+      ));
     }
 
     function formatDateISO(date) {
-      if (typeof date === 'string') return date.slice(0, 10);
-      const year = date.getUTCFullYear();
-      const month = String(date.getUTCMonth() + 1).padStart(2, '0');
-      const day = String(date.getUTCDate()).padStart(2, '0');
-      return `${year}-${month}-${day}`;
+      const parts = parseShanghaiDateParts(date);
+      if (parts) return formatDatePartsISO(parts);
+      return typeof date === 'string' ? date.slice(0, 10) : '';
     }
 
     function timeToMinutes(timeStr) {
@@ -202,24 +235,18 @@
       return `${String(Math.floor(bounded / 60)).padStart(2, '0')}:${String(bounded % 60).padStart(2, '0')}`;
     }
 
-    function normalizeSemesterMondayUTC(semesterStartStr) {
-      const start = parseISODateUTC(semesterStartStr);
+    function normalizeSemesterMondayDayIndex(semesterStartStr) {
+      const start = parseShanghaiDateParts(semesterStartStr);
       if (!start) return null;
-      const weekday = (start.getUTCDay() + 6) % 7;
-      return Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), start.getUTCDate() - weekday);
+      return Math.floor(Date.UTC(start.year, start.month - 1, start.day) / MS_PER_DAY) - start.weekday;
     }
 
     function calculateWeekNumber(dateObj, semesterStartStr) {
-      const startMonday = normalizeSemesterMondayUTC(semesterStartStr);
-      if (startMonday === null) return null;
-      const targetDate = typeof dateObj === 'string' ? parseISODateUTC(dateObj) : dateObj;
-      if (!targetDate) return null;
-      const currentDay = Date.UTC(
-        targetDate.getUTCFullYear(),
-        targetDate.getUTCMonth(),
-        targetDate.getUTCDate()
-      );
-      const diffDays = Math.floor((currentDay - startMonday) / 86400000);
+      const startMondayIdx = normalizeSemesterMondayDayIndex(semesterStartStr);
+      if (startMondayIdx === null) return null;
+      const targetIdx = shanghaiDayIndex(dateObj);
+      if (targetIdx === null) return null;
+      const diffDays = targetIdx - startMondayIdx;
       const weekNum = Math.floor(diffDays / 7) + 1;
       return weekNum > 0 ? weekNum : null;
     }
@@ -512,9 +539,11 @@
       const semesterStart = courses.semester_start || '';
       const monday = weekDates[0];
       const sunday = weekDates[6];
+      const mondayParts = parseShanghaiDateParts(monday);
+      const sundayParts = parseShanghaiDateParts(sunday);
       const weekNum = calculateWeekNumber(monday, semesterStart);
       document.getElementById('schedule-week-label').textContent =
-        `${monday.getUTCMonth() + 1}月${monday.getUTCDate()}日—${sunday.getUTCMonth() + 1}月${sunday.getUTCDate()}日${weekNum ? ` · 第 ${weekNum} 周` : ''}`;
+        `${mondayParts.month}月${mondayParts.day}日—${sundayParts.month}月${sundayParts.day}日${weekNum ? ` · 第 ${weekNum} 周` : ''}`;
 
       return renderPeriodSchedule(data);
     }
@@ -653,8 +682,8 @@
       document.getElementById('schedule-form-end').value = endTime;
       document.getElementById('schedule-form-location').value = item?.location || '';
       document.getElementById('schedule-form-date').value = item?.date || presets.date || todayISO;
-      const todayDate = parseISODateUTC(todayISO);
-      const currentWeekday = todayDate ? (todayDate.getUTCDay() + 6) % 7 : shanghaiNowParts().weekday;
+      const todayParts = parseShanghaiDateParts(todayISO);
+      const currentWeekday = todayParts ? todayParts.weekday : shanghaiNowParts().weekday;
       document.getElementById('schedule-form-weekday').value = item?.weekday ?? presets.weekday ?? currentWeekday;
       document.getElementById('schedule-form-repeat-start').value = item?.start_date || presets.date || todayISO;
       document.getElementById('schedule-form-repeat-end').value = item?.end_date || '';
