@@ -1,7 +1,6 @@
 """Per-user course cache and simple schedule-item storage."""
-from datetime import date, datetime, timezone
-
 from storage import locked_json_update, read_json_file
+from time_semantics import compute_week_num, normalize_semester_monday, now_utc_iso
 import user_paths
 from action_contract import check_version, fingerprint, replay
 
@@ -27,11 +26,17 @@ def load_courses(username):
 def save_courses(username, term, semester_start, courses, updated_at, *, actor="web"):
     if not courses:
         return False
+    normalized_start = semester_start
+    if semester_start:
+        try:
+            normalized_start = normalize_semester_monday(semester_start).isoformat()
+        except (TypeError, ValueError):
+            normalized_start = semester_start
     default = {"term": "", "semester_start": "", "updated_at": None, "courses": []}
-    payload = {"term": term, "semester_start": semester_start, "updated_at": updated_at, "courses": courses}
+    payload = {"term": term, "semester_start": normalized_start, "updated_at": updated_at, "courses": courses}
     locked_json_update(_courses_file(username), default, lambda _data: payload)
     _emit_ledger(username, "timetable", "updated", "courses", {
-        "term": term, "semester_start": semester_start, "course_count": len(courses),
+        "term": term, "semester_start": normalized_start, "course_count": len(courses),
     }, actor=actor)
     return True
 
@@ -104,7 +109,7 @@ def create_item(username, kind, item, *, actor="web"):
         entry = dict(item)
         entry["id"] = max(data.get(f"next_{key}_id", 1), _next_id(data[key]))
         data[f"next_{key}_id"] = entry["id"] + 1
-        entry["updated_at"] = datetime.now(timezone.utc).isoformat()
+        entry["updated_at"] = now_utc_iso()
         entry["request_fingerprint"] = fingerprint(request_payload)
         data[key].append(entry)
         created.update(entry)
@@ -132,7 +137,7 @@ def update_item(username, kind, item_id, changes, *, actor="web"):
             if item.get("id") == item_id:
                 check_version(item, changes)
                 item.update({k: v for k, v in changes.items() if k not in ("expected_updated_at", "request_id")})
-                item["updated_at"] = datetime.now(timezone.utc).isoformat()
+                item["updated_at"] = now_utc_iso()
                 updated.update(item)
                 break
         return data
@@ -178,7 +183,12 @@ def today_entries(username, today, semester_start, cache=None, items=None):
     cache = load_courses(username) if cache is None else cache
     items = load_items(username) if items is None else items
     timed, deadlines = [], []
-    week = ((today - date.fromisoformat(semester_start)).days // 7) + 1 if semester_start else 0
+    week = 0
+    if semester_start:
+        try:
+            week = compute_week_num(today, semester_start)
+        except (TypeError, ValueError):
+            week = 0
     for course_index, course in enumerate(cache.get("courses", [])):
         for session_index, session in enumerate(course.get("sessions", [])):
             in_dates = session.get("date_start") and session.get("date_end") and session["date_start"] <= today.isoformat() <= session["date_end"]

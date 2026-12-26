@@ -4,10 +4,16 @@ Each recurring series generates one pending item at a time for the homepage,
 strictly selecting the earliest pending (uncompleted, unskipped) occurrence.
 Overdue occurrences block subsequent ones until completed or skipped.
 """
-from datetime import date, datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
+from datetime import date, datetime, timedelta
 import user_paths
 from storage import locked_json_update, read_json_file
+from time_semantics import (
+    SHANGHAI_TZ,
+    now_shanghai,
+    now_utc_iso,
+    today_shanghai,
+    today_shanghai_iso,
+)
 from action_contract import (
     ActionConflictError,
     ActionValidationError,
@@ -20,7 +26,7 @@ from action_contract import (
     short_title,
 )
 
-CST = ZoneInfo("Asia/Shanghai")
+CST = SHANGHAI_TZ
 
 
 def _emit_ledger(username, action, entity_id, payload, actor="web"):
@@ -51,7 +57,7 @@ def _empty_store():
 
 
 def _now_iso():
-    return datetime.now(CST).isoformat()
+    return now_utc_iso()
 
 
 def load_store(username):
@@ -199,8 +205,14 @@ def update_series_rule(username, series_id, changes, expected_updated_at=None, *
                     effective_from = date.fromisoformat(effective_from).isoformat()
                 else:
                     # 默认使用最近一次尚未到期的日期
-                    today_str = datetime.now(CST).date().isoformat()
-                    all_occs = expand_occurrences(s, date.fromisoformat(s["first_due_date"]), datetime.now(CST).date() + timedelta(days=60))
+                    today_d = today_shanghai()
+                    today_str = today_d.isoformat()
+                    all_occs = expand_occurrences(
+                        s,
+                        today_d,
+                        today_d + timedelta(days=60),
+                        today_iso=today_str,
+                    )
                     future_occs = [o for o in all_occs if o["due_date"] >= today_str and o["status"] == "pending"]
                     effective_from = future_occs[0]["original_due_date"] if future_occs else today_str
 
@@ -228,7 +240,7 @@ def update_series_rule(username, series_id, changes, expected_updated_at=None, *
 def stop_series(username, series_id, stop_date=None, *, actor="web"):
     series_id = int(series_id)
     if not stop_date:
-        stop_date = datetime.now(CST).date().isoformat()
+        stop_date = today_shanghai_iso()
     updated = {}
 
     def update(store):
@@ -396,41 +408,52 @@ def update_occurrence(username, series_id, orig_due_date, changes, *, actor="web
     return updated
 
 
-def expand_occurrences(series, start_bound, end_bound, max_count=100):
-    """Expand scheduled occurrences between start_bound and end_bound."""
+def expand_occurrences(series, start_bound, end_bound, max_count=None, *, today_iso=None):
+    """Expand scheduled occurrences between start_bound and end_bound.
+
+    Uses O(#segments) mathematical stepping to jump directly to the first
+    occurrence >= start_bound without silent truncation at 100 items.
+    """
     if series.get("deleted_at"):
         return []
 
     first_due = date.fromisoformat(series["first_due_date"])
-    interval_weeks = series.get("interval_weeks", 1)
+    interval_weeks = int(series.get("interval_weeks", 1))
     series_end = date.fromisoformat(series["end_date"]) if series.get("end_date") else None
     stopped_at = date.fromisoformat(series["stopped_at"]) if series.get("stopped_at") else None
-    rule_segments = series.get("rule_segments") or []
+    raw_segments = series.get("rule_segments") or []
 
-    # 按原定规则生成期次序列
-    occurrences = []
-    current_due = first_due
-    step_days = interval_weeks * 7
-
-    # 处理分段规则辅助
-    def get_rule_for_date(d):
-        for seg in reversed(rule_segments):
+    parsed_segments = []
+    for seg in raw_segments:
+        try:
             seg_start = date.fromisoformat(seg["effective_from"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        parsed_segments.append((seg_start, seg))
+
+    def get_rule_for_date(d):
+        for seg_start, seg in reversed(parsed_segments):
             if d >= seg_start:
                 return seg
         return {"interval_weeks": interval_weeks, "end_date": series.get("end_date")}
 
-    count = 0
-    while count < max_count:
-        if series_end and current_due > series_end:
-            break
-        if stopped_at and current_due > stopped_at:
-            break
+    seg_starts = sorted({seg_start for seg_start, _ in parsed_segments})
 
-        current_iso = current_due.isoformat()
-        occ_meta = (series.get("occurrences") or {}).get(current_iso, {})
+    upper_bound = end_bound
+    if series_end and series_end < upper_bound:
+        upper_bound = series_end
+    if stopped_at and stopped_at < upper_bound:
+        upper_bound = stopped_at
+
+    resolved_today_iso = today_iso or today_shanghai_iso()
+    occ_map = series.get("occurrences") or {}
+
+    def build_item(orig_iso):
+        occ_meta = occ_map.get(orig_iso, {})
         status = occ_meta.get("status", "pending")
-        effective_due = occ_meta.get("due_date") or current_iso
+        if status == "deleted":
+            return None
+        effective_due = occ_meta.get("due_date") or orig_iso
         effective_title = occ_meta.get("title") or series["title"]
         effective_details = occ_meta.get("details") if occ_meta.get("details") is not None else series.get("details", "")
 
@@ -438,22 +461,22 @@ def expand_occurrences(series, start_bound, end_bound, max_count=100):
         snooze_until = occ_meta.get("snooze_until")
         last_reviewed_at = occ_meta.get("last_reviewed_at")
 
-        item = {
-            "id": f"recurring_{series['id']}_{current_iso}",
+        return {
+            "id": f"recurring_{series['id']}_{orig_iso}",
             "series_id": series["id"],
-            "original_due_date": current_iso,
+            "original_due_date": orig_iso,
             "due_date": effective_due,
             "due_str": effective_due,
             "due_ts": f"{effective_due}T23:59:59",
             "title": effective_title,
             "details": effective_details,
-            "interval_weeks": series.get("interval_weeks", 1),
-            "repeat_label": "每周" if series.get("interval_weeks") == 1 else "隔周",
+            "interval_weeks": interval_weeks,
+            "repeat_label": "每周" if interval_weeks == 1 else "隔周",
             "is_recurring": True,
             "source": "custom",
             "source_type": "recurring",
             "category": "重复待办",
-            "action_ref": f"recurring:{series['id']}:{current_iso}",
+            "action_ref": f"recurring:{series['id']}:{orig_iso}",
             "done": status == "completed",
             "skipped": status == "skipped",
             "status": status,
@@ -463,24 +486,63 @@ def expand_occurrences(series, start_bound, end_bound, max_count=100):
             "tracking_state": t_state,
             "snooze_until": snooze_until,
             "last_reviewed_at": last_reviewed_at,
-            "is_deferred": is_deferred(t_state, snooze_until),
+            "is_deferred": is_deferred(t_state, snooze_until, today_iso=resolved_today_iso),
             "completed_at": occ_meta.get("completed_at"),
             "skipped_at": occ_meta.get("skipped_at"),
             "series_created_at": series.get("created_at"),
         }
 
-        # 只要在该范围内，或者后续需要它被排序
-        if status != "deleted":
-            occurrences.append(item)
+    occurrences = []
+    seen_orig = set()
 
-        # 步进下一次
-        rule = get_rule_for_date(current_due)
-        step_days = int(rule.get("interval_weeks", 1)) * 7
-        current_due = current_due + timedelta(days=step_days)
-        count += 1
+    # Mathematical jump from first_due to the first scheduled occurrence >= start_bound
+    current_due = first_due
+    if start_bound is not None and current_due < start_bound:
+        while current_due < start_bound:
+            rule = get_rule_for_date(current_due)
+            step_days = max(1, int(rule.get("interval_weeks", 1))) * 7
+            next_seg = next((s for s in seg_starts if s > current_due), None)
+            jump_target = min(start_bound, next_seg) if next_seg is not None else start_bound
+            diff_days = (jump_target - current_due).days
+            steps = (diff_days + step_days - 1) // step_days
+            current_due = current_due + timedelta(days=steps * step_days)
 
-        if current_due > end_bound:
+    # Include any earlier occurrences whose overridden due_date lands in [start_bound, end_bound]
+    if start_bound is not None and occ_map:
+        for orig_iso in sorted(occ_map):
+            try:
+                orig_date = date.fromisoformat(orig_iso)
+            except ValueError:
+                continue
+            if orig_date >= current_due or orig_date > upper_bound:
+                continue
+            override_due = occ_map[orig_iso].get("due_date")
+            if not override_due:
+                continue
+            try:
+                override_date = date.fromisoformat(override_due)
+            except ValueError:
+                continue
+            if start_bound <= override_date <= end_bound:
+                item = build_item(orig_iso)
+                if item is not None:
+                    occurrences.append(item)
+                    seen_orig.add(orig_iso)
+
+    while current_due <= upper_bound:
+        if max_count is not None and len(occurrences) >= max_count:
             break
+
+        current_iso = current_due.isoformat()
+        if current_iso not in seen_orig:
+            item = build_item(current_iso)
+            if item is not None:
+                occurrences.append(item)
+                seen_orig.add(current_iso)
+
+        rule = get_rule_for_date(current_due)
+        step_days = max(1, int(rule.get("interval_weeks", 1))) * 7
+        current_due = current_due + timedelta(days=step_days)
 
     return occurrences
 
@@ -493,7 +555,7 @@ def get_homepage_item_for_series(series, today):
     # 从首次截止开始展开到未来 60 天
     first_due = date.fromisoformat(series["first_due_date"])
     search_end = max(today + timedelta(days=60), first_due + timedelta(days=60))
-    occs = expand_occurrences(series, first_due, search_end)
+    occs = expand_occurrences(series, first_due, search_end, today_iso=today.isoformat())
 
     # 过滤出所有尚未完成、未跳过的有效期次
     pending_occs = [o for o in occs if o["status"] == "pending"]
@@ -545,11 +607,12 @@ def get_homepage_items(
     """Read at most one pending occurrence per series and optional completed history."""
     from platform_state import is_completed_expired
 
-    target_today = today or datetime.now(CST).date()
+    target_today = today or today_shanghai()
+    today_iso = target_today.isoformat()
     now_ref = (
-        datetime.combine(today, datetime.max.time().replace(microsecond=0), tzinfo=CST)
+        datetime.combine(today, datetime.max.time().replace(microsecond=0), tzinfo=SHANGHAI_TZ)
         if today is not None
-        else datetime.now(CST)
+        else now_shanghai()
     )
     store = load_store(username)
     items = []
@@ -571,18 +634,19 @@ def get_homepage_items(
                         )
                         if is_completed_expired(ts, completed_retention_days, now_ref):
                             continue
-                    items.append(_occurrence_view(s, original))
+                    items.append(_occurrence_view(s, original, today_iso=today_iso))
     return items
 
 
-def get_range_occurrences(username, start_date, end_date):
+def get_range_occurrences(username, start_date, end_date, *, today_iso=None):
     """Retrieve all occurrences for agenda / calendar within the range."""
     store = load_store(username)
+    resolved_today_iso = today_iso or today_shanghai_iso()
     items = []
     for s in store.get("series", []):
         if s.get("deleted_at"):
             continue
-        occs = expand_occurrences(s, start_date, end_date)
+        occs = expand_occurrences(s, start_date, end_date, today_iso=resolved_today_iso)
         for o in occs:
             d = date.fromisoformat(o["due_date"])
             if start_date <= d <= end_date:
@@ -590,7 +654,7 @@ def get_range_occurrences(username, start_date, end_date):
     return items
 
 
-def get_occurrence_by_ref(username, ref):
+def get_occurrence_by_ref(username, ref, *, today_iso=None):
     """Retrieve a single occurrence by action ref (recurring:<series_id>:<orig_due_date>)."""
     if not ref or not ref.startswith("recurring:"):
         return None
@@ -608,10 +672,10 @@ def get_occurrence_by_ref(username, ref):
     if not series or series.get("deleted_at"):
         return None
 
-    return _occurrence_view(series, orig_due_date)
+    return _occurrence_view(series, orig_due_date, today_iso=today_iso)
 
 
-def _occurrence_view(series, orig_due_date):
+def _occurrence_view(series, orig_due_date, *, today_iso=None):
     ref = f"recurring:{series['id']}:{orig_due_date}"
     occ_meta = (series.get("occurrences") or {}).get(orig_due_date, {})
     status = occ_meta.get("status", "pending")
@@ -624,6 +688,7 @@ def _occurrence_view(series, orig_due_date):
     t_state = occ_meta.get("tracking_state") or "active"
     snooze_until = occ_meta.get("snooze_until")
     last_reviewed_at = occ_meta.get("last_reviewed_at")
+    resolved_today_iso = today_iso or today_shanghai_iso()
 
     return {
         "id": f"recurring_{series['id']}_{orig_due_date}",
@@ -654,7 +719,7 @@ def _occurrence_view(series, orig_due_date):
         "tracking_state": t_state,
         "snooze_until": snooze_until,
         "last_reviewed_at": last_reviewed_at,
-        "is_deferred": is_deferred(t_state, snooze_until),
+        "is_deferred": is_deferred(t_state, snooze_until, today_iso=resolved_today_iso),
         "completed_at": occ_meta.get("completed_at"),
         "skipped_at": occ_meta.get("skipped_at"),
         "updated_at": occ_meta.get("updated_at") or series.get("updated_at"),

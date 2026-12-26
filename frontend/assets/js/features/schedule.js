@@ -54,8 +54,30 @@
       document.getElementById('schedule-timetable-grid')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
 
+    const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+    function shanghaiNowParts(now = new Date()) {
+      const shifted = new Date(now.getTime() + SHANGHAI_OFFSET_MS);
+      return {
+        year: shifted.getUTCFullYear(),
+        month: shifted.getUTCMonth() + 1,
+        day: shifted.getUTCDate(),
+        weekday: (shifted.getUTCDay() + 6) % 7,
+        hours: shifted.getUTCHours(),
+        minutes: shifted.getUTCMinutes(),
+      };
+    }
+
+    function parseISODateUTC(isoStr) {
+      const parts = String(isoStr || '').trim().slice(0, 10).split('-').map(Number);
+      if (parts.length !== 3 || parts.some((value) => !Number.isInteger(value))) return null;
+      return new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+    }
+
     function scheduleTodayISO() {
-      return typeof getShanghaiTodayISO === 'function' ? getShanghaiTodayISO() : formatDateISO(new Date());
+      if (typeof getShanghaiTodayISO === 'function') return getShanghaiTodayISO();
+      const parts = shanghaiNowParts();
+      return `${parts.year}-${String(parts.month).padStart(2, '0')}-${String(parts.day).padStart(2, '0')}`;
     }
 
     async function confirmScheduleAction(options) {
@@ -142,28 +164,30 @@
     let scheduleResizeFrame = null;
 
     function getMondayOfOffset(offset = 0) {
-      const now = new Date();
-      const day = now.getDay();
+      const today = parseISODateUTC(scheduleTodayISO());
+      const day = today.getUTCDay();
       const diffToMon = day === 0 ? -6 : 1 - day;
-      const monday = new Date(now);
-      monday.setDate(now.getDate() + diffToMon + (offset * 7));
-      monday.setHours(0, 0, 0, 0);
-      return monday;
+      return new Date(Date.UTC(
+        today.getUTCFullYear(),
+        today.getUTCMonth(),
+        today.getUTCDate() + diffToMon + (offset * 7)
+      ));
     }
 
     function getWeekDates(offset = 0) {
       const monday = getMondayOfOffset(offset);
-      return Array.from({length: 7}, (_, index) => {
-        const date = new Date(monday);
-        date.setDate(monday.getDate() + index);
-        return date;
-      });
+      return Array.from({length: 7}, (_, index) => new Date(Date.UTC(
+        monday.getUTCFullYear(),
+        monday.getUTCMonth(),
+        monday.getUTCDate() + index
+      )));
     }
 
     function formatDateISO(date) {
-      const year = date.getFullYear();
-      const month = String(date.getMonth() + 1).padStart(2, '0');
-      const day = String(date.getDate()).padStart(2, '0');
+      if (typeof date === 'string') return date.slice(0, 10);
+      const year = date.getUTCFullYear();
+      const month = String(date.getUTCMonth() + 1).padStart(2, '0');
+      const day = String(date.getUTCDate()).padStart(2, '0');
       return `${year}-${month}-${day}`;
     }
 
@@ -178,13 +202,25 @@
       return `${String(Math.floor(bounded / 60)).padStart(2, '0')}:${String(bounded % 60).padStart(2, '0')}`;
     }
 
+    function normalizeSemesterMondayUTC(semesterStartStr) {
+      const start = parseISODateUTC(semesterStartStr);
+      if (!start) return null;
+      const weekday = (start.getUTCDay() + 6) % 7;
+      const daysUntilMonday = (7 - weekday) % 7;
+      return Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), start.getUTCDate() + daysUntilMonday);
+    }
+
     function calculateWeekNumber(dateObj, semesterStartStr) {
-      if (!semesterStartStr) return null;
-      const parts = semesterStartStr.split('-').map(Number);
-      if (parts.length !== 3 || parts.some(value => !Number.isInteger(value))) return null;
-      const startDay = Date.UTC(parts[0], parts[1] - 1, parts[2]);
-      const currentDay = Date.UTC(dateObj.getFullYear(), dateObj.getMonth(), dateObj.getDate());
-      const diffDays = Math.floor((currentDay - startDay) / (1000 * 60 * 60 * 24));
+      const startMonday = normalizeSemesterMondayUTC(semesterStartStr);
+      if (startMonday === null) return null;
+      const targetDate = typeof dateObj === 'string' ? parseISODateUTC(dateObj) : dateObj;
+      if (!targetDate) return null;
+      const currentDay = Date.UTC(
+        targetDate.getUTCFullYear(),
+        targetDate.getUTCMonth(),
+        targetDate.getUTCDate()
+      );
+      const diffDays = Math.floor((currentDay - startMonday) / 86400000);
       const weekNum = Math.floor(diffDays / 7) + 1;
       return weekNum > 0 ? weekNum : null;
     }
@@ -400,7 +436,7 @@
       const meta = document.getElementById('schedule-term-meta');
       const summary = document.getElementById('schedule-management-summary');
       const metaText = courses.updated_at
-        ? `${courses.term || '当前学期'} · 更新于 ${new Date(courses.updated_at).toLocaleDateString('zh-CN')}`
+        ? `${courses.term || '当前学期'} · 更新于 ${new Date(courses.updated_at).toLocaleDateString('zh-CN', { timeZone: 'Asia/Shanghai' })}`
         : '尚未导入本学期课表';
       if (meta) meta.textContent = metaText;
       if (summary) summary.textContent = `${metaText} · 已导入 ${(courses.courses || []).length} 门课程`;
@@ -479,7 +515,7 @@
       const sunday = weekDates[6];
       const weekNum = calculateWeekNumber(monday, semesterStart);
       document.getElementById('schedule-week-label').textContent =
-        `${monday.getMonth() + 1}月${monday.getDate()}日—${sunday.getMonth() + 1}月${sunday.getDate()}日${weekNum ? ` · 第 ${weekNum} 周` : ''}`;
+        `${monday.getUTCMonth() + 1}月${monday.getUTCDate()}日—${sunday.getUTCMonth() + 1}月${sunday.getUTCDate()}日${weekNum ? ` · 第 ${weekNum} 周` : ''}`;
 
       return renderPeriodSchedule(data);
     }
@@ -487,9 +523,9 @@
     function updateScheduleNowLine() {
       const line = document.querySelector('.schedule-now-line');
       if (!line || currentScheduleWeekOffset !== 0) return;
-      const now = new Date();
-      line.style.top = `${(now.getHours() * 60 + now.getMinutes()) / 60 * scheduleHourHeight}px`;
-      line.dataset.time = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+      const { hours, minutes } = shanghaiNowParts();
+      line.style.top = `${(hours * 60 + minutes) / 60 * scheduleHourHeight}px`;
+      line.dataset.time = `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
     }
 
     let currentViewingCourse = null;
@@ -584,8 +620,8 @@
     }
 
     function defaultScheduleStartTime() {
-      const now = new Date();
-      const rounded = Math.ceil((now.getHours() * 60 + now.getMinutes()) / 30) * 30;
+      const { hours, minutes } = shanghaiNowParts();
+      const rounded = Math.ceil((hours * 60 + minutes) / 30) * 30;
       return minutesToTime(Math.max(8 * 60, Math.min(20 * 60, rounded)));
     }
 
@@ -618,7 +654,8 @@
       document.getElementById('schedule-form-end').value = endTime;
       document.getElementById('schedule-form-location').value = item?.location || '';
       document.getElementById('schedule-form-date').value = item?.date || presets.date || todayISO;
-      const currentWeekday = new Date().getDay() === 0 ? 6 : new Date().getDay() - 1;
+      const todayDate = parseISODateUTC(todayISO);
+      const currentWeekday = todayDate ? (todayDate.getUTCDay() + 6) % 7 : shanghaiNowParts().weekday;
       document.getElementById('schedule-form-weekday').value = item?.weekday ?? presets.weekday ?? currentWeekday;
       document.getElementById('schedule-form-repeat-start').value = item?.start_date || presets.date || todayISO;
       document.getElementById('schedule-form-repeat-end').value = item?.end_date || '';

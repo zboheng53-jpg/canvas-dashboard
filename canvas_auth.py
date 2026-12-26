@@ -18,11 +18,12 @@ from urllib.parse import urlsplit
 
 from platform_state import PlatformStateStore
 from storage import locked_json_update, read_json_file, write_json_file
+from time_semantics import SHANGHAI_TZ, now_shanghai, parse_due
 from user_paths import user_dir
 
 logger = logging.getLogger(__name__)
 
-CST = timezone(timedelta(hours=8))
+CST = SHANGHAI_TZ
 _state_store = PlatformStateStore(lambda username: user_dir(username) / "canvas_state.json", str, cache_filename="canvas_cache.json")
 
 
@@ -291,7 +292,7 @@ def _parse_ical(raw):
     """Parse iCal string and return list of todo dicts (excluding past items)."""
     results = []
     cal = Calendar.from_ical(raw)
-    today = datetime.now(CST).replace(hour=0, minute=0, second=0, microsecond=0)
+    cutoff = now_shanghai().replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=30)
 
     for component in cal.walk():
         if component.name != "VEVENT":
@@ -303,11 +304,18 @@ def _parse_ical(raw):
         uid = str(component.get("uid", summary))
 
         # Parse due date from DTSTART or DTEND
-        due_dt = None
+        due_spec = None
         for attr in ("dtstart", "dtend"):
             raw_dt = component.get(attr)
             if raw_dt:
-                due_dt = _to_cst_datetime(raw_dt.dt)
+                dt_val = raw_dt.dt
+                if isinstance(dt_val, datetime):
+                    if dt_val.tzinfo is None:
+                        dt_val = dt_val.replace(tzinfo=timezone.utc)
+                    due_spec = parse_due(dt_val)
+                else:
+                    # Pure date stays date_only (YYYY-MM-DD), never converted to 00:00:00+08:00
+                    due_spec = parse_due(dt_val, kind_hint="date_only")
                 break
 
         # Extract course name from description (Canvas format)
@@ -322,15 +330,19 @@ def _parse_ical(raw):
                 if course:
                     break
 
-        if not due_dt:
+        if due_spec is None or due_spec.kind == "none" or due_spec.effective_dt is None:
             continue  # no due date
-        if due_dt < today - timedelta(days=30):
+        if due_spec.effective_dt < cutoff:
             continue  # expired beyond 30-day retention window
-        due_ts = due_dt
-        if due_dt.hour == 0 and due_dt.minute == 0:
-            due_str = due_dt.strftime("%Y-%m-%d")
+
+        if due_spec.kind == "date_only":
+            due_str = due_spec.due_display
+            due_ts_value = due_spec.due_display
+            due_date_only = True
         else:
-            due_str = due_dt.strftime("%Y-%m-%d %H:%M")
+            due_str = due_spec.due_display
+            due_ts_value = (due_spec.original_dt or due_spec.effective_dt).isoformat()
+            due_date_only = False
 
         results.append({
             "id": _extract_stable_id(url, uid),
@@ -338,7 +350,8 @@ def _parse_ical(raw):
             "title": summary,
             "course": course,
             "due_str": due_str,
-            "due_ts": due_ts.isoformat() if due_ts else None,
+            "due_ts": due_ts_value,
+            "due_date_only": due_date_only,
             "type": "作业",
             "type_raw": "assignment",
             "url": url,
