@@ -30,6 +30,12 @@ from action_contract import (
 from platform_state import PlatformStateStore
 from services import workspace
 from storage import locked_json_update, read_json_file
+from task_state import (
+    days_overdue as task_days_overdue,
+    normalize_remote_status,
+    parse_due_shanghai,
+    resolve_task_state,
+)
 from web_common import CST, _get_external_base_url, api_error, require_agent_auth
 
 try:
@@ -1083,14 +1089,29 @@ def _public_task(task, prefs, username=None, *, now=None, today=None, platform_t
     now = now or datetime.now(CST)
     today = today or now.date()
     source = task["source"]
-    identifier = task.get("ref") if source not in platform_sync.PLATFORMS else agent_ledger.assignment_id(source, task["id"])
+    is_platform = source in platform_sync.PLATFORMS
+    identifier = task.get("ref") if not is_platform else agent_ledger.assignment_id(source, task["id"])
     status_str = "ignored" if task.get("ignored") or task.get("skipped") else "completed" if task["done"] else "pending"
     due_at = task.get("due_date")
+
+    remote_status = (
+        normalize_remote_status(
+            task.get("remote_status"),
+            raw_done=task.get("done") if ("remote_status" not in task and "done" in task) else None,
+        )
+        if is_platform
+        else "unknown"
+    )
+    unsubmitted_warning = (
+        bool(task["unsubmitted_warning"])
+        if "unsubmitted_warning" in task
+        else bool(is_platform and status_str == "completed" and remote_status == "pending")
+    )
 
     tracking_state = task.get("tracking_state") or "active"
     snooze_until = task.get("snooze_until")
     last_reviewed_at = task.get("last_reviewed_at")
-    if source in platform_sync.PLATFORMS and platform_tracking is not None:
+    if is_platform and platform_tracking is not None:
         t_entry = (platform_tracking.get(source) or {}).get(str(task["id"]))
         if isinstance(t_entry, dict):
             tracking_state = t_entry.get("tracking_state") or "active"
@@ -1111,11 +1132,7 @@ def _public_task(task, prefs, username=None, *, now=None, today=None, platform_t
         if track_obj:
             track_name = track_obj.get("name")
 
-    days_overdue = None
-    if status_str == "pending" and due_at:
-        due_dt = workspace._parse_calendar_due(due_at)
-        if due_dt is not None and due_dt < now:
-            days_overdue = max(0, (today - due_dt.date()).days)
+    days_overdue = task_days_overdue(due_at, now) if (status_str == "pending" and due_at) else None
 
     created_at = task.get("created_at") or task.get("series_created_at")
     updated_at = task.get("updated_at") or created_at
@@ -1128,6 +1145,8 @@ def _public_task(task, prefs, username=None, *, now=None, today=None, platform_t
         "due_at": due_at,
         "url": task.get("url"),
         "status": status_str,
+        "remote_status": remote_status,
+        "unsubmitted_warning": unsubmitted_warning,
         "priority": _priority(prefs, task.get("course")),
         "note": task.get("note", ""),
         "created_at": created_at,
@@ -1142,7 +1161,7 @@ def _public_task(task, prefs, username=None, *, now=None, today=None, platform_t
         "track_id": track_id,
         "track_name": track_name,
     }
-    if username and source in platform_sync.PLATFORMS:
+    if username and is_platform:
         row["subtask_count"] = len(external_subtasks.load_subtasks(username, source, task["id"]))
     elif "subtasks" in task:
         row["subtask_count"] = len(task.get("subtasks") or [])
@@ -1158,10 +1177,10 @@ def _matches(public, args):
         return False
     has_bounds = "start" in args or "end" in args
     if has_bounds:
-        due = workspace._parse_calendar_due(public["due_at"])
-        if due is None:
+        due_info = parse_due_shanghai(public["due_at"])
+        if due_info is None:
             return bool(args.get("include_undated", False))
-        target = due.date().isoformat()
+        target = due_info.due_day
         if not args.get("start", "") <= target <= args.get("end", "9999-12-31"):
             return False
     elif args.get("include_undated") is False and public["due_at"] is None:
@@ -1174,18 +1193,22 @@ def _all_compact_tasks(username, prefs):
     today = now.date()
     rows = _platform_tasks(username)
     include_personal = _can_access_personal(prefs)
+    tags_map = _tags_by_id(username) if include_personal else {}
+    tracks_map = _tracks_by_id(username) if include_personal else {}
     if include_personal:
-        rows += [
-            {**task, "ref": workspace._custom_action_ref(task), "title": task["text"], "source": "custom"}
-            for task in workspace._load_todos(username)
-        ]
+        for task in workspace._load_todos(username):
+            track_id = task.get("track_id")
+            if track_id is not None:
+                track = tracks_map.get(track_id)
+                track_status = track.get("status") if isinstance(track, dict) else "paused"
+                if resolve_task_state(track_status=track_status).hidden_by_track:
+                    continue
+            rows.append({**task, "ref": workspace._custom_action_ref(task), "title": task["text"], "source": "custom"})
         rows += [
             {**task, "ref": task["action_ref"], "source": "recurring"}
             for task in recurring_todo_store.get_homepage_items(username, include_completed=True)
         ]
     platform_tracking = _platform_tracking_maps(username)
-    tags_map = _tags_by_id(username) if include_personal else {}
-    tracks_map = _tracks_by_id(username) if include_personal else {}
     compact = [
         _public_task(
             row,
@@ -1344,14 +1367,14 @@ def _build_overview(username, prefs, horizon_days=7):
         active_pending_count += 1
         if t_state == "snoozed" and (not snooze_until or snooze_until <= today_iso):
             surfaced_from_snooze.append(task)
-        due_dt = workspace._parse_calendar_due(task["due_at"])
-        if due_dt is None:
+        due_info = parse_due_shanghai(task["due_at"])
+        if due_info is None:
             undated.append(task)
-        elif due_dt < now:
+        elif now > due_info.effective_dt:
             overdue.append(task)
-        elif due_dt.date() == today:
+        elif due_info.due_day == today_iso:
             due_today.append(task)
-        elif due_dt.date() <= horizon_end:
+        elif due_info.due_day <= horizon_end.isoformat():
             upcoming.append(task)
 
     cal = _calendar(username, prefs, {"start": today_iso, "end": tomorrow_iso})
@@ -1714,7 +1737,7 @@ def _create_custom_task(username, prefs, args, actor):
             username,
             "custom_todo",
             "created",
-            created["ref"],
+            f"custom:{created['id']}",
             {
                 "title": created.get("text"),
                 "due_at": created.get("due_date"),
@@ -1861,7 +1884,7 @@ def _update_task_record(username, prefs, args, actor):
             username,
             "custom_todo",
             "updated",
-            canon_ref,
+            f"custom:{updated_todo['id']}",
             {
                 "title": updated_todo.get("text"),
                 "due_at": updated_todo.get("due_date"),
@@ -1951,7 +1974,7 @@ def _delete_custom_task(username, prefs, identifier, actor):
         username,
         "custom_todo",
         "deleted",
-        canon_ref,
+        f"custom:{removed['id']}",
         {"title": removed.get("text")},
         actor=actor,
     )
@@ -2152,10 +2175,14 @@ def _run_tool(name, args):
     store = _platform_store_for(source)
     action = {"completed": "complete", "pending": "uncomplete", "ignored": "hide"}.get(args.get("status"))
     store.update(username, action, task["id"], note=args.get("note"), exclusive=True, actor=actor)
+    refreshed = _find_task(username, prefs, args["id"]) or task
+    public = _public_task(refreshed, prefs)
     return {
         "id": args["id"],
-        "status": args.get("status", _public_task(task, prefs)["status"]),
-        "note": args.get("note", task.get("note", "")),
+        "status": args.get("status", public["status"]),
+        "remote_status": public["remote_status"],
+        "unsubmitted_warning": public["unsubmitted_warning"],
+        "note": args.get("note", refreshed.get("note", "")),
     }
 
 

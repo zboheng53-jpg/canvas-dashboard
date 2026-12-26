@@ -11,6 +11,11 @@ import tag_store
 import tongji_oj_client
 import workspace_agenda
 from platform_state import include_completed_items, is_completed_expired
+from task_state import (
+    normalize_remote_status,
+    parse_due_shanghai,
+    resolve_task_state,
+)
 import zhihuishu_store
 import zhixuemeng_client
 from action_contract import (
@@ -172,7 +177,7 @@ def _purge_expired_completed_custom_todos(username: str, retention_days: int | N
 
     remaining = locked_json_update(_todos_file(username), [], remove_expired)
     for tid in deleted_ids:
-        _emit_ledger(username, "custom_todo", "deleted", tid, {"id": tid}, actor="system")
+        _emit_ledger(username, "custom_todo", "deleted", f"custom:{tid}", {"id": tid}, actor="system")
     return _normalize_todos(remaining)
 
 
@@ -196,7 +201,7 @@ def clear_completed_todos(username: str, *, actor: str = "web") -> dict:
 
     locked_json_update(_todos_file(username), [], apply_todos)
     for tid in deleted_ids:
-        _emit_ledger(username, "custom_todo", "deleted", tid, {"id": tid}, actor=actor)
+        _emit_ledger(username, "custom_todo", "deleted", f"custom:{tid}", {"id": tid}, actor=actor)
 
     archived_recurring_count = recurring_todo_store.archive_completed_occurrences(username)
     archived_platform_count = 0
@@ -260,13 +265,8 @@ def _save_todos(username, todos):
 
 
 def _parse_calendar_due(value):
-    try:
-        due_at = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except (TypeError, ValueError):
-        return None
-    if due_at.tzinfo is None:
-        due_at = due_at.replace(tzinfo=CST)
-    return due_at.astimezone(CST)
+    info = parse_due_shanghai(value)
+    return info.effective_dt if info is not None else None
 
 
 CALENDAR_CATEGORIES = {
@@ -388,6 +388,7 @@ def _calendar_items(username, category=None):
             hidden = set(state.get("hidden", []))
             deleted = set(state.get("deleted", []))
             completed = set(state.get("completed", []))
+            reopened = set(state.get("reopened", []))
             overrides = state.get("overrides", {}) if isinstance(state.get("overrides", {}), dict) else {}
             for item in cached_items:
                 item_id = item.get("id")
@@ -395,15 +396,25 @@ def _calendar_items(username, category=None):
                 due_ts = override.get("due_ts", item.get("due_ts"))
                 due_at = _parse_calendar_due(due_ts)
                 due_date = item.get("due_date")
-                if (
-                    item_id in hidden
-                    or str(item_id) in hidden
-                    or item_id in deleted
-                    or str(item_id) in deleted
-                    or item_id in completed
-                    or str(item_id) in completed
-                    or item.get("done")
-                ):
+                if item_id in deleted or str(item_id) in deleted:
+                    continue
+                is_ignored = item_id in hidden or str(item_id) in hidden
+                local_completion = (
+                    "completed"
+                    if (item_id in completed or str(item_id) in completed)
+                    else ("reopened" if (item_id in reopened or str(item_id) in reopened) else "none")
+                )
+                remote_status = normalize_remote_status(
+                    item.get("remote_status"),
+                    raw_done=item.get("done") if "done" in item else None,
+                )
+                resolved = resolve_task_state(
+                    is_platform=True,
+                    remote_status=remote_status,
+                    local_completion=local_completion,
+                    ignored=is_ignored,
+                )
+                if resolved.is_ignored or resolved.is_done:
                     continue
                 if due_at is not None:
                     if due_at < now - timedelta(days=30):
@@ -915,7 +926,7 @@ def _create_custom_action(username, data, *, actor="web"):
 
     locked_json_update(_todos_file(username), [], add)
     if not replayed["value"]:
-        _emit_ledger(username, "custom_todo", "created", created["id"], created, actor=actor)
+        _emit_ledger(username, "custom_todo", "created", f"custom:{created['id']}", created, actor=actor)
     enriched = _project_todo_fields(username, created)
     enriched["ref"] = _custom_action_ref(created)
     return enriched
@@ -1033,12 +1044,12 @@ def _workspace_actions(username, range_bounds=None):
     for todo in _aggregate_agent_todos(username, status="all", _include_focus=False):
         if todo["source"] in {"custom", "custom_subtask", "project", "recurring"}:
             continue
-        due = _parse_calendar_due(todo.get("due_date"))
+        due_info = parse_due_shanghai(todo.get("due_date"))
         actions.append({
             **todo,
             "ref": f"{todo['source']}:{todo['id']}",
-            "due_date": due.date().isoformat() if due else None,
-            "deadline_time": due.strftime("%H:%M") if due else None,
+            "due_date": due_info.due_day if due_info else None,
+            "deadline_time": (None if due_info.is_date_only else due_info.effective_dt.strftime("%H:%M")) if due_info else None,
             "details": todo.get("original_title") or todo["title"],
             "editable": False,
             "active": True,
@@ -1191,7 +1202,7 @@ def _workspace_action_response(username, ref):
                 if became_done["value"] and updated_todo.get("track_id"):
                     project_store.touch_track_progress(username, updated_todo["track_id"], updated_todo.get("completed_at"))
                 action_name = "completed" if "done" in fields and updated_todo.get("done") else ("reopened" if "done" in fields else "updated")
-                _emit_ledger(username, "custom_todo", action_name, updated_todo["id"], updated_todo, actor="web")
+                _emit_ledger(username, "custom_todo", action_name, f"custom:{updated_todo['id']}", updated_todo, actor="web")
         elif action["source"] in {"canvas", "haoke", "zhixuemeng", "zhihuishu", "ketangpai", "tongjioj"} and (
             {"done", "tracking_state", "snooze_until", "review"} & set(data)
         ):
@@ -1365,6 +1376,7 @@ def _aggregate_agent_todos(username: str, source: str = "all", status: str = "pe
         items = cached.get("items", []) if isinstance(cached, dict) else (cached if isinstance(cached, list) else [])
         state = state_loader(username)
         completed_set = set(state.get("completed", []))
+        reopened_set = set(state.get("reopened", []))
         hidden_set = set(state.get("hidden", []))
         deleted_set = set(state.get("deleted", []))
         overrides = state.get("overrides", {})
@@ -1372,8 +1384,9 @@ def _aggregate_agent_todos(username: str, source: str = "all", status: str = "pe
 
         for item in include_completed_items(items, state):
             item_id = item.get("id")
+            is_ignored = item_id in hidden_set or str(item_id) in hidden_set
             if (
-                (not include_ignored and (item_id in hidden_set or str(item_id) in hidden_set))
+                (not include_ignored and is_ignored)
                 or item_id in deleted_set
                 or str(item_id) in deleted_set
             ):
@@ -1381,30 +1394,46 @@ def _aggregate_agent_todos(username: str, source: str = "all", status: str = "pe
             override = overrides.get(str(item_id), {}) if isinstance(overrides, dict) else {}
             title = override.get("title", item.get("title", ""))
             due_ts = override.get("due_ts", item.get("due_ts"))
-            is_done = (
-                item_id in completed_set
-                or str(item_id) in completed_set
-                or bool(item.get("done"))
+            local_completion = (
+                "completed"
+                if (item_id in completed_set or str(item_id) in completed_set)
+                else ("reopened" if (item_id in reopened_set or str(item_id) in reopened_set) else "none")
+            )
+            remote_status = normalize_remote_status(
+                item.get("remote_status"),
+                raw_done=item.get("done") if "done" in item else None,
             )
             tracking = tracking_map.get(str(item_id), {}) if isinstance(tracking_map.get(str(item_id)), dict) else {}
             t_state = tracking.get("tracking_state") or "active"
             snooze_until = tracking.get("snooze_until")
+            resolved = resolve_task_state(
+                is_platform=True,
+                remote_status=remote_status,
+                local_completion=local_completion,
+                ignored=is_ignored,
+                tracking_state=t_state,
+                snooze_until=snooze_until,
+                today_iso=today_iso,
+            )
             all_todos.append({
                 "id": str(item_id),
                 "title": title,
                 "original_title": item.get("title", ""),
                 "description": item.get("description") or item.get("content") or "",
-                "ignored": item_id in hidden_set or str(item_id) in hidden_set,
+                "ignored": resolved.is_ignored,
                 "note": state.get("notes", {}).get(str(item_id), ""),
                 "course": item.get("course"),
                 "due_date": due_ts,
                 "source": platform_name,
-                "done": is_done,
+                "done": resolved.is_done,
+                "remote_status": resolved.remote_status,
+                "local_completion": resolved.local_completion,
+                "unsubmitted_warning": resolved.unsubmitted_warning,
                 "labels": [],
                 "tracking_state": t_state,
                 "snooze_until": snooze_until,
                 "last_reviewed_at": tracking.get("last_reviewed_at"),
-                "is_deferred": is_deferred(t_state, snooze_until, today_iso=today_iso),
+                "is_deferred": resolved.is_deferred,
                 "url": item.get("url"),
             })
 
@@ -1524,7 +1553,7 @@ def _complete_agent_todo(username: str, todo_id: str, source: str = "custom") ->
             todo = found["todo"]
             if todo.get("track_id") and sub_id is None:
                 project_store.touch_track_progress(username, todo["track_id"], todo.get("completed_at"))
-            _emit_ledger(username, "custom_todo", "completed" if sub_id is None else "updated", todo["id"], todo, actor="web")
+            _emit_ledger(username, "custom_todo", "completed" if sub_id is None else "updated", f"custom:{todo['id']}", todo, actor="web")
         return found["value"]
 
     elif source == "canvas":

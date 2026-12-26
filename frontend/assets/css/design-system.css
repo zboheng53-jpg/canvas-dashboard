@@ -3838,3 +3838,17 @@ body:has(.auth-landing-page, .privacy-center-page, .privacy-shell) {
     display: none !important;
   }
 }
+
+.todo-unsubmitted-warning {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1.45;
+  font-weight: 500;
+  color: #92400e;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.28);
+  white-space: nowrap;
+}
