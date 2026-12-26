@@ -206,8 +206,7 @@
       const start = parseISODateUTC(semesterStartStr);
       if (!start) return null;
       const weekday = (start.getUTCDay() + 6) % 7;
-      const daysUntilMonday = (7 - weekday) % 7;
-      return Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), start.getUTCDate() + daysUntilMonday);
+      return Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), start.getUTCDate() - weekday);
     }
 
     function calculateWeekNumber(dateObj, semesterStartStr) {
