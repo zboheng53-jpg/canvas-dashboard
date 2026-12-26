@@ -223,3 +223,55 @@ def test_https_enable_script_gates_dns_certificate_and_secure_cookie():
     assert "nginx -t" in script
     assert "--resolve \"$domain:443:127.0.0.1\"" in script
     assert "--resolve \"$domain:80:127.0.0.1\"" in script
+
+
+def test_phase4_gunicorn_and_sync_worker_systemd_units():
+    repo_root = Path(__file__).parents[1]
+    web = (repo_root / "deploy" / "canvas-dashboard.service").read_text(encoding="utf-8")
+    sync_worker = (repo_root / "deploy" / "canvas-sync-worker.service").read_text(encoding="utf-8")
+    reqs = (repo_root / "requirements.txt").read_text(encoding="utf-8")
+
+    # Gunicorn 2 workers x 8 threads on 2C8G
+    assert "-m gunicorn" in web
+    assert "--workers 2" in web
+    assert "--threads 8" in web
+    assert "--worker-class gthread" in web
+    assert "app:app" in web
+
+    # Standalone async sync worker aligned with main service security & logging
+    assert "WorkingDirectory=/home/ubuntu/canvas-dashboard/current" in sync_worker
+    assert "EnvironmentFile=-/etc/canvas-dashboard/canvas-dashboard.env" in sync_worker
+    assert "EnvironmentFile=-/home/ubuntu/canvas-dashboard/current/release.env" in sync_worker
+    assert "ExecStart=/home/ubuntu/canvas-dashboard/current/.venv/bin/python sync_worker.py" in sync_worker
+    assert "SyslogIdentifier=canvas-sync-worker" in sync_worker
+    for hardening in (
+        "UMask=0077",
+        "PrivateTmp=true",
+        "ProtectKernelTunables=true",
+        "ProtectKernelModules=true",
+        "ProtectControlGroups=true",
+        "RestrictSUIDSGID=true",
+        "LockPersonality=true",
+        "NoNewPrivileges=true",
+    ):
+        assert hardening in web
+        assert hardening in sync_worker
+
+    assert "gunicorn" in reqs
+    assert "httpx" in reqs
+
+
+def test_phase4_run_backup_uses_sqlite_online_hot_backup_when_app_db_exists():
+    repo_root = Path(__file__).parents[1]
+    runner = (repo_root / "deploy" / "run-backup.sh").read_text(encoding="utf-8")
+
+    assert '[ -f "$root/data/app.db" ]' in runner
+    assert "sqlite3" in runner
+    assert ".backup(" in runner
+    # Hot backup path must not stop services before staging; legacy else branch still stops services.
+    hot_branch = runner.split('[ -f "$root/data/app.db" ]', 1)[1].split("\nelse\n", 1)[0]
+    legacy_branch = runner.split("\nelse\n", 1)[1]
+    assert "systemctl stop" not in hot_branch
+    assert "systemctl stop canvas-dashboard.service zhihuishu-worker.service" in legacy_branch
+    assert "--data-dir \"$staging_dir\"" in hot_branch
+    assert "create-recovery-guard" in runner

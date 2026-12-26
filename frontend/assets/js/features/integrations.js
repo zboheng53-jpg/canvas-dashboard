@@ -116,7 +116,98 @@
     let workspaceRefreshFailed = false;
     let connectionsRefreshActive = false;
     let connectionsRequestsPending = false;
+    const REAUTH_PLATFORM_ORDER = ['canvas', 'haoke', 'zhixuemeng', 'zhihuishu', 'ketangpai', 'tongjioj'];
     const platformLabels = {canvas: 'Canvas', haoke: '好课', zhixuemeng: '智学盟', zhihuishu: '智慧树', ketangpai: '课堂派', tongjioj: '同济OJ'};
+    let bootstrapReauthPlatforms = [];
+    let dismissedReauthSignature = '';
+
+    function applyReauthPlatforms(platforms) {
+      bootstrapReauthPlatforms = Array.isArray(platforms)
+        ? platforms.filter((p) => REAUTH_PLATFORM_ORDER.includes(p))
+        : [];
+      renderReauthBanner();
+    }
+    window.applyReauthPlatforms = applyReauthPlatforms;
+
+    function getReauthPlatforms() {
+      const result = [];
+      for (const platform of REAUTH_PLATFORM_ORDER) {
+        const sync = platformSyncs[platform];
+        if (sync?.connection_state === 'needs_reauth') {
+          result.push(platform);
+        } else if (
+          bootstrapReauthPlatforms.includes(platform) &&
+          sync?.connection_state !== 'connected' &&
+          sync?.connection_state !== 'disconnected'
+        ) {
+          result.push(platform);
+        }
+      }
+      return result;
+    }
+    window.getReauthPlatforms = getReauthPlatforms;
+
+    function openReauthPlatform(platform) {
+      if (typeof switchDashboardView === 'function') {
+        switchDashboardView('connections');
+      }
+      if (platform && typeof selectConnectionPlatform === 'function') {
+        selectConnectionPlatform(platform);
+      }
+    }
+    window.openReauthPlatform = openReauthPlatform;
+
+    function dismissReauthBanner() {
+      const active = getReauthPlatforms();
+      dismissedReauthSignature = active.join(',');
+      const banner = document.getElementById('reauth-attention-banner');
+      if (banner) banner.classList.add('hidden');
+    }
+    window.dismissReauthBanner = dismissReauthBanner;
+
+    function renderReauthBanner() {
+      const banner = document.getElementById('reauth-attention-banner');
+      if (!banner) return;
+      const reauthList = getReauthPlatforms();
+      if (reauthList.length === 0) {
+        dismissedReauthSignature = '';
+        banner.classList.add('hidden');
+        return;
+      }
+      const signature = reauthList.join(',');
+      if (dismissedReauthSignature && dismissedReauthSignature === signature) {
+        banner.classList.add('hidden');
+        return;
+      }
+      const names = reauthList.map((p) => platformLabels[p] || p);
+      const titleEl = document.getElementById('reauth-banner-title');
+      const descEl = document.getElementById('reauth-banner-desc');
+      const actionsEl = document.getElementById('reauth-banner-actions');
+      if (titleEl) {
+        titleEl.textContent = reauthList.length === 1
+          ? `${names[0]} 登录已过期`
+          : `${reauthList.length} 个平台登录已过期`;
+      }
+      if (descEl) {
+        descEl.textContent = `${names.join('、')} 需要重新登录以恢复自动同步`;
+      }
+      if (actionsEl) {
+        actionsEl.replaceChildren();
+        reauthList.forEach((platform) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'ui-button ui-button--secondary reauth-banner__btn';
+          btn.dataset.reauthPlatform = platform;
+          btn.textContent = reauthList.length === 1
+            ? `前往重新登录`
+            : `处理${platformLabels[platform] || platform}`;
+          btn.addEventListener('click', () => openReauthPlatform(platform));
+          actionsEl.append(btn);
+        });
+      }
+      banner.classList.remove('hidden');
+    }
+    window.renderReauthBanner = renderReauthBanner;
     function beginPlatformRequest(platform) {
       platformRequests[platform] = (platformRequests[platform] || 0) + 1;
       renderDashboardSyncStatus();
@@ -182,6 +273,9 @@
       if (result.stale && sync.data_state !== 'unavailable' && result.has_cache !== false) sync.data_state = 'stale';
       else if (result.cached && sync.data_state === 'fresh') sync.data_state = 'cached';
       platformSyncs[platform] = sync;
+      if (sync.connection_state === 'connected' || sync.connection_state === 'disconnected') {
+        bootstrapReauthPlatforms = bootstrapReauthPlatforms.filter((p) => p !== platform);
+      }
       updateConnectionDataActions(platform);
       renderDashboardSyncStatus();
     }
@@ -211,6 +305,9 @@
       refreshButton?.classList.toggle('is-refreshing', refreshing);
       if (refreshing) refreshButton?.setAttribute('aria-busy', 'true');
       else refreshButton?.removeAttribute('aria-busy');
+      if (typeof renderReauthBanner === 'function') {
+        renderReauthBanner();
+      }
       const button = document.getElementById('list-updated');
       if (!button) return;
       const entries = Object.entries(platformSyncs).filter(([platform]) => {
@@ -279,7 +376,9 @@
         return;
       }
 
-      if (!result.ok) {
+      if (result.sync?.connection_state === 'needs_reauth') {
+        setCardStatus('canvas', '需重新登录', 'attention');
+      } else if (!result.ok) {
         setCardStatus('canvas', '同步失败', 'attention');
       } else if (result.sync?.refreshing) {
         setCardStatus('canvas', '同步中…', 'info');
@@ -346,7 +445,9 @@
         return;
       }
 
-      if (!result.ok) {
+      if (result.sync?.connection_state === 'needs_reauth') {
+        setCardStatus('haoke', '需重新登录', 'attention');
+      } else if (!result.ok) {
         setCardStatus('haoke', '同步失败', 'attention');
       } else if (result.sync?.refreshing) {
         setCardStatus('haoke', '同步中…', 'info');
@@ -441,7 +542,9 @@
         return;
       }
 
-      if (!result.ok) {
+      if (result.sync?.connection_state === 'needs_reauth') {
+        setCardStatus('zhixuemeng', '需重新登录', 'attention');
+      } else if (!result.ok) {
         setCardStatus('zhixuemeng', '同步失败', 'attention');
       } else if (result.sync?.refreshing) {
         setCardStatus('zhixuemeng', '同步中…', 'info');
@@ -527,7 +630,9 @@
         return;
       }
 
-      if (!result.ok) {
+      if (result.sync?.connection_state === 'needs_reauth') {
+        setCardStatus('ketangpai', '需重新登录', 'attention');
+      } else if (!result.ok) {
         setCardStatus('ketangpai', '同步失败', 'attention');
       } else if (result.sync?.refreshing) {
         setCardStatus('ketangpai', '同步中…', 'info');
@@ -1262,8 +1367,10 @@
       e.preventDefault();
       const userEl = document.getElementById('zxm-username-inline');
       const passEl = document.getElementById('zxm-password-inline');
+      const rememberEl = document.getElementById('zxm-remember-password-inline');
       const username = (userEl?.value || '').trim();
       const password = (passEl?.value || '').trim();
+      const rememberPassword = Boolean(rememberEl?.checked);
       if (!username || !password) {
         showZhixuemengErrorInline('请输入智学盟用户名和密码');
         (!username ? userEl : passEl)?.focus();
@@ -1277,7 +1384,7 @@
           const resp = await fetch('/api/zhixuemeng/login-password', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ username: username, password: password }),
+            body: JSON.stringify({ username: username, password: password, remember_password: rememberPassword }),
           });
           const result = await resp.json();
           if (result.ok) {
@@ -1805,8 +1912,10 @@
       if (e) e.preventDefault();
       const userInput = document.getElementById('ktp-username-inline');
       const passInput = document.getElementById('ktp-password-inline');
+      const rememberInput = document.getElementById('ktp-remember-password-inline');
       const account = (userInput?.value || '').trim();
       const password = (passInput?.value || '').trim();
+      const rememberPassword = Boolean(rememberInput?.checked);
       if (!account || !password) {
         showKetangpaiErrorInline('请输入账号和密码');
         (!account ? userInput : passInput)?.focus();
@@ -1820,7 +1929,7 @@
           const resp = await fetch('/api/ketangpai/login-password', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ account, password }),
+            body: JSON.stringify({ account, password, remember_password: rememberPassword }),
           });
           const result = await resp.json();
           if (result.ok) {
@@ -2270,5 +2379,9 @@
         await runClear();
       }
     }
+
+    document.getElementById('reauth-banner-dismiss')?.addEventListener('click', () => {
+      dismissReauthBanner();
+    });
 
 

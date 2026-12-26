@@ -1,5 +1,5 @@
 [Unit]
-Description=Canvas Dashboard (Flask/Waitress)
+Description=Canvas Dashboard (Flask/Gunicorn)
 After=network.target
 
 [Service]
@@ -15,9 +15,12 @@ Environment=CANVAS_DASHBOARD_PUBLIC_BASE_URL=https://canvas-dashboard.xyz
 Environment=CANVAS_DASHBOARD_TRUSTED_HOSTS=canvas-dashboard.xyz,www.canvas-dashboard.xyz
 Environment=TONGJIOJ_VPN_PROXY_URL=http://127.0.0.1:18080
 Environment=ZHIHUISHU_CHROMIUM_EXECUTABLE=/usr/bin/google-chrome-stable
-ExecStart=/home/ubuntu/canvas-dashboard/current/.venv/bin/python serve.py
+ExecStart=/home/ubuntu/canvas-dashboard/current/.venv/bin/python -m gunicorn --workers 2 --threads 8 --worker-class gthread --bind 127.0.0.1:5000 --timeout 120 --graceful-timeout 30 --access-logfile - --error-logfile - app:app
 Restart=on-failure
 RestartSec=3
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=canvas-dashboard
 UMask=0077
 PrivateTmp=true
 ProtectKernelTunables=true

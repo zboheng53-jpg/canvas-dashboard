@@ -1442,6 +1442,61 @@
       }
     }
 
+    let todoItemTypeFilter = 'all';
+    const VALID_TODO_ITEM_TYPES = new Set([
+      'assignment', 'quiz', 'exam', 'checkin', 'material', 'notice', 'discussion', 'other',
+    ]);
+    const NON_ASSIGNMENT_ITEM_TYPES = new Set([
+      'checkin', 'material', 'notice', 'discussion', 'other',
+    ]);
+
+    function normalizeTodoItemType(rawType) {
+      const normalized = String(rawType || '').trim().toLowerCase();
+      return VALID_TODO_ITEM_TYPES.has(normalized) ? normalized : 'assignment';
+    }
+    window.normalizeTodoItemType = normalizeTodoItemType;
+
+    function todoItemTypeCategory(item) {
+      const normalized = normalizeTodoItemType(item?.item_type);
+      return NON_ASSIGNMENT_ITEM_TYPES.has(normalized) ? 'non_assignment' : 'assignment';
+    }
+    window.todoItemTypeCategory = todoItemTypeCategory;
+
+    function setTodoItemTypeFilter(filterType, { allowToggleOff = false } = {}) {
+      const validFilters = new Set(['all', 'assignment', 'non_assignment']);
+      let nextFilter = validFilters.has(filterType) ? filterType : 'all';
+      if (allowToggleOff && nextFilter !== 'all' && todoItemTypeFilter === nextFilter) {
+        nextFilter = 'all';
+      }
+      todoItemTypeFilter = nextFilter;
+      flipTodoList(() => renderUnifiedListNow());
+    }
+    window.setTodoItemTypeFilter = setTodoItemTypeFilter;
+
+    function resetTodoFilters() {
+      todoItemTypeFilter = 'all';
+      setTodoSourceFilter('all');
+    }
+    window.resetTodoFilters = resetTodoFilters;
+
+    function renderTodoTypeFilters(items) {
+      const bar = document.getElementById('todo-type-filters');
+      if (!bar) return;
+      const counts = { all: items.length, assignment: 0, non_assignment: 0 };
+      items.forEach((item) => {
+        counts[todoItemTypeCategory(item)] += 1;
+      });
+      bar.querySelectorAll('button[data-todo-item-type]').forEach((button) => {
+        const key = button.dataset.todoItemType;
+        const countEl = button.querySelector('.n') || document.getElementById(`type-count-${key}`);
+        if (countEl) countEl.textContent = String(counts[key] || 0);
+        const isActive = key === todoItemTypeFilter;
+        button.classList.toggle('is-on', isActive);
+        button.classList.toggle('is-active', isActive);
+        button.setAttribute('aria-pressed', String(isActive));
+      });
+    }
+
     function setTodoSourceFilter(source, { allowToggleOff = false } = {}) {
       let nextSource = source;
       if (allowToggleOff && source !== 'all' && todoTagFilter === null && todoSourceFilter === source) {
@@ -1814,6 +1869,7 @@
           due_str: item.due_str,
           due_ts: item.due_ts,
           type: item.type,
+          item_type: normalizeTodoItemType(item.item_type),
           url: item.url,
           done: !isHidden && Boolean(item.done),
           hidden: isHidden,
@@ -1843,6 +1899,7 @@
           due_str: item.due_str,
           due_ts: item.due_ts,
           type: item.type,
+          item_type: normalizeTodoItemType(item.item_type),
           url: item.url,
           done: !isHidden && Boolean(item.done),
           hidden: isHidden,
@@ -1872,6 +1929,7 @@
           due_str: item.due_str,
           due_ts: item.due_ts,
           type: item.type,
+          item_type: normalizeTodoItemType(item.item_type),
           url: item.url,
           done: !isHidden && Boolean(item.done),
           hidden: isHidden,
@@ -1901,6 +1959,7 @@
           due_str: item.due_str,
           due_ts: item.due_ts,
           type: item.type || 'zhihuishu',
+          item_type: normalizeTodoItemType(item.item_type),
           url: item.url,
           done: !isHidden && Boolean(item.done),
           hidden: isHidden,
@@ -1930,6 +1989,7 @@
           due_str: item.due_str,
           due_ts: item.due_ts,
           type: item.type || 'ketangpai',
+          item_type: normalizeTodoItemType(item.item_type),
           url: item.url,
           done: !isHidden && Boolean(item.done),
           hidden: isHidden,
@@ -1959,6 +2019,7 @@
           due_str: item.due_str,
           due_ts: item.due_ts,
           type: item.type || '同济OJ',
+          item_type: normalizeTodoItemType(item.item_type),
           url: item.url,
           done: !isHidden && Boolean(item.done),
           hidden: isHidden,
@@ -1991,6 +2052,7 @@
           due_str: item.due_date || '',
           due_ts: item.due_date ? `${item.due_date}T23:59:59+08:00` : null,
           type: tagName || category,
+          item_type: normalizeTodoItemType(item.item_type),
           url: '',
           done: Boolean(item.done),
           subtasks: item.subtasks || [],
@@ -2037,6 +2099,7 @@
           due_str: item.due_date || '',
           due_ts: item.due_date ? `${item.due_date}T23:59:59+08:00` : null,
           type: tagName || '自定义',
+          item_type: normalizeTodoItemType(item.item_type),
           url: '',
           done: item.done,
           hidden: false,
@@ -2100,23 +2163,34 @@
 
       const todayStr = getTodayDateString();
 
-      let filteredItems = unified;
+      let sourceFilteredItems = unified;
       if (todoTagFilter !== null) {
-        filteredItems = unified.filter((item) => Number(item.tagId) === Number(todoTagFilter));
+        sourceFilteredItems = unified.filter((item) => Number(item.tagId) === Number(todoTagFilter));
       } else if (todoSourceFilter === 'custom') {
-        filteredItems = unified.filter((item) => item.source === 'custom' && (item.tagId === null || item.tagId === undefined || item.tagId === ''));
+        sourceFilteredItems = unified.filter((item) => item.source === 'custom' && (item.tagId === null || item.tagId === undefined || item.tagId === ''));
       } else if (todoSourceFilter !== 'all') {
-        filteredItems = unified.filter((item) => item.source === todoSourceFilter || (todoSourceFilter === 'project' && item.trackId != null));
+        sourceFilteredItems = unified.filter((item) => item.source === todoSourceFilter || (todoSourceFilter === 'project' && item.trackId != null));
+      }
+
+      renderTodoTypeFilters(sourceFilteredItems);
+
+      let filteredItems = sourceFilteredItems;
+      if (todoItemTypeFilter !== 'all') {
+        filteredItems = sourceFilteredItems.filter((item) => todoItemTypeCategory(item) === todoItemTypeFilter);
       }
 
       if (filteredItems.length === 0) {
-        const isFiltered = todoSourceFilter !== 'all' || todoTagFilter !== null;
-        const emptyTitle = todoTagFilter !== null ? '该标签暂无待办事项' : (isFiltered ? '该来源暂无待办事项' : '没有待办事项');
-        const emptyDesc = todoTagFilter !== null
-          ? '在上方直接添加新待办会自动归入此标签，或切回全部待办。'
-          : (isFiltered ? '切换筛选条件或查看全部待办。' : '写一句话就能记下新待办，连接平台后作业也会自动同步到这里。');
+        const isFiltered = todoSourceFilter !== 'all' || todoTagFilter !== null || todoItemTypeFilter !== 'all';
+        const emptyTitle = todoItemTypeFilter !== 'all'
+          ? '该类型暂无待办事项'
+          : (todoTagFilter !== null ? '该标签暂无待办事项' : (isFiltered ? '该来源暂无待办事项' : '没有待办事项'));
+        const emptyDesc = todoItemTypeFilter !== 'all'
+          ? '切换类型筛选条件或查看全部待办。'
+          : (todoTagFilter !== null
+            ? '在上方直接添加新待办会自动归入此标签，或切回全部待办。'
+            : (isFiltered ? '切换筛选条件或查看全部待办。' : '写一句话就能记下新待办，连接平台后作业也会自动同步到这里。'));
         const emptyCtaHtml = isFiltered
-          ? '<button type="button" class="ui-button ui-button--secondary" onclick="setTodoSourceFilter(\'all\')">查看全部待办</button>'
+          ? '<button type="button" class="ui-button ui-button--secondary" onclick="resetTodoFilters()">查看全部待办</button>'
           : '<button type="button" class="ui-button ui-button--primary" onclick="focusNewTodoComposer()">添加第一条待办</button>';
         container.innerHTML = `
           <div class="ui-empty empty-state">
@@ -3996,6 +4070,10 @@
   byId('todo-source-filters')?.addEventListener('click', (event) => {
     const button = event.target.closest('[data-todo-source]');
     if (button) setTodoSourceFilter(button.dataset.todoSource, { allowToggleOff: true });
+  });
+  byId('todo-type-filters')?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-todo-item-type]');
+    if (button) setTodoItemTypeFilter(button.dataset.todoItemType, { allowToggleOff: true });
   });
   byId('btn-add-tag')?.addEventListener('click', (event) => {
     event.stopPropagation();
