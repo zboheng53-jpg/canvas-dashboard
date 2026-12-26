@@ -11,6 +11,7 @@ import tag_store
 import tongji_oj_client
 import workspace_agenda
 from platform_state import include_completed_items, is_completed_expired
+from platforms.base import normalize_item_type
 from task_state import (
     normalize_remote_status,
     parse_due_shanghai,
@@ -1367,6 +1368,18 @@ def _aggregate_agent_todos(username: str, source: str = "all", status: str = "pe
                 "url": None,
             })
 
+    def _resolve_platform_item_type(item: dict) -> str:
+        raw = item.get("item_type")
+        if raw:
+            return normalize_item_type(raw)
+        for key in ("type", "type_raw"):
+            candidate = item.get(key)
+            if candidate:
+                normalized = normalize_item_type(candidate)
+                if normalized != "other":
+                    return normalized
+        return "assignment"
+
     # 2. Platform items
     def add_platform_items(platform_name: str, cache_file: str, state_loader):
         cache_path = user_dir(username) / cache_file
@@ -1425,6 +1438,7 @@ def _aggregate_agent_todos(username: str, source: str = "all", status: str = "pe
                 "course": item.get("course"),
                 "due_date": due_ts,
                 "source": platform_name,
+                "item_type": _resolve_platform_item_type(item),
                 "done": resolved.is_done,
                 "remote_status": resolved.remote_status,
                 "local_completion": resolved.local_completion,

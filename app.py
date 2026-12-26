@@ -5,6 +5,7 @@ import auth
 import capacity_guard
 import dashboard_preferences
 import hmac
+import inspect
 import json
 import ketangpai_client
 import logging
@@ -1367,6 +1368,20 @@ def api_zxm_login():
     return jsonify(result)
 
 
+def _call_password_login(login_fn, username: str, account: str, password: str, remember_password: bool):
+    """Pass remember_password to platform password_login while staying compatible with 3-arg test stubs."""
+    try:
+        sig = inspect.signature(login_fn)
+    except (TypeError, ValueError):
+        return login_fn(username, account, password, remember_password=remember_password)
+    params = sig.parameters
+    if "remember_password" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        return login_fn(username, account, password, remember_password=remember_password)
+    return login_fn(username, account, password)
+
+
 @app.route("/api/zhixuemeng/login-password", methods=["POST"])
 @background_operation("zhixuemeng", "api_zxm_login_password")
 def api_zxm_login_password():
@@ -1378,7 +1393,8 @@ def api_zxm_login_password():
     password = (data.get("password") or "").strip()
     if not zxm_username or not password:
         return jsonify({"ok": False, "error": "username and password required"}), 400
-    result = password_login(username, zxm_username, password)
+    remember_password = bool(data.get("remember_password"))
+    result = _call_password_login(password_login, username, zxm_username, password, remember_password)
     if result.get("ok"):
         platform_sync.mark_connected(username, "zhixuemeng")
     return jsonify(result)
@@ -1514,7 +1530,8 @@ def api_ktp_login_password():
     password = (data.get("password") or "").strip()
     if not account or not password:
         return jsonify({"ok": False, "error": "account and password required"}), 400
-    result = ktp_password_login(username, account, password)
+    remember_password = bool(data.get("remember_password"))
+    result = _call_password_login(ktp_password_login, username, account, password, remember_password)
     if result.get("ok"):
         platform_sync.mark_connected(username, "ketangpai")
     return jsonify(result)

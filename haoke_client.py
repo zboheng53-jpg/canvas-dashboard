@@ -22,7 +22,8 @@ from cryptography.fernet import Fernet
 
 import settings
 import platform_sync
-from platform_state import PlatformStateStore
+from platform_state import PlatformStateStore, filter_retention_candidates, state_to_retention_map
+from platforms.base import merge_platform_items_with_retention
 from storage import load_or_create_bytes, locked_json_update, read_json_file, write_json_file
 from user_paths import user_dir, DATA_DIR
 
@@ -279,27 +280,28 @@ def _merge_retained_items(
     fresh_items: list[dict],
     old_items: list[dict],
     *,
+    local_states: dict | None = None,
     now: datetime | None = None,
     retention_days: int = RETENTION_DAYS,
 ) -> list[dict]:
-    """Retain previously cached unfinished items whose due date is within retention_days."""
-    now_cst = now.astimezone(CST) if now and now.tzinfo else (now.replace(tzinfo=CST) if now else datetime.now(CST))
-    cutoff = now_cst - timedelta(days=retention_days)
-    merged = list(fresh_items)
-    seen_ids = {item.get("id") for item in merged}
+    """Retain previously cached unfinished items within retention_days via shared helper."""
+    original_ids = {}
+    for group in (old_items or (), fresh_items or ()):
+        for item in group:
+            if isinstance(item, dict) and item.get("id") is not None:
+                original_ids[str(item["id"])] = item["id"]
 
-    for old in old_items or []:
-        if not isinstance(old, dict):
-            continue
-        item_id = old.get("id")
-        if item_id in seen_ids:
-            continue
-        if old.get("remote_status") == "submitted":
-            continue
-        due_ts = _parse_date(old.get("due_ts"))
-        if due_ts is not None and due_ts >= cutoff:
-            merged.append(old)
-            seen_ids.add(item_id)
+    merged = merge_platform_items_with_retention(
+        filter_retention_candidates(old_items, fresh_items),
+        fresh_items or [],
+        local_states,
+        now,
+        retention_days=retention_days,
+    )
+    for item in merged:
+        raw_id = item.get("id")
+        if raw_id in original_ids:
+            item["id"] = original_ids[raw_id]
 
     merged.sort(key=lambda x: (0 if x.get("due_ts") else 1, x.get("due_ts") or ""))
     return merged
@@ -343,7 +345,8 @@ def fetch_haoke_todos(username: str, publish=True) -> dict:
                 return fallback
             items = _fetch_all_todos(new_token)
 
-        merged = _merge_retained_items(items, old_items)
+        local_states = state_to_retention_map(load_state(username))
+        merged = _merge_retained_items(items, old_items, local_states=local_states)
         # Cache on success
         if publish:
             write_json_file(cache_file, merged)

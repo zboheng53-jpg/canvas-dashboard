@@ -28,6 +28,7 @@ from action_contract import (
     short_title,
 )
 from platform_state import PlatformStateStore
+from platforms.base import ITEM_TYPES, normalize_item_type
 from services import workspace
 from storage import locked_json_update, read_json_file
 from task_state import (
@@ -87,6 +88,10 @@ TAG_COLORS = (
     else ("slate", "blue", "indigo", "emerald", "amber", "rose", "violet", "teal", "orange", "pink")
 )
 VALID_TRACKING_STATES = ("active", "snoozed", "someday")
+VALID_ITEM_TYPES = tuple(
+    t for t in ("assignment", "exam", "quiz", "checkin", "material", "notice", "discussion", "other")
+    if t in ITEM_TYPES
+)
 _CLOCK_RE = re.compile(r"(?:[01]\d|2[0-3]):[0-5]\d")
 
 TEXT = {"type": "string"}
@@ -119,10 +124,11 @@ TOOLS = {
         {"cursor": TEXT, "limit": {"type": "integer", "minimum": 1, "maximum": 100}},
     ),
     "list_tasks": _tool(
-        "按课程、来源、状态或截止日期范围查询标准化任务列表（含客观时间信号、跟踪状态、标签与所属主线）。",
+        "按课程、来源、类型、状态或截止日期范围查询标准化任务列表（含客观时间信号、跟踪状态、标签与所属主线）。",
         {
             "course": TEXT,
             "source": TEXT,
+            "item_type": {"type": "string", "enum": list(VALID_ITEM_TYPES)},
             "status": {"type": "string", "enum": ["pending", "completed", "ignored", "all"]},
             "start": TEXT,
             "end": TEXT,
@@ -1140,6 +1146,7 @@ def _public_task(task, prefs, username=None, *, now=None, today=None, platform_t
     row = {
         "id": identifier,
         "source": source,
+        "item_type": normalize_item_type(task.get("item_type")),
         "title": task["title"],
         "course": task.get("course"),
         "due_at": due_at,
@@ -1172,6 +1179,8 @@ def _matches(public, args):
     if args.get("status", "pending") not in ("all", public["status"]):
         return False
     if args.get("source") and args["source"] != public["source"]:
+        return False
+    if args.get("item_type") and args["item_type"] != public.get("item_type"):
         return False
     if args.get("course") and _course_key(args["course"]) not in _course_key(public.get("course")):
         return False
@@ -2180,6 +2189,7 @@ def _run_tool(name, args):
     return {
         "id": args["id"],
         "status": args.get("status", public["status"]),
+        "item_type": public["item_type"],
         "remote_status": public["remote_status"],
         "unsubmitted_warning": public["unsubmitted_warning"],
         "note": args.get("note", refreshed.get("note", "")),

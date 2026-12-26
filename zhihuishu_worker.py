@@ -7,13 +7,17 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 
 import settings
 import auth
 import zhihuishu_store
 import platform_sync
+from platform_state import filter_retention_candidates, state_to_retention_map
+from platforms.base import merge_platform_items_with_retention
 from storage import read_json_file, write_json_file
+from time_semantics import SHANGHAI_TZ
 
 KEEPALIVE_INTERVAL_SECONDS = settings.ZHIHUISHU_KEEPALIVE_INTERVAL_SECONDS
 FETCH_INTERVAL_SECONDS = settings.ZHIHUISHU_FETCH_INTERVAL_SECONDS
@@ -249,16 +253,23 @@ def _run_scheduled_cycle(username, now=None, force_fetch=False, expected_owner=N
                     if it["id"] not in seen_ids:
                         merged.append(it)
                         seen_ids.add(it["id"])
-                items_to_save = merged
+                incoming_items = merged
                 updates["partial_fetch"] = True
                 updates["failed_courses"] = failed_courses
                 updates["last_error"] = f"部分课程抓取失败: {', '.join(failed_courses)}"
             else:
-                items_to_save = items
+                incoming_items = items
                 updates["partial_fetch"] = False
                 updates["failed_courses"] = []
                 updates["last_error"] = ""
 
+            local_states = state_to_retention_map(zhihuishu_store.load_state(username))
+            items_to_save = merge_platform_items_with_retention(
+                filter_retention_candidates(old_cache.get("items", []), incoming_items),
+                incoming_items,
+                local_states,
+                datetime.fromtimestamp(now, tz=SHANGHAI_TZ),
+            )
             zhihuishu_store.save_cache(username, items_to_save, fetched_at=now)
             updates['last_attempt_at'] = now
             if not partial:
