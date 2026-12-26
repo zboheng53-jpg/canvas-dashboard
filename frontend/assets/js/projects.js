@@ -959,7 +959,12 @@ if (trackEditorEl && window.uiDialog?.bindDialog) {
   });
 }
 
-if (!(window.location.protocol === "file:" || window.location.hostname === "") || window.__OPEN_DESIGN_PREVIEW__) {
-  loadProjectOverview();
-  fetchProjectTodos();
+function applyProjectBootstrap(projectsBundle) {
+  if (!projectsBundle) return;
+  if (projectsBundle.overview) {
+    renderProjectOverview(projectsBundle.overview, false);
+  }
+  if (Array.isArray(projectsBundle.todos) && typeof projectItems !== "undefined") {
+    projectItems = projectsBundle.todos;
+  }
 }

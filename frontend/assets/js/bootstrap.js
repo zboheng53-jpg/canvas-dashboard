@@ -4,15 +4,13 @@
     const isDemoMode = !window.__OPEN_DESIGN_PREVIEW__ && (window.location.protocol === 'file:' || window.location.hostname === '');
 
     updateGreeting(new Date());
-    if (!isDemoMode) {
-      if (typeof beginBootRenderCoalesce === 'function') beginBootRenderCoalesce(240);
-      initClock();
-      loadTodaySchedule();
-    }
-    tickClock();
     initializeWeatherCampus();
 
-    if (!isDemoMode) {
+    function initLegacyDashboard() {
+      initClock();
+      if (typeof loadProjectOverview === 'function') loadProjectOverview();
+      if (typeof fetchProjectTodos === 'function') fetchProjectTodos();
+      loadTodaySchedule();
       loadTodoSourcePreferences();
       fetchWeather();
       fetchTerm();
@@ -25,7 +23,152 @@
       fetchKetangpaiTodos();
       fetchTongjiojTodos();
       refreshSessionActivity();
+    }
+
+    function needsBackgroundRefresh(result) {
+      if (!result || result.need_setup) return false;
+      if (result.sync?.connection_state === 'disconnected') return false;
+      if (result.sync?.refreshing) return false;
+      return Boolean(result.stale || result.has_cache === false);
+    }
+
+    async function initFromBootstrap() {
+      const platformKeys = ['canvas', 'haoke', 'zhixuemeng', 'zhihuishu', 'ketangpai', 'tongjioj'];
+      const finishes = typeof beginPlatformRequest === 'function'
+        ? platformKeys.map((p) => beginPlatformRequest(p))
+        : [];
+      let succeeded = false;
+      let stalePlatforms = [];
+      let bootTjojToken = null;
+      window.__bootstrapInFlight = true;
+      if (typeof tongjiojPending !== 'undefined' && tongjiojPending === null) {
+        bootTjojToken = { courseId: '', promise: null, force: false, bootstrap: true };
+        tongjiojPending = bootTjojToken;
+      }
+      try {
+        const campus = typeof selectedWeatherCampus === 'function' ? selectedWeatherCampus() : 'siping';
+        const resp = await fetch(`/api/bootstrap?campus=${encodeURIComponent(campus)}`);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const data = await resp.json();
+        if (!data || !data.ok) throw new Error('Invalid bootstrap payload');
+
+        if (data.today_shanghai) {
+          window.customToday = data.today_shanghai;
+        }
+        if (data.clock && typeof applyClockPayload === 'function') {
+          applyClockPayload(data.clock);
+        }
+        if (data.term && typeof applyTermPayload === 'function') {
+          applyTermPayload(data.term);
+        }
+        if (data.weather && typeof applyWeatherPayload === 'function') {
+          applyWeatherPayload(data.weather);
+        }
+        if (data.preferences && typeof applyTodoSourcePreferences === 'function') {
+          applyTodoSourcePreferences(data.preferences, { deferRender: true });
+        }
+        if (Array.isArray(data.tags) && typeof applyCustomTags === 'function') {
+          applyCustomTags(data.tags, { deferRender: true });
+        }
+        if (data.projects && typeof applyProjectBootstrap === 'function') {
+          applyProjectBootstrap(data.projects);
+        }
+        if (data.agenda && typeof applyForwardAgenda === 'function') {
+          applyForwardAgenda(data.agenda);
+        }
+        if (data.custom_todos && typeof applyCustomTodos === 'function') {
+          applyCustomTodos(data.custom_todos, { deferRender: true });
+        }
+
+        const platforms = data.platforms || {};
+        if (platforms.canvas && typeof applyCanvasTodos === 'function') {
+          applyCanvasTodos(platforms.canvas, { deferRender: true });
+          if (needsBackgroundRefresh(platforms.canvas)) stalePlatforms.push('canvas');
+        }
+        if (platforms.haoke && typeof applyHaokeTodos === 'function') {
+          applyHaokeTodos(platforms.haoke, { deferRender: true });
+          if (needsBackgroundRefresh(platforms.haoke)) stalePlatforms.push('haoke');
+        }
+        if (platforms.zhixuemeng && typeof applyZhixuemengTodos === 'function') {
+          applyZhixuemengTodos(platforms.zhixuemeng, { deferRender: true });
+          if (needsBackgroundRefresh(platforms.zhixuemeng)) stalePlatforms.push('zhixuemeng');
+        }
+        if (platforms.zhihuishu && typeof applyZhihuishuTodos === 'function') {
+          applyZhihuishuTodos(platforms.zhihuishu, { deferRender: true });
+        }
+        if (platforms.ketangpai && typeof applyKetangpaiTodos === 'function') {
+          applyKetangpaiTodos(platforms.ketangpai, '', { deferRender: true });
+          if (needsBackgroundRefresh(platforms.ketangpai)) stalePlatforms.push('ketangpai');
+        }
+        if (platforms.tongjioj && typeof applyTongjiojTodos === 'function') {
+          const tjoj = platforms.tongjioj;
+          const tjojStale = !tjoj.need_setup && tjoj.ok && Boolean(tjoj.stale);
+          if (tjojStale) {
+            applyTongjiojTodos(
+              { ...tjoj, sync: { ...(tjoj.sync || {}), refreshing: true } },
+              { deferRender: true },
+            );
+            stalePlatforms.push('tongjioj');
+          } else {
+            applyTongjiojTodos(tjoj, { deferRender: true });
+            if (tjoj.sync?.refreshing && typeof scheduleTongjiojPoll === 'function') {
+              scheduleTongjiojPoll('', tongjiojLoadVersion, tjoj);
+            }
+          }
+        }
+
+        if (typeof markSessionActivityRefreshed === 'function') {
+          markSessionActivityRefreshed();
+        }
+        if (typeof renderUnifiedList === 'function') {
+          renderUnifiedList({ immediate: true });
+        }
+        if (typeof renderDashboardSyncStatus === 'function') {
+          renderDashboardSyncStatus();
+        }
+        if (typeof updateAttentionStatus === 'function') {
+          updateAttentionStatus();
+        }
+        succeeded = true;
+      } catch (err) {
+        console.warn('Bootstrap load failed, falling back to individual requests:', err);
+      } finally {
+        window.__bootstrapInFlight = false;
+        if (bootTjojToken && typeof tongjiojPending !== 'undefined' && tongjiojPending === bootTjojToken) {
+          tongjiojPending = null;
+        }
+        for (const finish of finishes) {
+          try { finish(); } catch (_) {}
+        }
+      }
+
+      if (!succeeded) {
+        initLegacyDashboard();
+        return;
+      }
+
+      for (const platform of stalePlatforms) {
+        if (platform === 'canvas') fetchCanvasTodos(false, false);
+        else if (platform === 'haoke') fetchHaokeTodos(false, false);
+        else if (platform === 'zhixuemeng') fetchZhixuemengTodos(false, false);
+        else if (platform === 'ketangpai') fetchKetangpaiTodos('', false, false);
+        else if (platform === 'tongjioj' && typeof triggerTongjiojBackgroundRefresh === 'function') {
+          triggerTongjiojBackgroundRefresh('');
+        }
+      }
+    }
+
+    if (!isDemoMode) {
+      if (typeof beginBootRenderCoalesce === 'function') beginBootRenderCoalesce(240);
+      if (window.__OPEN_DESIGN_PREVIEW__) {
+        tickClock();
+        initLegacyDashboard();
+      } else {
+        initFromBootstrap();
+        tickClock();
+      }
     } else {
+      tickClock();
       window.customToday = '2026-07-25';
       const updatedEl = document.getElementById('list-updated');
       if (updatedEl) updatedEl.textContent = '';
