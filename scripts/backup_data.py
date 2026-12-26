@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import shutil
+import sqlite3
 import struct
 import sys
 import tarfile
@@ -352,6 +353,79 @@ def _consume_archive(input_path: Path, private_key_path: Path, output_dir: Path 
     return {"ok": True, "file_count": len(actual), "created_at": manifest["created_at"]}
 
 
+_SQLITE_USER_CHILD_TABLES = (
+    "recurring_occurrences",
+    "todos",
+    "recurring_series",
+    "tracks",
+    "custom_tags",
+    "user_preferences",
+    "platform_credentials",
+    "platform_sync_status",
+    "platform_items",
+    "platform_item_states",
+    "external_subtasks",
+    "course_schedules",
+    "schedule_items",
+    "agent_tokens",
+    "apple_calendar_tokens",
+    "ledger_events",
+    "ledger_meta",
+    "sync_jobs",
+)
+
+
+def _sqlite_table_names(conn: sqlite3.Connection) -> set[str]:
+    return {
+        str(row[0])
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+
+
+def _read_sqlite_deletion_ledger(db_path: Path) -> dict[str, dict]:
+    if not db_path.exists():
+        return {}
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        tables = _sqlite_table_names(conn)
+        if "account_deletion_ledger" not in tables:
+            return {}
+        rows = conn.execute(
+            "SELECT account_id, deleted_at, reason, extra_json FROM account_deletion_ledger"
+        ).fetchall()
+        result: dict[str, dict] = {}
+        for row in rows:
+            extra = {}
+            if row["extra_json"]:
+                try:
+                    parsed = json.loads(row["extra_json"])
+                    if isinstance(parsed, dict):
+                        extra = parsed
+                except json.JSONDecodeError:
+                    extra = {}
+            entry = {**extra}
+            if row["deleted_at"]:
+                entry["deleted_at"] = row["deleted_at"]
+            if row["reason"]:
+                entry["reason"] = row["reason"]
+            result[str(row["account_id"])] = entry
+        return result
+    finally:
+        conn.close()
+
+
+def _checkpoint_and_close(conn: sqlite3.Connection) -> None:
+    try:
+        mode_row = conn.execute("PRAGMA journal_mode").fetchone()
+        if mode_row and str(mode_row[0]).lower() == "wal":
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.Error:
+        pass
+    finally:
+        conn.close()
+
+
 def apply_deletion_ledger(restored_data_dir: Path, ledger_path: Path) -> list[str]:
     """Prevent a restore from reviving account IDs deleted after that backup."""
     # An explicitly requested ledger must be present and readable: silently
@@ -365,19 +439,96 @@ def apply_deletion_ledger(restored_data_dir: Path, ledger_path: Path) -> list[st
         if not isinstance(existing, dict) or not isinstance(existing.get("deleted_accounts"), dict):
             raise ValueError("Existing deletion ledger must contain a deleted_accounts object")
         ledger["deleted_accounts"] = {**existing["deleted_accounts"], **ledger["deleted_accounts"]}
+
+    db_path = restored_data_dir / "app.db"
+    if db_path.exists():
+        db_ledger = _read_sqlite_deletion_ledger(db_path)
+        if db_ledger:
+            ledger["deleted_accounts"] = {**db_ledger, **ledger["deleted_accounts"]}
+
     deleted_ids = set(ledger.get("deleted_accounts", {}))
     users_file = restored_data_dir / "users.json"
     users = json.loads(users_file.read_text(encoding="utf-8")) if users_file.exists() else {}
-    removed = []
+
+    json_removed: list[str] = []
     for username, record in list(users.items()):
         if isinstance(record, dict) and record.get("account_id") in deleted_ids:
+            json_removed.append(username)
+
+    db_removed_rows: list[tuple[str, str]] = []
+    if db_path.exists() and deleted_ids:
+        conn = sqlite3.connect(str(db_path), timeout=30.0)
+        try:
+            tables = _sqlite_table_names(conn)
+            if "users" in tables:
+                placeholders = ",".join("?" for _ in deleted_ids)
+                db_removed_rows = [
+                    (str(row[0]), str(row[1]))
+                    for row in conn.execute(
+                        f"SELECT account_id, username FROM users WHERE account_id IN ({placeholders})",
+                        tuple(sorted(deleted_ids)),
+                    ).fetchall()
+                ]
+        finally:
+            conn.close()
+
+    removed: list[str] = list(dict.fromkeys([*json_removed, *(uname for _, uname in db_removed_rows)]))
+
+    # Delete user directories before mutating users.json or app.db so any
+    # filesystem cleanup failure leaves both registries unchanged (fail-closed).
+    users_root = (restored_data_dir / "users").resolve()
+    for username in removed:
+        user_dir = restored_data_dir / "users" / username
+        user_dir.resolve().relative_to(users_root)
+        if user_dir.exists():
+            shutil.rmtree(user_dir)
+
+    if db_path.exists():
+        now_utc = datetime.now(timezone.utc).isoformat()
+        conn = sqlite3.connect(str(db_path), timeout=30.0)
+        try:
+            conn.execute("PRAGMA foreign_keys = ON")
+            tables = _sqlite_table_names(conn)
+            with conn:
+                if deleted_ids:
+                    ordered_ids = sorted(deleted_ids)
+                    placeholders = ",".join("?" for _ in ordered_ids)
+                    for child_table in _SQLITE_USER_CHILD_TABLES:
+                        if child_table in tables:
+                            conn.execute(
+                                f"DELETE FROM {child_table} WHERE account_id IN ({placeholders})",
+                                ordered_ids,
+                            )
+                    if "users" in tables:
+                        conn.execute(
+                            f"DELETE FROM users WHERE account_id IN ({placeholders})",
+                            ordered_ids,
+                        )
+                if "account_deletion_ledger" in tables:
+                    for acc_id, meta in ledger["deleted_accounts"].items():
+                        meta_dict = meta if isinstance(meta, dict) else {}
+                        deleted_at = str(meta_dict.get("deleted_at") or now_utc)
+                        reason = str(meta_dict.get("reason") or "")
+                        extra = {k: v for k, v in meta_dict.items() if k not in ("deleted_at", "reason")}
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO account_deletion_ledger
+                                (account_id, deleted_at, reason, extra_json)
+                            VALUES (?, ?, ?, ?)
+                            """,
+                            (
+                                str(acc_id),
+                                deleted_at,
+                                reason,
+                                json.dumps(extra, ensure_ascii=False, separators=(",", ":")),
+                            ),
+                        )
+        finally:
+            _checkpoint_and_close(conn)
+
+    if json_removed:
+        for username in json_removed:
             users.pop(username, None)
-            user_dir = restored_data_dir / "users" / username
-            user_dir.resolve().relative_to((restored_data_dir / "users").resolve())
-            if user_dir.exists():
-                shutil.rmtree(user_dir)
-            removed.append(username)
-    if removed:
         _write_restored_json(users_file, users)
     # Carry history forward automatically so a disaster recovery cannot produce
     # an empty 'latest' guard on its next backup.
@@ -418,6 +569,45 @@ def invalidate_restored_credentials(restored_data_dir: Path) -> None:
         for path in (restored_data_dir / "users").glob(f"*/{name}"):
             path.write_text("{}", encoding="utf-8")
 
+    db_path = restored_data_dir / "app.db"
+    if db_path.exists():
+        conn = sqlite3.connect(str(db_path), timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA foreign_keys = ON")
+            tables = _sqlite_table_names(conn)
+            with conn:
+                if "users" in tables:
+                    conn.execute("UPDATE users SET session_version = COALESCE(session_version, 1) + 1")
+                    for row in conn.execute("SELECT account_id, extra_json FROM users").fetchall():
+                        raw_extra = row["extra_json"]
+                        if not raw_extra:
+                            continue
+                        try:
+                            extra = json.loads(raw_extra)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(extra, dict):
+                            changed = False
+                            for key in ("reset_token_hash", "reset_expires_at", "reset_token_expires_at"):
+                                if key in extra:
+                                    extra.pop(key, None)
+                                    changed = True
+                            if changed:
+                                conn.execute(
+                                    "UPDATE users SET extra_json = ? WHERE account_id = ?",
+                                    (
+                                        json.dumps(extra, ensure_ascii=False, separators=(",", ":")),
+                                        row["account_id"],
+                                    ),
+                                )
+                if "agent_tokens" in tables:
+                    conn.execute("UPDATE agent_tokens SET revoked = 1")
+                if "apple_calendar_tokens" in tables:
+                    conn.execute("DELETE FROM apple_calendar_tokens")
+        finally:
+            _checkpoint_and_close(conn)
+
 
 def create_recovery_guard(data_dir: Path, output_dir: Path, public_key_path: Path, retention: int) -> Path:
     """Export the latest deletion ledger independently of historical data backups."""
@@ -425,6 +615,11 @@ def create_recovery_guard(data_dir: Path, output_dir: Path, public_key_path: Pat
     ledger = json.loads(ledger_path.read_text(encoding="utf-8")) if ledger_path.exists() else {"deleted_accounts": {}}
     if not isinstance(ledger, dict) or not isinstance(ledger.get("deleted_accounts"), dict):
         raise ValueError("Deletion ledger must contain a deleted_accounts object")
+    db_path = data_dir / "app.db"
+    if db_path.exists():
+        db_ledger = _read_sqlite_deletion_ledger(db_path)
+        if db_ledger:
+            ledger["deleted_accounts"] = {**ledger["deleted_accounts"], **db_ledger}
     with tempfile.TemporaryDirectory(prefix="canvas-dashboard-recovery-guard-") as staging:
         source = Path(staging)
         (source / "deletion-ledger.json").write_text(json.dumps(ledger, ensure_ascii=False), encoding="utf-8")

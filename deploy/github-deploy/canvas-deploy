@@ -84,6 +84,7 @@ case "${1:-}" in
         echo "previous=$(cat "$root/.previous-release" 2>/dev/null || echo missing)"
         for unit in \
             canvas-dashboard.service \
+            canvas-sync-worker.service \
             zhihuishu-worker.service \
             zhihuishu-login-cleanup.timer \
             canvas-dashboard-account-cleanup.timer \

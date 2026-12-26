@@ -4,19 +4,27 @@ interactive_lane physical isolation, and >=200-concurrency AsyncSyncWorker.
 from __future__ import annotations
 
 import asyncio
+import base64
 from datetime import datetime, timedelta
 import json
 import math
+import subprocess
+import sys
 import threading
 import time
 from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
-import httpx
 import pytest
+
+try:
+    import httpx
+except ImportError:
+    httpx = None  # type: ignore[assignment]
 
 import app as dashboard_app
 import auth
+import canvas_auth
 from credential_vault import (
     AuthExpiredError,
     CredentialRecord,
@@ -32,7 +40,19 @@ from credential_vault import (
     get_master_key,
 )
 import db
+import haoke_client
 import http_sync
+import ketangpai_client
+from platforms.adapters import (
+    CANONICAL_PLATFORMS,
+    CanvasAdapter,
+    HaokeAdapter,
+    KetangpaiAdapter,
+    TongjiOJAdapter,
+    ZhihuishuAdapter,
+    ZhixuemengAdapter,
+    build_default_adapters,
+)
 from platforms.base import (
     NormalizedPlatformItem,
     PlatformAdapter,
@@ -40,14 +60,51 @@ from platforms.base import (
     merge_platform_items_with_retention,
 )
 import remote_operations
+import sync_worker
 from sync_worker import (
     AsyncSyncWorker,
+    FallbackAsyncHttpClient,
     PRIORITY_AGENT,
     PRIORITY_INTERACTIVE,
     PRIORITY_SILENT,
     enqueue_sync_job,
 )
 from time_semantics import SHANGHAI_TZ
+import tongji_oj_client
+import zhihuishu_browser
+import zhixuemeng_client
+
+
+class _FallbackResponse:
+    def __init__(self, status_code: int = 200, *, json_data: Any = None, text: str = ""):
+        self.status_code = status_code
+        self._json_data = json_data
+        self.text = text
+
+    def json(self) -> Any:
+        return self._json_data
+
+
+def _build_mock_transport(json_handler, *, force_fallback: bool = False):
+    """Return an httpx.MockTransport when httpx is available, or an async fallback transport."""
+    if httpx is not None and not force_fallback:
+        async def _httpx_handler(request: "httpx.Request") -> "httpx.Response":
+            status_code, payload = await json_handler(request.method, str(request.url))
+            return httpx.Response(status_code, json=payload)
+
+        return httpx.MockTransport(_httpx_handler)
+
+    async def _fallback_transport(method: str, url: str, **_kwargs: Any) -> _FallbackResponse:
+        status_code, payload = await json_handler(method, str(url))
+        return _FallbackResponse(status_code, json_data=payload)
+
+    return _fallback_transport
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_db_pools():
+    yield
+    db.close_all_connections()
 
 
 def _create_db_user(data_dir, account_id: str, username: str | None = None, *, session_version: int = 1) -> str:
@@ -367,7 +424,7 @@ def test_interactive_lane_isolated_when_http_sync_saturated(isolated_data, monke
     monkeypatch.setattr(
         dashboard_app,
         "ktp_password_login",
-        lambda username, account, password: {"ok": True, "user": username},
+        lambda username, account, password, remember_password=False: {"ok": True, "user": username},
     )
 
     all_blocked_started = threading.Barrier(7, timeout=5.0)
@@ -573,10 +630,10 @@ def test_sync_worker_priority_queue_silent_skip_and_writeback_guard(tmp_path):
                 bump_revision=True,
             )
 
-    async def _handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"title": "Fresh Title"})
+    async def _handler(_method: str, _url: str) -> tuple[int, dict[str, Any]]:
+        return 200, {"title": "Fresh Title"}
 
-    transport = httpx.MockTransport(_handler)
+    transport = _build_mock_transport(_handler)
     adapter = _SyntheticAdapter("haoke", courses=10, on_fetch_hook=mutate_revision_mid_flight)
     assert isinstance(adapter, PlatformAdapter)
 
@@ -630,17 +687,17 @@ def test_sync_worker_200_plus_concurrent_synthetic_async_sync(tmp_path):
 
     in_flight_http = {"cur": 0, "peak": 0}
 
-    async def _mock_handler(request: httpx.Request) -> httpx.Response:
+    async def _mock_handler(_method: str, url: str) -> tuple[int, dict[str, Any]]:
         in_flight_http["cur"] += 1
         if in_flight_http["cur"] > in_flight_http["peak"]:
             in_flight_http["peak"] = in_flight_http["cur"]
         try:
             await asyncio.sleep(0.03)
-            return httpx.Response(200, json={"title": f"Task for {request.url.path}"})
+            return 200, {"title": f"Task for {url}"}
         finally:
             in_flight_http["cur"] -= 1
 
-    transport = httpx.MockTransport(_mock_handler)
+    transport = _build_mock_transport(_mock_handler)
     adapters = {plat: _SyntheticAdapter(plat, courses=2) for plat in platforms}
 
     async def _run_bench():
@@ -668,3 +725,342 @@ def test_sync_worker_200_plus_concurrent_synthetic_async_sync(tmp_path):
     assert in_flight_http["peak"] >= 200
     # 240 concurrent 30ms requests should complete well under 10s (typically <1.5s)
     assert elapsed < 10.0
+
+
+def test_sync_worker_fallback_transport_when_httpx_absent(tmp_path, monkeypatch):
+    """Verify AsyncSyncWorker works identically via FallbackAsyncHttpClient when httpx is absent."""
+    monkeypatch.setattr(sync_worker, "httpx", None)
+    _create_db_user(tmp_path, "acc-fb", "fbuser")
+    vault = CredentialVault(tmp_path)
+    vault.save_credentials("acc-fb", "haoke", session_payload={"token": "ok"}, connection_state="connected")
+    enqueue_sync_job("acc-fb", "haoke", priority=PRIORITY_INTERACTIVE, data_dir=tmp_path)
+
+    async def _handler(_method: str, _url: str) -> tuple[int, dict[str, Any]]:
+        return 200, {"title": "Fallback Task"}
+
+    transport = _build_mock_transport(_handler, force_fallback=True)
+    adapter = _SyntheticAdapter("haoke", courses=2)
+
+    async def _run():
+        async with AsyncSyncWorker(
+            data_dir=tmp_path,
+            adapters={"haoke": adapter},
+            http_transport=transport,
+        ) as worker:
+            client = worker._ensure_http_client()
+            assert isinstance(client, FallbackAsyncHttpClient)
+            results = await worker.run_once(batch_size=5)
+            return results, client
+
+    results, client = asyncio.run(_run())
+    assert len(results) == 1
+    assert results[0].status == "succeeded"
+    assert results[0].item_count == 2
+    assert client.closed is True
+
+
+@pytest.mark.skipif(httpx is None, reason="httpx is not installed")
+def test_sync_worker_httpx_mock_transport_integration(tmp_path):
+    """When httpx is installed, verify httpx.AsyncClient + httpx.MockTransport end-to-end."""
+    _create_db_user(tmp_path, "acc-httpx", "httpxuser")
+    vault = CredentialVault(tmp_path)
+    vault.save_credentials("acc-httpx", "haoke", session_payload={"token": "ok"}, connection_state="connected")
+    enqueue_sync_job("acc-httpx", "haoke", priority=PRIORITY_INTERACTIVE, data_dir=tmp_path)
+
+    async def _handler(request: "httpx.Request") -> "httpx.Response":
+        return httpx.Response(200, json={"title": f"HTTPX {request.url.path}"})
+
+    transport = httpx.MockTransport(_handler)
+    adapter = _SyntheticAdapter("haoke", courses=3)
+
+    async def _run():
+        async with AsyncSyncWorker(
+            data_dir=tmp_path,
+            adapters={"haoke": adapter},
+            http_transport=transport,
+        ) as worker:
+            client = worker._ensure_http_client()
+            assert isinstance(client, httpx.AsyncClient)
+            return await worker.run_once(batch_size=5)
+
+    results = asyncio.run(_run())
+    assert len(results) == 1
+    assert results[0].status == "succeeded"
+    assert results[0].item_count == 3
+
+
+# ===========================================================================
+# 6. Six-Platform Adapter Registry & Bridge Behavior
+# ===========================================================================
+
+def test_default_adapters_registry_and_worker_auto_registration(tmp_path):
+    adapters = build_default_adapters()
+    assert tuple(adapters.keys()) == CANONICAL_PLATFORMS
+    assert set(adapters.keys()) == {"canvas", "haoke", "zhixuemeng", "zhihuishu", "ketangpai", "tongjioj"}
+
+    for platform_name, adapter in adapters.items():
+        assert adapter.platform == platform_name
+        assert isinstance(adapter, PlatformAdapter)
+        assert adapter.capabilities.readonly is True
+        assert adapter.capabilities.retention_days == 30
+
+    assert adapters["canvas"].capabilities.supports_auto_renew is False
+    assert adapters["haoke"].capabilities.supports_auto_renew is True
+    assert adapters["zhixuemeng"].capabilities.supports_auto_renew is True
+    assert adapters["ketangpai"].capabilities.supports_auto_renew is True
+    assert adapters["zhihuishu"].capabilities.requires_browser_fallback is True
+    assert adapters["tongjioj"].capabilities.supports_auto_renew is True
+
+    # AsyncSyncWorker registers all 6 adapters by default when adapters=None
+    worker = AsyncSyncWorker(data_dir=tmp_path)
+    for platform_name in CANONICAL_PLATFORMS:
+        assert worker.get_adapter(platform_name) is not None
+
+
+def test_six_platform_adapters_bridge_fetch_and_reauth(tmp_path, monkeypatch):
+    # 1. CanvasAdapter: fetch via async http_client + 401 -> ReauthRequiredError
+    monkeypatch.setattr(canvas_auth, "validate_feed_url", lambda url: (True, None))
+    monkeypatch.setattr(
+        canvas_auth,
+        "_parse_ical",
+        lambda raw: [{"id": "canvas:assignment:1", "title": "HW 1", "course": "CS", "due_ts": "2026-12-30"}],
+    )
+
+    class _FakeAsyncClient:
+        def __init__(self, status_code: int, text: str = "BEGIN:VCALENDAR"):
+            self.status_code = status_code
+            self.text = text
+
+        async def get(self, url: str, **_kwargs: Any):
+            return _FallbackResponse(self.status_code, text=self.text)
+
+    canvas_cred = CredentialRecord(
+        account_id="acc-1",
+        platform="canvas",
+        secret_payload={"calendar_feed_url": "https://canvas.tongji.edu.cn/feeds/user.ics"},
+    )
+    canvas_items = asyncio.run(CanvasAdapter().fetch_items(canvas_cred, http_client=_FakeAsyncClient(200)))
+    assert len(canvas_items) == 1
+    assert canvas_items[0].platform == "canvas"
+    assert canvas_items[0].id == "canvas:assignment:1"
+
+    with pytest.raises(ReauthRequiredError):
+        asyncio.run(CanvasAdapter().fetch_items(canvas_cred, http_client=_FakeAsyncClient(401)))
+
+    # 2. HaokeAdapter: fetch + HaokeAuthError -> AuthExpiredError + renew_session
+    monkeypatch.setattr(
+        haoke_client,
+        "_fetch_all_todos",
+        lambda tok: [{"id": 101, "title": "好课作业", "course": "高数", "item_type": "assignment", "remote_status": "pending"}]
+        if tok == "fresh"
+        else (_ for _ in ()).throw(haoke_client.HaokeAuthError("expired")),
+    )
+    monkeypatch.setattr(haoke_client, "_login", lambda user, pwd: "fresh" if (user, pwd) == ("u1", "p1") else None)
+    hk_adapter = HaokeAdapter()
+    with pytest.raises(AuthExpiredError):
+        asyncio.run(hk_adapter.fetch_items(CredentialRecord("acc-1", "haoke", session_payload={"token": "old"})))
+    renewed = asyncio.run(hk_adapter.renew_session({"username": "u1", "password": "p1"}))
+    assert renewed == {"token": "fresh"}
+    hk_items = asyncio.run(hk_adapter.fetch_items(CredentialRecord("acc-1", "haoke", session_payload=renewed)))
+    assert [it.id for it in hk_items] == ["101"]
+
+    # 3. ZhixuemengAdapter: JWT parse + active course scan
+    jwt_payload = base64.urlsafe_b64encode(json.dumps({"username": "stu1"}).encode()).decode().rstrip("=")
+    fake_jwt = f"hdr.{jwt_payload}.sig"
+
+    class _MockResp:
+        def __init__(self, status_code: int, data: dict[str, Any]):
+            self.status_code = status_code
+            self._data = data
+
+        def json(self):
+            return self._data
+
+    monkeypatch.setattr(
+        "platforms.adapters.requests.get",
+        lambda *a, **kw: _MockResp(
+            200,
+            {"success": True, "result": {"records": [{"courseCode": "C1", "semester_dictText": "2026秋"}]}},
+        ),
+    )
+    monkeypatch.setattr(
+        zhixuemeng_client,
+        "_scan_course",
+        lambda tok, cc, session=None: [
+            {"id": "zxm_1", "title": "智学盟作业", "course": "物理", "item_type": "assignment", "remote_status": "pending"}
+        ],
+    )
+    zxm_items = asyncio.run(
+        ZhixuemengAdapter().fetch_items(CredentialRecord("acc-1", "zhixuemeng", session_payload={"token": fake_jwt}))
+    )
+    assert [it.id for it in zxm_items] == ["zxm_1"]
+
+    # 4. KetangpaiAdapter: fetch + partial course failure raises IncompleteSyncError (fail-closed)
+    monkeypatch.setattr(
+        ketangpai_client,
+        "fetch_courses",
+        lambda _u, session=None, token=None: {
+            "ok": True,
+            "courses": [{"id": "k1", "coursename": "线代", "fixTerm": "2026-1", "classending": "0"}],
+        },
+    )
+    monkeypatch.setattr(
+        ketangpai_client,
+        "_scan_course_content",
+        lambda tok, cid, cname, ctype, session=None: [
+            {"id": f"ktp_{ctype}", "title": "课堂派任务", "course": cname, "item_type": "assignment", "remote_status": "pending"}
+        ],
+    )
+    ktp_items = asyncio.run(
+        KetangpaiAdapter().fetch_items(CredentialRecord("acc-1", "ketangpai", session_payload={"token": "ktp-tok"}))
+    )
+    assert {it.id for it in ktp_items} == {"ktp_4", "ktp_6"}
+
+    monkeypatch.setattr(ketangpai_client, "_scan_course_content", lambda *a, **kw: None)
+    with pytest.raises(IncompleteSyncError):
+        asyncio.run(
+            KetangpaiAdapter().fetch_items(CredentialRecord("acc-1", "ketangpai", session_payload={"token": "ktp-tok"}))
+        )
+
+    # 5. ZhihuishuAdapter: API fast path success + missing meta -> ReauthRequiredError
+    monkeypatch.setattr(
+        zhihuishu_browser,
+        "fetch_assignments_via_api",
+        lambda cookies, meta: type(
+            "Res",
+            (),
+            {
+                "ok": True,
+                "partial": False,
+                "failed_courses": [],
+                "items": [{"id": "zhs_1", "title": "智慧树测验", "course": "马原", "item_type": "quiz", "remote_status": "pending"}],
+            },
+        )(),
+    )
+    zhs_items = asyncio.run(
+        ZhihuishuAdapter().fetch_items(
+            CredentialRecord(
+                "acc-1",
+                "zhihuishu",
+                session_payload={"cookies": [{"name": "CASLOGC", "value": "v"}], "course_meta": [{"course": "马原"}]},
+            )
+        )
+    )
+    assert [it.id for it in zhs_items] == ["zhs_1"]
+    with pytest.raises(ReauthRequiredError):
+        asyncio.run(ZhihuishuAdapter().fetch_items(CredentialRecord("acc-1", "zhihuishu", session_payload={})))
+
+    # 6. TongjiOJAdapter: read-only /index.php/assignments fetch only
+    requested_urls: list[str] = []
+
+    class _FakeOjSession:
+        def __init__(self):
+            self.cookies = {}
+
+        def get(self, url: str, **_kwargs: Any):
+            requested_urls.append(url)
+            return type(
+                "Resp",
+                (),
+                {"status_code": 200, "url": tongji_oj_client.OJ_ASSIGNMENTS_URL, "text": "<html></html>"},
+            )()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(tongji_oj_client, "_oj_session", lambda: _FakeOjSession())
+    monkeypatch.setattr(tongji_oj_client, "_restore_oj_cookies", lambda sess, c: None)
+    monkeypatch.setattr(tongji_oj_client, "_is_oj_authenticated_response", lambda resp: True)
+    monkeypatch.setattr(
+        tongji_oj_client,
+        "parse_assignments_html",
+        lambda html: ([{"id": "10", "name": "数据结构"}], [{"assignment_id": "99", "course_id": "10", "course": "数据结构", "title": "HW99", "problem_count": 2, "status": "open", "finish_time": "2026-12-31 23:59:00"}]),
+    )
+    oj_items = asyncio.run(
+        TongjiOJAdapter().fetch_items(CredentialRecord("acc-1", "tongjioj", session_payload={"cookies": {"shjsession": "abc"}}))
+    )
+    assert requested_urls == [tongji_oj_client.OJ_ASSIGNMENTS_URL]
+    assert [it.id for it in oj_items] == ["tjoj_99"]
+
+
+# ===========================================================================
+# 7. sync_worker.py CLI --once, Legacy Migration Guard & Graceful Stop
+# ===========================================================================
+
+def test_sync_worker_cli_once_processes_queued_job_and_exits_cleanly(tmp_path, monkeypatch, capsys):
+    _create_db_user(tmp_path, "acc-cli", "cliuser")
+    vault = CredentialVault(tmp_path)
+    vault.save_credentials(
+        "acc-cli",
+        "haoke",
+        session_payload={"token": "cli-tok"},
+        connection_state="connected",
+    )
+    enqueue_sync_job("acc-cli", "haoke", priority=PRIORITY_INTERACTIVE, data_dir=tmp_path)
+
+    monkeypatch.setattr(
+        haoke_client,
+        "_fetch_all_todos",
+        lambda tok: [
+            {"id": 777, "title": "CLI Synced Task", "course": "编译原理", "item_type": "assignment", "remote_status": "pending"}
+        ],
+    )
+
+    rc = sync_worker.main(["--data-dir", str(tmp_path), "--once", "--poll-interval", "0.2", "--json-summary"])
+    assert rc == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["ok"] is True
+    assert summary["status"] == "completed"
+    assert summary["processed"] == 1
+    assert summary["succeeded"] == 1
+    assert set(summary["adapters"]) == set(CANONICAL_PLATFORMS)
+
+    synced = db.PlatformRepo(tmp_path).list_items("acc-cli", "haoke")
+    assert [it["id"] for it in synced] == ["777"]
+
+
+def test_sync_worker_cli_subprocess_and_legacy_json_guard(tmp_path):
+    # Subprocess execution on empty data dir exits 0 and registers all 6 adapters
+    empty_dir = tmp_path / "empty-data"
+    empty_dir.mkdir()
+    proc = subprocess.run(
+        [sys.executable, "sync_worker.py", "--data-dir", str(empty_dir), "--once", "--json-summary"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+    assert proc.returncode == 0, proc.stderr
+    summary = json.loads(proc.stdout)
+    assert summary["ok"] is True
+    assert summary["processed"] == 0
+    assert set(summary["adapters"]) == set(CANONICAL_PLATFORMS)
+
+    # Guard: legacy users.json without app.db must NOT create an empty app.db
+    legacy_dir = tmp_path / "legacy-data"
+    legacy_dir.mkdir()
+    (legacy_dir / "users.json").write_text('{"alice": {"account_id": "acc1"}}', encoding="utf-8")
+    proc_legacy = subprocess.run(
+        [sys.executable, "sync_worker.py", "--data-dir", str(legacy_dir), "--once", "--json-summary"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+    assert proc_legacy.returncode == 0, proc_legacy.stderr
+    legacy_summary = json.loads(proc_legacy.stdout)
+    assert legacy_summary["status"] == "waiting_for_sqlite_migration"
+    assert not (legacy_dir / "app.db").exists()
+
+
+def test_sync_worker_run_forever_honors_graceful_stop(tmp_path):
+    async def _run():
+        async with AsyncSyncWorker(data_dir=tmp_path, adapters={}) as worker:
+            loop = asyncio.get_running_loop()
+            loop.call_later(0.05, worker.stop)
+            t0 = time.perf_counter()
+            await worker.run_forever(poll_interval=5.0)
+            return time.perf_counter() - t0
+
+    elapsed = asyncio.run(_run())
+    assert elapsed < 1.5

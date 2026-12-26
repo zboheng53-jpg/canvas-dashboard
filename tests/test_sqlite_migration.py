@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 import sqlite3
 import statistics
+import subprocess
+import sys
 import time
 
 import pytest
@@ -821,3 +823,306 @@ def test_5000_users_performance_and_concurrency_benchmark(tmp_path):
 
     ok, msgs = db.quick_check(tmp_path)
     assert ok is True, f"Post-stress quick_check failed: {msgs}"
+
+
+# ---------------------------------------------------------------------------
+# 7. scripts/migrate_to_sqlite.py Ops CLI Tests (--check, --migrate, --backup)
+# ---------------------------------------------------------------------------
+
+def _run_migrate_cli(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(repo_root / "scripts" / "migrate_to_sqlite.py"), *args],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+
+
+def test_migrate_to_sqlite_cli_check_migrate_and_backup(tmp_path):
+    repo_root = Path(__file__).parents[1]
+    expected_counts = _seed_rich_legacy_data(tmp_path)
+
+    # 1. --check BEFORE migration: strictly read-only, must NOT create app.db
+    check_before = _run_migrate_cli(repo_root, "--data-dir", str(tmp_path), "--check")
+    assert check_before.returncode == 0, check_before.stderr
+    before_payload = json.loads(check_before.stdout)
+    assert before_payload["ok"] is True
+    assert before_payload["db_exists"] is False
+    assert before_payload["legacy_json_present"] is True
+    assert before_payload["legacy_counts"] == expected_counts
+    assert not (tmp_path / "app.db").exists()
+
+    # --backup BEFORE app.db exists must fail closed (never silently initialize empty DB)
+    missing_backup = _run_migrate_cli(
+        repo_root,
+        "--data-dir",
+        str(tmp_path),
+        "--backup",
+        str(tmp_path / "backups" / "should_not_exist.db"),
+    )
+    assert missing_backup.returncode != 0
+    assert not (tmp_path / "app.db").exists()
+
+    # 2. --migrate: zero-loss migration & 9-category count verification
+    migrated = _run_migrate_cli(repo_root, "--data-dir", str(tmp_path), "--migrate")
+    assert migrated.returncode == 0, migrated.stderr
+    mig_payload = json.loads(migrated.stdout)
+    assert mig_payload["ok"] is True
+    assert mig_payload["status"] == "migrated"
+    assert mig_payload["verified_categories"] == 9
+    assert mig_payload["counts"] == expected_counts
+    assert mig_payload["integrity_ok"] is True
+    assert mig_payload["foreign_keys_ok"] is True
+    assert (tmp_path / "app.db").exists()
+
+    # Idempotent second --migrate
+    migrated_again = _run_migrate_cli(repo_root, "--data-dir", str(tmp_path), "--migrate")
+    assert migrated_again.returncode == 0, migrated_again.stderr
+    assert json.loads(migrated_again.stdout)["status"] == "already_migrated"
+
+    # 3. --check AFTER migration: confirms counts_match + integrity + foreign keys
+    check_after = _run_migrate_cli(repo_root, "--data-dir", str(tmp_path), "--check")
+    assert check_after.returncode == 0, check_after.stderr
+    after_payload = json.loads(check_after.stdout)
+    assert after_payload["ok"] is True
+    assert after_payload["db_exists"] is True
+    assert after_payload["counts_match"] is True
+    assert after_payload["db_counts"] == expected_counts
+    assert after_payload["quick_check_ok"] is True
+    assert after_payload["integrity_ok"] is True
+    assert after_payload["foreign_keys_ok"] is True
+
+    # 4. --backup <dest>: online hot backup verified independently
+    backup_dest = tmp_path / "hot-backups" / "app_backup.db"
+    backed_up = _run_migrate_cli(repo_root, "--data-dir", str(tmp_path), "--backup", str(backup_dest))
+    assert backed_up.returncode == 0, backed_up.stderr
+    bak_payload = json.loads(backed_up.stdout)
+    assert bak_payload["ok"] is True
+    assert bak_payload["quick_check_ok"] is True
+    assert bak_payload["counts"] == expected_counts
+    assert backup_dest.exists()
+
+    verify_conn = sqlite3.connect(str(backup_dest))
+    try:
+        assert verify_conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+        assert verify_conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == expected_counts["users"]
+        assert verify_conn.execute("SELECT COUNT(*) FROM todos").fetchone()[0] == expected_counts["todos"]
+    finally:
+        verify_conn.close()
+
+
+def test_migrate_to_sqlite_cli_check_fails_closed_on_corrupt_json(tmp_path):
+    repo_root = Path(__file__).parents[1]
+    (tmp_path / "users.json").write_text("{corrupt json", encoding="utf-8")
+
+    check_res = _run_migrate_cli(repo_root, "--data-dir", str(tmp_path), "--check")
+    assert check_res.returncode != 0
+    assert not (tmp_path / "app.db").exists()
+
+
+# ---------------------------------------------------------------------------
+# 8. scripts/backup_data.py SQLite Disaster Recovery Security Tests
+# ---------------------------------------------------------------------------
+
+def test_backup_data_sqlite_deletion_ledger_credential_invalidation_and_recovery_guard(tmp_path):
+    """Verify backup_data.py handles app.db deletion ledger, credential invalidation,
+    and recovery guard exports end-to-end without leaving SQLite security leaks."""
+    from scripts import backup_data
+
+    repo_root = Path(__file__).parents[1]
+    source = tmp_path / "server-data"
+    source.mkdir()
+    _seed_rich_legacy_data(source)
+
+    # Seed reset tokens in bob's JSON record before migrating to SQLite
+    users_json = json.loads((source / "users.json").read_text(encoding="utf-8"))
+    users_json["bob"]["reset_token_hash"] = "stale-reset-hash"
+    users_json["bob"]["reset_expires_at"] = "2099-01-01T00:00:00Z"
+    (source / "users.json").write_text(json.dumps(users_json, ensure_ascii=False), encoding="utf-8")
+    (source / ".encryption_key").write_bytes(b"preserve-master-key-bytes")
+    (source / ".flask_secret_key").write_text("old-flask-secret", encoding="utf-8")
+
+    mig = db.migrate_json_to_sqlite(source)
+    assert mig.status == "migrated"
+
+    # Also seed bob's agent_token, apple_calendar_token, and sync_jobs in SQLite
+    with db.transaction(source, immediate=True) as conn:
+        conn.execute(
+            """
+            INSERT INTO agent_tokens (token_hash, account_id, token_id, name, tier, scopes_json, revoked, verified)
+            VALUES ('bob_active_tok_hash', 'acc_bob_002', 'bt1', 'Bob Agent', 'read', '["read"]', 0, 1)
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO apple_calendar_tokens (token_hash, account_id, created_at)
+            VALUES ('bob_apple_hash', 'acc_bob_002', '2026-12-01T00:00:00Z')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO sync_jobs (account_id, platform, job_type, priority, status, next_run_at, created_at, updated_at)
+            VALUES ('acc_alice_001', 'haoke', 'sync', 1, 'pending', 100.0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+            """
+        )
+    db.close_all_connections(source)
+
+    # Take encrypted backup snapshot containing both alice and bob in JSON + app.db
+    private_key = tmp_path / "private.pem"
+    public_key = tmp_path / "public.pem"
+    backup_data.keygen(private_key, public_key)
+    snapshot = backup_data.create_backup(source, tmp_path / "offsite-data", public_key, 2)
+
+    # After the snapshot, alice is deleted ONLY in SQLite (simulating SQLite-first production delete)
+    assert db.UserRepo(source).delete_user("acc_alice_001", reason="user_requested_post_backup") is True
+    db.close_all_connections(source)
+
+    # Recovery guard MUST export alice's deletion even though it was only recorded in SQLite!
+    guard = backup_data.create_recovery_guard(source, tmp_path / "offsite-guards", public_key, 2)
+
+    guard_extract = tmp_path / "guard-extract"
+    restored = tmp_path / "restored"
+    guard_proc = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "scripts" / "backup_data.py"),
+            "restore",
+            "--input",
+            str(guard),
+            "--private-key",
+            str(private_key),
+            "--output-dir",
+            str(guard_extract),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert guard_proc.returncode == 0, guard_proc.stderr
+    guard_ledger = json.loads((guard_extract / "data" / "deletion-ledger.json").read_text(encoding="utf-8"))
+    assert "acc_alice_001" in guard_ledger["deleted_accounts"]
+    assert "acc_deleted_999" in guard_ledger["deleted_accounts"]
+
+    # Restore full snapshot with recovery guard deletion ledger
+    restore_proc = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "scripts" / "backup_data.py"),
+            "restore",
+            "--input",
+            str(snapshot),
+            "--private-key",
+            str(private_key),
+            "--output-dir",
+            str(restored),
+            "--deletion-ledger",
+            str(guard_extract / "data" / "deletion-ledger.json"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert restore_proc.returncode == 0, restore_proc.stderr
+    restore_result = json.loads(restore_proc.stdout)
+    assert restore_result["deleted_accounts_reapplied"] == ["alice"]
+    assert restore_result["credentials_invalidated"] is True
+
+    restored_data = restored / "data"
+    assert not (restored_data / "users" / "alice").exists()
+    assert not (restored_data / ".flask_secret_key").exists()
+    assert (restored_data / ".encryption_key").read_bytes() == b"preserve-master-key-bytes"
+
+    # Verify JSON track
+    recovered_json_users = json.loads((restored_data / "users.json").read_text(encoding="utf-8"))
+    assert set(recovered_json_users.keys()) == {"bob"}
+    assert recovered_json_users["bob"]["session_version"] == 2
+    assert "reset_token_hash" not in recovered_json_users["bob"]
+
+    # Verify SQLite track: alice completely purged across users + all child tables
+    conn = sqlite3.connect(str(restored_data / "app.db"))
+    conn.row_factory = sqlite3.Row
+    try:
+        assert conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+
+        remaining_users = conn.execute("SELECT account_id, username, password_hash, session_version, extra_json FROM users").fetchall()
+        assert len(remaining_users) == 1
+        bob_row = remaining_users[0]
+        assert bob_row["account_id"] == "acc_bob_002"
+        assert bob_row["username"] == "bob"
+        assert bob_row["password_hash"] == "scrypt:hash_bob"
+        assert bob_row["session_version"] == 2  # incremented from 1 -> 2
+        bob_extra = json.loads(bob_row["extra_json"])
+        assert "reset_token_hash" not in bob_extra
+        assert "reset_expires_at" not in bob_extra
+
+        # Alice must have 0 rows in every user-scoped child table
+        for table in (
+            "user_preferences",
+            "platform_credentials",
+            "platform_sync_status",
+            "platform_items",
+            "platform_item_states",
+            "external_subtasks",
+            "custom_tags",
+            "tracks",
+            "todos",
+            "recurring_series",
+            "recurring_occurrences",
+            "course_schedules",
+            "schedule_items",
+            "agent_tokens",
+            "apple_calendar_tokens",
+            "ledger_meta",
+            "ledger_events",
+            "sync_jobs",
+        ):
+            cnt = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE account_id = 'acc_alice_001'").fetchone()[0]
+            assert cnt == 0, f"Deleted account acc_alice_001 leaked in SQLite table {table}"
+
+        # Bob's data preserved, but credentials invalidated:
+        assert conn.execute("SELECT COUNT(*) FROM todos WHERE account_id = 'acc_bob_002'").fetchone()[0] == 1
+        bob_tokens = conn.execute("SELECT token_hash, revoked FROM agent_tokens").fetchall()
+        assert len(bob_tokens) == 1
+        assert bob_tokens[0]["revoked"] == 1
+        assert conn.execute("SELECT COUNT(*) FROM apple_calendar_tokens").fetchone()[0] == 0
+
+        # Deletion ledger carried forward in SQLite
+        ledger_ids = {r[0] for r in conn.execute("SELECT account_id FROM account_deletion_ledger").fetchall()}
+        assert {"acc_alice_001", "acc_deleted_999"}.issubset(ledger_ids)
+    finally:
+        conn.close()
+
+
+def test_backup_data_apply_deletion_ledger_sqlite_preserves_recreated_username(tmp_path):
+    """Deleting old-bob-id must not remove a newly recreated 'bob' account with a new account_id."""
+    from scripts.backup_data import apply_deletion_ledger
+
+    restored = tmp_path / "data"
+    restored.mkdir()
+    user_repo = db.UserRepo(restored)
+    u_deleted = user_repo.create_user("alice", "h1", account_id="old-alice-id")
+    u_recreated = user_repo.create_user("bob", "h2", account_id="new-bob-id")
+    db.TodoRepo(restored).create_todo(u_deleted["account_id"], "Alice secret todo")
+    db.TodoRepo(restored).create_todo(u_recreated["account_id"], "Bob valid todo")
+    db.close_all_connections(restored)
+
+    ledger = tmp_path / "ledger.json"
+    ledger.write_text(
+        json.dumps({"deleted_accounts": {"old-alice-id": {"reason": "del"}, "old-bob-id": {"reason": "del"}}}),
+        encoding="utf-8",
+    )
+
+    removed = apply_deletion_ledger(restored, ledger)
+    assert removed == ["alice"]
+
+    conn = sqlite3.connect(str(restored / "app.db"))
+    try:
+        users = conn.execute("SELECT account_id, username FROM users").fetchall()
+        assert users == [("new-bob-id", "bob")]
+        todos = conn.execute("SELECT account_id, text FROM todos").fetchall()
+        assert todos == [("new-bob-id", "Bob valid todo")]
+    finally:
+        conn.close()

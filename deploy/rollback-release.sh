@@ -24,6 +24,7 @@ mv -Tf "$root/current.next" "$root/current"
 
 for unit in \
     canvas-dashboard.service \
+    canvas-sync-worker.service \
     canvas-dashboard-oj-vpn.service \
     zhihuishu-worker.service \
     zhihuishu-login-cleanup.service \
@@ -54,6 +55,23 @@ else
 fi
 sudo nginx -t
 sudo systemctl restart canvas-dashboard.service zhihuishu-worker.service
+sync_worker_flag="${CANVAS_SYNC_WORKER_ENABLED:-}"
+if [ -z "$sync_worker_flag" ] && sudo test -f /etc/canvas-dashboard/canvas-dashboard.env; then
+    sync_worker_flag=$(sudo awk -F= '/^[[:space:]]*CANVAS_SYNC_WORKER_ENABLED=/{val=$2} END{gsub(/["'\''[:space:]]/, "", val); print val}' /etc/canvas-dashboard/canvas-dashboard.env 2>/dev/null || true)
+fi
+if [ -f "$target/deploy/canvas-sync-worker.service" ] && [ -f "$target/sync_worker.py" ]; then
+    case "${sync_worker_flag:-1}" in
+        0|false|FALSE|no|NO|off|OFF)
+            sudo systemctl disable --now canvas-sync-worker.service 2>/dev/null || true
+            ;;
+        *)
+            sudo systemctl enable canvas-sync-worker.service
+            sudo systemctl restart canvas-sync-worker.service
+            ;;
+    esac
+else
+    sudo systemctl disable --now canvas-sync-worker.service 2>/dev/null || true
+fi
 sudo systemctl try-restart zhihuishu-login-cleanup.timer canvas-dashboard-account-cleanup.timer canvas-dashboard-backup.timer
 if [ -f "$target/scripts/monitor_runtime.py" ]; then
     sudo systemctl enable --now canvas-dashboard-monitor.timer

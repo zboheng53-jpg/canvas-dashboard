@@ -231,18 +231,41 @@ def test_phase4_gunicorn_and_sync_worker_systemd_units():
     sync_worker = (repo_root / "deploy" / "canvas-sync-worker.service").read_text(encoding="utf-8")
     reqs = (repo_root / "requirements.txt").read_text(encoding="utf-8")
 
-    # Gunicorn 2 workers x 8 threads on 2C8G
+    # Safe single-worker default (1 worker x 16 gthreads) configurable via env vars;
+    # Environment= defaults must precede EnvironmentFile= so /etc/canvas-dashboard/canvas-dashboard.env can override.
     assert "-m gunicorn" in web
-    assert "--workers 2" in web
-    assert "--threads 8" in web
+    assert "Environment=CANVAS_DASHBOARD_WEB_WORKERS=1" in web
+    assert "Environment=CANVAS_DASHBOARD_WEB_THREADS=16" in web
+    assert web.index("Environment=CANVAS_DASHBOARD_WEB_WORKERS=1") < web.index(
+        "EnvironmentFile=-/etc/canvas-dashboard/canvas-dashboard.env"
+    )
+    assert web.index("Environment=CANVAS_DASHBOARD_WEB_THREADS=16") < web.index(
+        "EnvironmentFile=-/etc/canvas-dashboard/canvas-dashboard.env"
+    )
+    assert "--workers ${CANVAS_DASHBOARD_WEB_WORKERS}" in web
+    assert "--threads ${CANVAS_DASHBOARD_WEB_THREADS}" in web
+    assert "--workers 2" not in web
+    # Systemd ExecStart does not support POSIX ':-' default expansion syntax.
+    assert ":-" not in web
     assert "--worker-class gthread" in web
     assert "app:app" in web
+    # Comment documents SQLite migration prerequisite for enabling multi-worker mode
+    assert "_tasks" in web and "_pending_iam_sessions" in web and "SQLite" in web
 
-    # Standalone async sync worker aligned with main service security & logging
+    # Standalone async sync worker aligned with main service security, graceful SIGTERM & logging
     assert "WorkingDirectory=/home/ubuntu/canvas-dashboard/current" in sync_worker
+    assert "Environment=CANVAS_SYNC_WORKER_POLL_INTERVAL=2.0" in sync_worker
+    assert sync_worker.index("Environment=CANVAS_SYNC_WORKER_POLL_INTERVAL=2.0") < sync_worker.index(
+        "EnvironmentFile=-/etc/canvas-dashboard/canvas-dashboard.env"
+    )
     assert "EnvironmentFile=-/etc/canvas-dashboard/canvas-dashboard.env" in sync_worker
     assert "EnvironmentFile=-/home/ubuntu/canvas-dashboard/current/release.env" in sync_worker
-    assert "ExecStart=/home/ubuntu/canvas-dashboard/current/.venv/bin/python sync_worker.py" in sync_worker
+    assert (
+        "ExecStart=/home/ubuntu/canvas-dashboard/current/.venv/bin/python sync_worker.py "
+        "--poll-interval ${CANVAS_SYNC_WORKER_POLL_INTERVAL}"
+    ) in sync_worker
+    assert "KillSignal=SIGTERM" in sync_worker
+    assert "TimeoutStopSec=30" in sync_worker
     assert "SyslogIdentifier=canvas-sync-worker" in sync_worker
     for hardening in (
         "UMask=0077",
@@ -259,6 +282,20 @@ def test_phase4_gunicorn_and_sync_worker_systemd_units():
 
     assert "gunicorn" in reqs
     assert "httpx" in reqs
+
+
+def test_phase4_install_and_rollback_manage_sync_worker_controllably():
+    repo_root = Path(__file__).parents[1]
+    install = (repo_root / "deploy" / "install-release.sh").read_text(encoding="utf-8")
+    rollback = (repo_root / "deploy" / "rollback-release.sh").read_text(encoding="utf-8")
+
+    for script in (install, rollback):
+        assert "canvas-sync-worker.service" in script
+        assert "CANVAS_SYNC_WORKER_ENABLED" in script
+        assert "systemctl enable canvas-sync-worker.service" in script
+        assert "systemctl restart canvas-sync-worker.service" in script
+        assert "systemctl disable --now canvas-sync-worker.service" in script
+    assert "systemctl is-active --quiet canvas-sync-worker.service" in install
 
 
 def test_phase4_run_backup_uses_sqlite_online_hot_backup_when_app_db_exists():

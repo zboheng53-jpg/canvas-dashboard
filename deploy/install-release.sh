@@ -26,6 +26,7 @@ install_configs() {
     local source=$1
     for unit in \
         canvas-dashboard.service \
+        canvas-sync-worker.service \
         canvas-dashboard-oj-vpn.service \
         zhihuishu-worker.service \
         zhihuishu-login-cleanup.service \
@@ -89,6 +90,21 @@ correct_runtime_permissions() {
     ' sh {} + || return
 }
 
+sync_worker_enabled() {
+    local target=$1
+    if [ ! -f "$target/deploy/canvas-sync-worker.service" ] || [ ! -f "$target/sync_worker.py" ]; then
+        return 1
+    fi
+    local flag="${CANVAS_SYNC_WORKER_ENABLED:-}"
+    if [ -z "$flag" ] && sudo test -f /etc/canvas-dashboard/canvas-dashboard.env; then
+        flag=$(sudo awk -F= '/^[[:space:]]*CANVAS_SYNC_WORKER_ENABLED=/{val=$2} END{gsub(/["'\''[:space:]]/, "", val); print val}' /etc/canvas-dashboard/canvas-dashboard.env 2>/dev/null || true)
+    fi
+    case "${flag:-1}" in
+        0|false|FALSE|no|NO|off|OFF) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
 activate_release() {
     local target=$1
     ln -sfn "$target" "$root/current.next" || return
@@ -110,6 +126,12 @@ activate_release() {
         sudo systemctl disable --now canvas-dashboard-monitor.timer 2>/dev/null || true
     fi
     sudo systemctl restart canvas-dashboard.service zhihuishu-worker.service || return
+    if sync_worker_enabled "$target"; then
+        sudo systemctl enable canvas-sync-worker.service || return
+        sudo systemctl restart canvas-sync-worker.service || return
+    else
+        sudo systemctl disable --now canvas-sync-worker.service 2>/dev/null || true
+    fi
     sudo systemctl reload nginx || return
 }
 
@@ -285,6 +307,16 @@ if sudo test -f /etc/canvas-dashboard/oj-vpn.cred && [ -f "$release/deploy/canva
     systemctl is-active --quiet canvas-dashboard-oj-vpn.service
 fi
 systemctl is-active --quiet zhihuishu-worker.service
+if [ -f "$release/deploy/canvas-sync-worker.service" ] && [ -f "$release/sync_worker.py" ]; then
+    sync_worker_flag="${CANVAS_SYNC_WORKER_ENABLED:-}"
+    if [ -z "$sync_worker_flag" ] && sudo test -f /etc/canvas-dashboard/canvas-dashboard.env; then
+        sync_worker_flag=$(sudo awk -F= '/^[[:space:]]*CANVAS_SYNC_WORKER_ENABLED=/{val=$2} END{gsub(/["'\''[:space:]]/, "", val); print val}' /etc/canvas-dashboard/canvas-dashboard.env 2>/dev/null || true)
+    fi
+    case "${sync_worker_flag:-1}" in
+        0|false|FALSE|no|NO|off|OFF) ;;
+        *) systemctl is-active --quiet canvas-sync-worker.service ;;
+    esac
+fi
 systemctl is-active --quiet zhihuishu-login-cleanup.timer
 systemctl is-active --quiet canvas-dashboard-account-cleanup.timer
 systemctl is-active --quiet canvas-dashboard-backup.timer
