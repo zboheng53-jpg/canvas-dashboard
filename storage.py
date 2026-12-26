@@ -4,18 +4,68 @@ import json
 import logging
 import os
 import shutil
+import sys
 import tempfile
 import threading
 import time
+import weakref
 from datetime import datetime, timezone
 from pathlib import Path
 from contextlib import contextmanager
 
+
+class _ManagedLock:
+    """Weak-referenceable wrapper around threading.RLock for path-level locking."""
+
+    __slots__ = ("_lock", "__weakref__")
+
+    def __init__(self):
+        self._lock = threading.RLock()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1):
+        return self._lock.acquire(blocking, timeout)
+
+    def release(self):
+        self._lock.release()
+
+    def __enter__(self):
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self._lock.release()
+        return False
+
+
 _locks_guard = threading.Lock()
-_path_locks: dict[str, threading.RLock] = {}
+_path_locks: weakref.WeakValueDictionary[str, _ManagedLock] = weakref.WeakValueDictionary()
 _proc_lock_counts: dict[str, int] = {}
 _proc_lock_files: dict[str, any] = {}
 logger = logging.getLogger(__name__)
+
+
+def _notify_file_mutated(path: Path, *, data=None, deleted: bool = False) -> None:
+    """Invalidate in-process caches when tracked registry/status files change."""
+    name = path.name
+    if name == "users.json":
+        auth_mod = sys.modules.get("auth")
+        if auth_mod is not None and hasattr(auth_mod, "invalidate_users_cache"):
+            auth_mod.invalidate_users_cache(path)
+        cg_mod = sys.modules.get("capacity_guard")
+        if cg_mod is not None and hasattr(cg_mod, "notify_users_changed"):
+            cg_mod.notify_users_changed(path.parent)
+    elif name == "platform_sync_status.json":
+        cg_mod = sys.modules.get("capacity_guard")
+        if cg_mod is not None and hasattr(cg_mod, "notify_platform_status_changed"):
+            cg_mod.notify_platform_status_changed(path, data=data, deleted=deleted)
+    elif name == ".capacity_presence.json":
+        cg_mod = sys.modules.get("capacity_guard")
+        if cg_mod is not None and hasattr(cg_mod, "notify_presence_changed"):
+            cg_mod.notify_presence_changed(path.parent)
+    elif name in ("tongji_login_session.json", "zhihuishu_login_session.json", ".worker_browser_lease.json"):
+        cg_mod = sys.modules.get("capacity_guard")
+        if cg_mod is not None and hasattr(cg_mod, "notify_login_slots_changed"):
+            cg_mod.notify_login_slots_changed(path)
 
 
 @contextmanager
@@ -27,8 +77,10 @@ def _account_write(path):
 
 def delete_file(path):
     """Delete a known user file under the same identity guard as writes."""
-    with _account_write(path), _lock_for(path), interprocess_lock(path):
-        Path(path).unlink(missing_ok=True)
+    target = Path(path)
+    with _account_write(target), _lock_for(target), interprocess_lock(target):
+        target.unlink(missing_ok=True)
+        _notify_file_mutated(target, deleted=True)
 
 try:
     import msvcrt
@@ -53,12 +105,12 @@ def _copy_default(default):
     return copy.deepcopy(default)
 
 
-def _lock_for(path: Path) -> threading.RLock:
+def _lock_for(path: Path) -> _ManagedLock:
     key = os.path.normcase(os.path.abspath(path))
     with _locks_guard:
         lock = _path_locks.get(key)
         if lock is None:
-            lock = threading.RLock()
+            lock = _ManagedLock()
             _path_locks[key] = lock
         return lock
 
@@ -147,7 +199,7 @@ def _atomic_replace(src: Path, dst: Path) -> None:
             time.sleep(0.02 * (attempt + 1))
 
 
-def _atomic_write_bytes(path: Path, data: bytes) -> None:
+def _atomic_write_bytes(path: Path, data: bytes, *, fsync: bool = True) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_file_str = tempfile.mkstemp(
@@ -159,8 +211,9 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
+            if fsync:
+                f.flush()
+                os.fsync(f.fileno())
         _atomic_replace(temp_path, path)
     except Exception:
         try:
@@ -192,17 +245,19 @@ def read_json_file(path: Path, default):
             raise JsonFileCorruptionError(path) from error
 
 
-def write_json_file(path: Path, data) -> None:
+def write_json_file(path: Path, data, *, fsync: bool = True) -> None:
     path = Path(path)
     payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
     with _account_write(path), _lock_for(path):
-        _atomic_write_bytes(path, payload)
+        _atomic_write_bytes(path, payload, fsync=fsync)
+        _notify_file_mutated(path, data=data)
 
 
-def write_bytes_file(path: Path, data: bytes) -> None:
+def write_bytes_file(path: Path, data: bytes, *, fsync: bool = True) -> None:
     path = Path(path)
     with _account_write(path), _lock_for(path):
-        _atomic_write_bytes(path, data)
+        _atomic_write_bytes(path, data, fsync=fsync)
+        _notify_file_mutated(path)
 
 
 def load_or_create_bytes(path: Path, create_value):

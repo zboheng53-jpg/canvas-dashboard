@@ -13,10 +13,44 @@ from user_paths import DATA_DIR
 logger = logging.getLogger(__name__)
 HTTP_SYNC_MAX_WORKERS = settings.HTTP_SYNC_MAX_WORKERS
 HTTP_SYNC_MAX_JOBS = settings.HTTP_SYNC_MAX_JOBS
+SNAPSHOT_PERSIST_INTERVAL_SECONDS = 5.0
 _executor = ThreadPoolExecutor(max_workers=HTTP_SYNC_MAX_WORKERS, thread_name_prefix="http-sync")
 _lock = threading.Lock()
 _active_jobs = {}
 _platforms = {}
+_snapshot_lock = threading.Lock()
+_latest_snapshot = None
+_last_persist_at = 0.0
+_pending_persist = None
+_snapshot_event = threading.Event()
+_snapshot_thread = None
+
+
+def _snapshot_writer_loop():
+    while True:
+        _snapshot_event.wait()
+        _snapshot_event.clear()
+        with _snapshot_lock:
+            item = _pending_persist
+            globals()["_pending_persist"] = None
+        if item is None:
+            continue
+        target_path, payload = item
+        try:
+            write_json_file(target_path, payload, fsync=False)
+        except OSError:
+            logger.warning("Could not save HTTP queue metrics")
+
+
+def _ensure_snapshot_writer():
+    global _snapshot_thread
+    if _snapshot_thread is None or not _snapshot_thread.is_alive():
+        _snapshot_thread = threading.Thread(
+            target=_snapshot_writer_loop,
+            name="http-sync-snapshot",
+            daemon=True,
+        )
+        _snapshot_thread.start()
 
 
 def get_account_identity(username):
@@ -48,12 +82,35 @@ def snapshot():
         }
 
 
-def _record_snapshot():
-    # The independent monitor can inspect this without importing a Web executor.
-    try:
-        write_json_file(DATA_DIR / "runtime_sync_snapshot.json", {"at": time.time(), **snapshot()})
-    except OSError:
-        logger.warning("Could not save HTTP queue metrics")
+get_snapshot = snapshot
+
+
+def _record_snapshot(*, force: bool = False):
+    """Keep live snapshot in memory and throttle non-blocking disk persistence."""
+    global _latest_snapshot, _last_persist_at, _pending_persist
+    payload = {"at": time.time(), **snapshot()}
+    now = time.monotonic()
+    should_persist = False
+    with _snapshot_lock:
+        _latest_snapshot = payload
+        if force or (now - _last_persist_at) >= SNAPSHOT_PERSIST_INTERVAL_SECONDS:
+            _last_persist_at = now
+            should_persist = True
+            if not force:
+                _pending_persist = (DATA_DIR / "runtime_sync_snapshot.json", payload)
+                _ensure_snapshot_writer()
+    if force:
+        try:
+            write_json_file(DATA_DIR / "runtime_sync_snapshot.json", payload, fsync=False)
+        except OSError:
+            logger.warning("Could not save HTTP queue metrics")
+    elif should_persist:
+        _snapshot_event.set()
+
+
+def flush_snapshot():
+    """Synchronously persist the latest sync snapshot without fsync."""
+    _record_snapshot(force=True)
 
 
 def submit_http_sync(username, platform, sync_fn, is_connected_fn=None, *,
