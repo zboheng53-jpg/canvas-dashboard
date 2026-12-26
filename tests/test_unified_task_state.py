@@ -364,6 +364,7 @@ def test_frontend_ignored_split_unsubmitted_warning_and_shanghai_tz_browser(live
     try:
         register_dashboard_user(page, live_app, "p2a")
         page.wait_for_selector(".dashboard-shell")
+        page.wait_for_function("() => typeof applyCanvasTodos === 'function' && typeof renderUnifiedList === 'function'")
 
         today_iso = datetime.now(SHANGHAI_TZ).date().isoformat()
         projected = build_platform_todos_response(
