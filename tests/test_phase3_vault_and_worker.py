@@ -1,0 +1,670 @@
+"""Phase 3 empirical verification: CredentialVault, PlatformAdapter retention,
+interactive_lane physical isolation, and >=200-concurrency AsyncSyncWorker.
+"""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta
+import json
+import math
+import threading
+import time
+from typing import Any
+
+from cryptography.fernet import Fernet, InvalidToken
+import httpx
+import pytest
+
+import app as dashboard_app
+import auth
+from credential_vault import (
+    AuthExpiredError,
+    CredentialRecord,
+    CredentialVault,
+    IncompleteSyncError,
+    KEY_VERSION_HKDF,
+    ReauthRequiredError,
+    UpstreamTransientError,
+    V2_PREFIX,
+    decrypt_payload,
+    derive_platform_fernet_key,
+    encrypt_payload,
+    get_master_key,
+)
+import db
+import http_sync
+from platforms.base import (
+    NormalizedPlatformItem,
+    PlatformAdapter,
+    PlatformCapabilities,
+    merge_platform_items_with_retention,
+)
+import remote_operations
+from sync_worker import (
+    AsyncSyncWorker,
+    PRIORITY_AGENT,
+    PRIORITY_INTERACTIVE,
+    PRIORITY_SILENT,
+    enqueue_sync_job,
+)
+from time_semantics import SHANGHAI_TZ
+
+
+def _create_db_user(data_dir, account_id: str, username: str | None = None, *, session_version: int = 1) -> str:
+    uname = username or account_id
+    with db.transaction(data_dir, immediate=True) as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO users
+                (account_id, username, password_hash, status, session_version, created_at, extra_json)
+            VALUES (?, ?, 'hash', 'active', ?, '2026-01-01T00:00:00Z', '{}')
+            """,
+            (account_id, uname, session_version),
+        )
+    return account_id
+
+
+# ===========================================================================
+# 1. CredentialVault: HKDF Isolation, Legacy Compat & Lazy Upgrade
+# ===========================================================================
+
+def test_hkdf_account_and_platform_isolation_and_legacy_lazy_upgrade(tmp_path):
+    _create_db_user(tmp_path, "acc-alice", "alice")
+    _create_db_user(tmp_path, "acc-bob", "bob")
+
+    mkm = get_master_key(tmp_path)
+    key_a_hk = derive_platform_fernet_key(mkm, "acc-alice", "haoke")
+    key_b_hk = derive_platform_fernet_key(mkm, "acc-bob", "haoke")
+    key_a_ktp = derive_platform_fernet_key(mkm, "acc-alice", "ketangpai")
+    assert len({key_a_hk, key_b_hk, key_a_ktp}) == 3
+
+    ct_alice = encrypt_payload("acc-alice", "haoke", {"password": "s3cr3t-alice"}, data_dir=tmp_path)
+    assert ct_alice.startswith(V2_PREFIX)
+
+    # Same account + platform decrypts cleanly
+    plain, is_legacy = decrypt_payload("acc-alice", "haoke", ct_alice, data_dir=tmp_path)
+    assert plain == {"password": "s3cr3t-alice"}
+    assert is_legacy is False
+
+    # Cross-account or cross-platform decryption MUST fail
+    with pytest.raises(InvalidToken):
+        decrypt_payload("acc-bob", "haoke", ct_alice, data_dir=tmp_path)
+    with pytest.raises(InvalidToken):
+        decrypt_payload("acc-alice", "ketangpai", ct_alice, data_dir=tmp_path)
+
+    # Legacy global Fernet ciphertext backward compatibility + lazy upgrade
+    legacy_secret_ct = Fernet(mkm).encrypt(json.dumps({"phone": "13800138000", "pwd": "old"}).encode()).decode("ascii")
+    legacy_session_ct = Fernet(mkm).encrypt(b"raw-legacy-token").decode("ascii")
+    repo = db.PlatformRepo(tmp_path)
+    repo.upsert_credentials(
+        "acc-alice",
+        "zhixuemeng",
+        secret_payload_enc=legacy_secret_ct,
+        session_payload_enc=legacy_session_ct,
+        auto_renew=True,
+        key_version=1,
+        bump_revision=True,
+    )
+    repo.upsert_sync_status("acc-alice", "zhixuemeng", {"connection_state": "connected"})
+    before_row = repo.get_credentials("acc-alice", "zhixuemeng")
+    assert before_row["key_version"] == 1
+    assert not before_row["secret_payload_enc"].startswith(V2_PREFIX)
+    rev_before = before_row["connection_revision"]
+
+    vault = CredentialVault(tmp_path)
+    rec = vault.get("acc-alice", "zhixuemeng", lazy_upgrade=True)
+    assert rec.secret_payload == {"phone": "13800138000", "pwd": "old"}
+    assert rec.session_payload == {"value": "raw-legacy-token"}
+    assert rec.auto_renew is True
+    assert rec.key_version == KEY_VERSION_HKDF
+    assert rec.connection_revision == rev_before  # lazy upgrade must NOT bump revision
+    assert rec.connection_state == "connected"
+
+    # Stored row is now upgraded to HKDF v2 ciphertext
+    after_row = repo.get_credentials("acc-alice", "zhixuemeng")
+    assert after_row["key_version"] == KEY_VERSION_HKDF
+    assert after_row["secret_payload_enc"].startswith(V2_PREFIX)
+    assert after_row["session_payload_enc"].startswith(V2_PREFIX)
+
+    # Disconnect bumps revision and clears secrets
+    disc = vault.disconnect("acc-alice", "zhixuemeng")
+    assert disc.connection_state == "disconnected"
+    assert disc.connection_revision == rev_before + 1
+    assert disc.secret_payload is None
+    assert disc.session_payload is None
+    assert disc.auto_renew is False
+
+
+# ===========================================================================
+# 2. run_with_reauth: Transparent Auto-Renew & needs_reauth Transitions
+# ===========================================================================
+
+def test_run_with_reauth_auto_renews_once_and_transitions_to_needs_reauth(tmp_path):
+    _create_db_user(tmp_path, "acc-1", "u1")
+    vault = CredentialVault(tmp_path)
+
+    # Case A: auto_renew=True + secret_payload -> renew once & retry succeeds
+    vault.save_credentials(
+        "acc-1",
+        "ketangpai",
+        secret_payload={"account": "stu", "password": "pw"},
+        session_payload={"token": "expired-tok"},
+        auto_renew=True,
+        connection_state="connected",
+    )
+    attempts = []
+    renew_calls = []
+
+    def op(rec: CredentialRecord):
+        attempts.append(rec.session_payload["token"])
+        if rec.session_payload["token"] == "expired-tok":
+            raise AuthExpiredError("token expired")
+        return {"items": [1, 2, 3]}
+
+    def renew(secret: dict[str, Any], _rec: CredentialRecord):
+        renew_calls.append(secret["account"])
+        return {"token": "fresh-tok"}
+
+    res = vault.run_with_reauth("acc-1", "ketangpai", op, renew_fn=renew)
+    assert res == {"items": [1, 2, 3]}
+    assert attempts == ["expired-tok", "fresh-tok"]
+    assert renew_calls == ["stu"]
+    updated = vault.get("acc-1", "ketangpai")
+    assert updated.session_payload == {"token": "fresh-tok"}
+    assert updated.connection_state == "connected"
+
+    # Case B: auto_renew=False -> immediately marks needs_reauth & raises ReauthRequiredError
+    vault.save_credentials(
+        "acc-1",
+        "haoke",
+        secret_payload={"account": "stu", "password": "pw"},
+        session_payload={"token": "bad-tok"},
+        auto_renew=False,
+        connection_state="connected",
+    )
+    with pytest.raises(ReauthRequiredError):
+        vault.run_with_reauth(
+            "acc-1",
+            "haoke",
+            lambda _rec: (_ for _ in ()).throw(AuthExpiredError("401")),
+            renew_fn=renew,
+        )
+    hk_rec = vault.get("acc-1", "haoke")
+    assert hk_rec.connection_state == "needs_reauth"
+    reauth_list = vault.list_reauth_platforms("acc-1")
+    assert [p["platform"] for p in reauth_list] == ["haoke"]
+
+    # Case C: UpstreamTransientError & IncompleteSyncError must NOT flip state to needs_reauth
+    with pytest.raises(UpstreamTransientError):
+        vault.run_with_reauth(
+            "acc-1",
+            "ketangpai",
+            lambda _rec: (_ for _ in ()).throw(UpstreamTransientError("503")),
+            renew_fn=renew,
+        )
+    assert vault.get("acc-1", "ketangpai").connection_state == "connected"
+
+    with pytest.raises(IncompleteSyncError):
+        vault.run_with_reauth(
+            "acc-1",
+            "ketangpai",
+            lambda _rec: (_ for _ in ()).throw(IncompleteSyncError("partial")),
+            renew_fn=renew,
+        )
+    assert vault.get("acc-1", "ketangpai").connection_state == "connected"
+
+
+# ===========================================================================
+# 3. 30-Day Unfinished Overdue Retention Merge
+# ===========================================================================
+
+def test_merge_platform_items_with_30_day_retention():
+    now_sh = datetime(2026, 11, 20, 12, 0, 0, tzinfo=SHANGHAI_TZ)
+
+    existing = [
+        # Still present upstream -> kept, retained_after_upstream_drop=False
+        NormalizedPlatformItem(
+            id="item-present",
+            platform="haoke",
+            title="HW Active",
+            remote_status="pending",
+            due_ts="2026-11-25T23:59:00+08:00",
+            first_seen_at="2026-11-01T00:00:00Z",
+            missing_streak=2,
+            retained_after_upstream_drop=True,
+        ),
+        # Disappeared, unfinished, overdue 10 days (<=30d) -> RETAINED
+        NormalizedPlatformItem(
+            id="item-retain-10d",
+            platform="haoke",
+            title="HW Overdue 10d",
+            remote_status="pending",
+            due_ts="2026-11-10",
+            due_date_only=True,
+            missing_streak=1,
+        ),
+        # Disappeared, unfinished, overdue 31 days (>30d) -> PRUNED
+        NormalizedPlatformItem(
+            id="item-expired-31d",
+            platform="haoke",
+            title="HW Overdue 31d",
+            remote_status="pending",
+            due_ts="2026-10-19",
+            due_date_only=True,
+        ),
+        # Disappeared, locally completed -> PRUNED
+        NormalizedPlatformItem(
+            id="item-local-done",
+            platform="haoke",
+            title="HW Done Locally",
+            remote_status="pending",
+            due_ts="2026-11-15",
+            due_date_only=True,
+        ),
+        # Disappeared, locally ignored -> PRUNED
+        NormalizedPlatformItem(
+            id="item-ignored",
+            platform="haoke",
+            title="HW Ignored",
+            remote_status="pending",
+            due_ts="2026-11-15",
+            due_date_only=True,
+        ),
+        # Disappeared, upstream submitted + no local reopen -> PRUNED
+        NormalizedPlatformItem(
+            id="item-remote-submitted",
+            platform="haoke",
+            title="HW Submitted Upstream",
+            remote_status="submitted",
+            due_ts="2026-11-15",
+            due_date_only=True,
+        ),
+        # Disappeared, upstream submitted BUT locally reopened, within 30d -> RETAINED
+        NormalizedPlatformItem(
+            id="item-reopened",
+            platform="haoke",
+            title="HW Reopened",
+            remote_status="submitted",
+            due_ts="2026-11-12",
+            due_date_only=True,
+        ),
+    ]
+
+    incoming = [
+        NormalizedPlatformItem(
+            id="item-present",
+            platform="haoke",
+            title="HW Active Updated",
+            item_type="测验",
+            remote_status="pending",
+            due_ts="2026-11-26T00:00:00+08:00",  # midnight -> normalized to prev day 23:59
+        ),
+        NormalizedPlatformItem(
+            id="item-brand-new",
+            platform="haoke",
+            title="New Notice",
+            item_type="通知",
+            remote_status="unknown",
+            due_ts="2026-11-22",
+            due_date_only=True,
+        ),
+    ]
+
+    local_states = {
+        "item-local-done": {"local_completion": "completed", "ignored": False},
+        "item-ignored": {"local_completion": "none", "ignored": True},
+        "item-reopened": {"local_completion": "reopened", "ignored": False},
+    }
+
+    merged = merge_platform_items_with_retention(
+        existing,
+        incoming,
+        local_states,
+        now_sh,
+        retention_days=30,
+    )
+    by_id = {it["id"]: it for it in merged}
+
+    assert set(by_id.keys()) == {"item-present", "item-brand-new", "item-retain-10d", "item-reopened"}
+
+    # Present item reset retention flags & preserved first_seen_at & normalized midnight
+    assert by_id["item-present"]["retained_after_upstream_drop"] is False
+    assert by_id["item-present"]["missing_streak"] == 0
+    assert by_id["item-present"]["first_seen_at"] == "2026-11-01T00:00:00Z"
+    assert by_id["item-present"]["item_type"] == "quiz"
+    assert by_id["item-present"]["due_str"] == "2026-11-25 23:59"
+
+    # Brand new item normalized type & date-only
+    assert by_id["item-brand-new"]["item_type"] == "notice"
+    assert by_id["item-brand-new"]["due_date_only"] is True
+    assert by_id["item-brand-new"]["due_effective_ts"].endswith("23:59:59+08:00")
+
+    # Retained items marked properly
+    assert by_id["item-retain-10d"]["retained_after_upstream_drop"] is True
+    assert by_id["item-retain-10d"]["missing_streak"] == 2
+    assert by_id["item-reopened"]["retained_after_upstream_drop"] is True
+    assert by_id["item-reopened"]["missing_streak"] == 1
+
+
+# ===========================================================================
+# 4. Interactive Lane Physical Isolation vs Saturated 6-Thread http_sync Pool
+# ===========================================================================
+
+def test_interactive_lane_isolated_when_http_sync_saturated(isolated_data, monkeypatch):
+    """When all 6 http_sync threads are 100% blocked, interactive login/SMS
+    operations must complete with p95 < 50ms and 0 HTTP 429s."""
+    monkeypatch.setitem(dashboard_app.app.config, "TESTING", True)
+    monkeypatch.setattr(remote_operations, "_tasks", {})
+
+    # Register 6 background users + 20 interactive users
+    for i in range(6):
+        auth.register(f"bguser{i}", "password123")
+    interactive_users = [f"iuser{i}" for i in range(20)]
+    for u in interactive_users:
+        auth.register(u, "password123")
+
+    # Fast mock for interactive login handler
+    monkeypatch.setattr(
+        dashboard_app,
+        "ktp_password_login",
+        lambda username, account, password: {"ok": True, "user": username},
+    )
+
+    all_blocked_started = threading.Barrier(7, timeout=5.0)
+    release_bg = threading.Event()
+    bg_finished = threading.Barrier(7, timeout=5.0)
+
+    def blocking_sync():
+        try:
+            all_blocked_started.wait(timeout=5.0)
+        except threading.BrokenBarrierError:
+            pass
+        release_bg.wait(timeout=10.0)
+        return {"ok": True}
+
+    try:
+        # Saturate all 6 http_sync worker threads
+        for i in range(6):
+            accepted = http_sync.submit_http_sync(
+                f"bguser{i}",
+                "canvas",
+                blocking_sync,
+                on_finished=lambda: bg_finished.wait(timeout=5.0),
+            )
+            assert accepted is True
+
+        all_blocked_started.wait(timeout=5.0)
+        snap = http_sync.snapshot()
+        assert snap["running"] == http_sync.HTTP_SYNC_MAX_WORKERS
+
+        # While http_sync is 100% saturated, run 20 interactive login operations
+        latencies_ms: list[float] = []
+        status_codes: list[int] = []
+        for u in interactive_users:
+            client = dashboard_app.app.test_client()
+            with client.session_transaction() as sess:
+                sess["username"] = u
+                sess["_csrf_token"] = "test-csrf"
+
+            t0 = time.perf_counter()
+            resp = client.post(
+                "/api/ketangpai/login-password",
+                json={"account": u, "password": "pw"},
+                headers={"X-CSRF-Token": "test-csrf"},
+            )
+            status_codes.append(resp.status_code)
+            assert resp.status_code == 202, f"Expected 202, got {resp.status_code}: {resp.get_json()}"
+            status_url = resp.get_json()["status_url"]
+
+            deadline = time.perf_counter() + 2.0
+            final = None
+            while time.perf_counter() < deadline:
+                poll = client.get(status_url)
+                assert poll.status_code == 200
+                body = poll.get_json()
+                if body["state"] == "done":
+                    final = body
+                    break
+                time.sleep(0.001)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            latencies_ms.append(elapsed_ms)
+
+            assert final is not None
+            assert final["result_status"] == 200
+            assert final["result"]["ok"] is True
+
+        # Verify 0 HTTP 429s and p95 < 50ms while http_sync remained 100% blocked
+        assert 429 not in status_codes
+        assert http_sync.snapshot()["running"] == http_sync.HTTP_SYNC_MAX_WORKERS
+        sorted_lat = sorted(latencies_ms)
+        p95 = sorted_lat[min(len(sorted_lat) - 1, math.ceil(0.95 * len(sorted_lat)) - 1)]
+        assert p95 < 50.0, f"Interactive lane p95={p95:.2f}ms exceeded 50ms budget (all={sorted_lat})"
+    finally:
+        release_bg.set()
+        try:
+            bg_finished.wait(timeout=5.0)
+        except threading.BrokenBarrierError:
+            pass
+
+
+# ===========================================================================
+# 5. AsyncSyncWorker: Priority Queue, Guard, Fail-Closed & >=200 Concurrency
+# ===========================================================================
+
+class _SyntheticAdapter:
+    """Synthetic async PlatformAdapter using httpx.AsyncClient + course_semaphore."""
+
+    def __init__(
+        self,
+        platform: str,
+        *,
+        courses: int = 3,
+        on_fetch_hook=None,
+        capabilities: PlatformCapabilities | None = None,
+    ):
+        self.platform = platform
+        self.courses = courses
+        self.on_fetch_hook = on_fetch_hook
+        self.capabilities = capabilities or PlatformCapabilities(
+            supports_auto_renew=True,
+            supports_async_http=True,
+            max_course_concurrency=4,
+        )
+        self.per_account_in_flight: dict[str, int] = {}
+        self.per_account_peak: dict[str, int] = {}
+
+    async def fetch_items(
+        self,
+        credential: CredentialRecord,
+        *,
+        http_client: Any = None,
+        course_semaphore: asyncio.Semaphore | None = None,
+        now: datetime | None = None,
+    ) -> list[NormalizedPlatformItem]:
+        if self.on_fetch_hook is not None:
+            res = self.on_fetch_hook(credential)
+            if asyncio.iscoroutine(res):
+                await res
+
+        sem = course_semaphore or asyncio.Semaphore(4)
+
+        async def _fetch_course(idx: int) -> NormalizedPlatformItem:
+            async with sem:
+                cur = self.per_account_in_flight.get(credential.account_id, 0) + 1
+                self.per_account_in_flight[credential.account_id] = cur
+                if cur > self.per_account_peak.get(credential.account_id, 0):
+                    self.per_account_peak[credential.account_id] = cur
+                try:
+                    resp = await http_client.get(
+                        f"https://mock.local/{self.platform}/{credential.account_id}/course/{idx}"
+                    )
+                    data = resp.json()
+                    return NormalizedPlatformItem(
+                        id=f"{self.platform}:{credential.account_id}:c{idx}",
+                        platform=self.platform,
+                        title=data["title"],
+                        course=f"Course {idx}",
+                        item_type="assignment",
+                        remote_status="pending",
+                        due_ts="2026-12-30",
+                        due_date_only=True,
+                    )
+                finally:
+                    self.per_account_in_flight[credential.account_id] -= 1
+
+        return list(await asyncio.gather(*(_fetch_course(i) for i in range(self.courses))))
+
+    async def renew_session(
+        self,
+        secret_payload: dict[str, Any],
+        *,
+        http_client: Any = None,
+    ) -> dict[str, Any]:
+        return {"token": f"renewed-{secret_payload.get('user', 'ok')}"}
+
+
+def test_sync_worker_priority_queue_silent_skip_and_writeback_guard(tmp_path):
+    _create_db_user(tmp_path, "acc-p0", "p0")
+    _create_db_user(tmp_path, "acc-p1", "p1")
+    _create_db_user(tmp_path, "acc-silent", "silent")
+    _create_db_user(tmp_path, "acc-guard", "guard")
+
+    vault = CredentialVault(tmp_path)
+    for acc in ("acc-p0", "acc-p1", "acc-silent", "acc-guard"):
+        vault.save_credentials(
+            acc,
+            "haoke",
+            session_payload={"token": "ok"},
+            connection_state="connected",
+        )
+
+    # Silent user without on_demand -> NOT enqueued
+    assert enqueue_sync_job("acc-silent", "haoke", priority=PRIORITY_SILENT, user_tier="silent", data_dir=tmp_path) is None
+    # Silent user WITH on_demand=True -> promoted to P0
+    promoted = enqueue_sync_job(
+        "acc-silent", "haoke", priority=PRIORITY_SILENT, user_tier="silent", on_demand=True, data_dir=tmp_path
+    )
+    assert promoted is not None and promoted["priority"] == PRIORITY_INTERACTIVE
+
+    # Enqueue P1 first, then P0 -> P0 must be claimed before P1
+    j_p1 = enqueue_sync_job("acc-p1", "haoke", priority=PRIORITY_AGENT, user_tier="agent", data_dir=tmp_path)
+    j_p0 = enqueue_sync_job("acc-p0", "haoke", priority=PRIORITY_INTERACTIVE, user_tier="agent", data_dir=tmp_path)
+    assert j_p1 is not None and j_p0 is not None
+
+    repo = db.SyncJobRepo(tmp_path)
+    pending = repo.list_pending()
+    priorities = [j["priority"] for j in pending]
+    assert priorities == sorted(priorities)
+    assert pending[0]["priority"] == PRIORITY_INTERACTIVE
+    assert pending[-1]["account_id"] == "acc-p1"
+
+    # Seed existing cache for acc-guard so we can verify writeback guard preserves it
+    prepo = db.PlatformRepo(tmp_path)
+    prepo.upsert_items("acc-guard", "haoke", [{"id": "old-keep", "title": "Must Keep"}])
+
+    # Mid-flight connection_revision change aborts writeback
+    def mutate_revision_mid_flight(cred: CredentialRecord):
+        if cred.account_id == "acc-guard":
+            vault.save_credentials(
+                "acc-guard",
+                "haoke",
+                session_payload={"token": "rotated"},
+                connection_state="connected",
+                bump_revision=True,
+            )
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"title": "Fresh Title"})
+
+    transport = httpx.MockTransport(_handler)
+    adapter = _SyntheticAdapter("haoke", courses=10, on_fetch_hook=mutate_revision_mid_flight)
+    assert isinstance(adapter, PlatformAdapter)
+
+    enqueue_sync_job("acc-guard", "haoke", priority=PRIORITY_INTERACTIVE, data_dir=tmp_path)
+
+    async def _run():
+        async with AsyncSyncWorker(
+            data_dir=tmp_path,
+            global_concurrency=24,
+            per_account_course_concurrency=4,
+            adapters={"haoke": adapter},
+            http_transport=transport,
+        ) as worker:
+            results = await worker.drain(batch_size=10)
+            return results, worker.stats
+
+    results, stats = asyncio.run(_run())
+    by_acc = {r.account_id: r for r in results}
+
+    # Guarded account aborted writeback & preserved old item
+    assert by_acc["acc-guard"].status == "cancelled"
+    assert by_acc["acc-guard"].error_code == "writeback_guard_mismatch"
+    assert stats.guard_aborts == 1
+    guard_items = prepo.list_items("acc-guard", "haoke")
+    assert [it["id"] for it in guard_items] == ["old-keep"]
+
+    # Other accounts succeeded & respected per-account course semaphore <= 4
+    assert by_acc["acc-p0"].status == "succeeded"
+    assert by_acc["acc-p1"].status == "succeeded"
+    assert adapter.per_account_peak["acc-p0"] <= 4
+
+
+def test_sync_worker_200_plus_concurrent_synthetic_async_sync(tmp_path):
+    """Benchmark >=200 concurrent synthetic async sync jobs via httpx.MockTransport."""
+    num_accounts = 60
+    platforms = ("canvas", "haoke", "zhixuemeng", "ketangpai")
+    total_jobs = num_accounts * len(platforms)  # 240 jobs >= 200
+
+    vault = CredentialVault(tmp_path)
+    for i in range(num_accounts):
+        acc = f"bench-acc-{i:03d}"
+        _create_db_user(tmp_path, acc)
+        for plat in platforms:
+            vault.save_credentials(
+                acc,
+                plat,
+                session_payload={"token": f"tok-{i}-{plat}"},
+                connection_state="connected",
+            )
+            enqueue_sync_job(acc, plat, priority=PRIORITY_AGENT, data_dir=tmp_path)
+
+    in_flight_http = {"cur": 0, "peak": 0}
+
+    async def _mock_handler(request: httpx.Request) -> httpx.Response:
+        in_flight_http["cur"] += 1
+        if in_flight_http["cur"] > in_flight_http["peak"]:
+            in_flight_http["peak"] = in_flight_http["cur"]
+        try:
+            await asyncio.sleep(0.03)
+            return httpx.Response(200, json={"title": f"Task for {request.url.path}"})
+        finally:
+            in_flight_http["cur"] -= 1
+
+    transport = httpx.MockTransport(_mock_handler)
+    adapters = {plat: _SyntheticAdapter(plat, courses=2) for plat in platforms}
+
+    async def _run_bench():
+        t0 = time.perf_counter()
+        async with AsyncSyncWorker(
+            data_dir=tmp_path,
+            global_concurrency=240,
+            per_account_course_concurrency=4,
+            adapters=adapters,
+            http_transport=transport,
+        ) as worker:
+            results = await worker.run_once(batch_size=total_jobs)
+            elapsed = time.perf_counter() - t0
+            return results, worker.stats, elapsed
+
+    results, stats, elapsed = asyncio.run(_run_bench())
+
+    assert len(results) == total_jobs
+    assert all(r.status == "succeeded" for r in results)
+    assert stats.succeeded == total_jobs
+    assert stats.failed == 0
+    assert stats.cancelled == 0
+    assert stats.peak_concurrency >= 200
+    assert stats.total_items_synced == total_jobs * 2
+    assert in_flight_http["peak"] >= 200
+    # 240 concurrent 30ms requests should complete well under 10s (typically <1.5s)
+    assert elapsed < 10.0
