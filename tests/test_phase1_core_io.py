@@ -44,16 +44,16 @@ def test_auth_users_cache_reads_disk_at_most_once_and_invalidates_on_mutations(i
 
     users_file = isolated_data / "users.json"
     read_calls = 0
-    original_read_text = Path.read_text
+    original_read_json = storage.read_json_file
 
-    def counting_read_text(self, *args, **kwargs):
+    def counting_read_json(path, default):
         nonlocal read_calls
-        if os.path.normcase(os.path.abspath(self)) == os.path.normcase(os.path.abspath(users_file)):
+        if os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(users_file)):
             read_calls += 1
-        return original_read_text(self, *args, **kwargs)
+        return original_read_json(path, default)
 
     auth.invalidate_users_cache()
-    monkeypatch.setattr(Path, "read_text", counting_read_text)
+    monkeypatch.setattr(auth, "read_json_file", counting_read_json)
 
     # First lookup reads from disk once; subsequent 50 lookups hit mtime/size cache.
     for _ in range(50):
@@ -106,14 +106,14 @@ def test_request_g_cache_avoids_repeated_users_reads_and_respects_revocation(iso
     users_file = isolated_data / "users.json"
     read_calls = 0
     stat_calls = 0
-    original_read_text = Path.read_text
+    original_read_json = storage.read_json_file
     original_stat = os.stat
 
-    def counting_read_text(self, *args, **kwargs):
+    def counting_read_json(path, default):
         nonlocal read_calls
-        if os.path.normcase(os.path.abspath(self)) == os.path.normcase(os.path.abspath(users_file)):
+        if os.path.normcase(os.path.abspath(path)) == os.path.normcase(os.path.abspath(users_file)):
             read_calls += 1
-        return original_read_text(self, *args, **kwargs)
+        return original_read_json(path, default)
 
     def counting_stat(path, *args, **kwargs):
         nonlocal stat_calls
@@ -125,7 +125,7 @@ def test_request_g_cache_avoids_repeated_users_reads_and_respects_revocation(iso
         return original_stat(path, *args, **kwargs)
 
     auth.invalidate_users_cache()
-    monkeypatch.setattr(Path, "read_text", counting_read_text)
+    monkeypatch.setattr(auth, "read_json_file", counting_read_json)
     monkeypatch.setattr(os, "stat", counting_stat)
 
     with dashboard.app.test_request_context("/api/projects"):
@@ -135,7 +135,7 @@ def test_request_g_cache_avoids_repeated_users_reads_and_respects_revocation(iso
                 assert storage.read_json_file(user_folder / f"item_{i}.json", {}) == {"idx": i}
         # Cold cache: at most 1 disk read of users.json across all 10 read_json_file calls (20 checks).
         assert read_calls == 1
-        assert stat_calls <= 2
+        assert stat_calls <= 1
 
     # Warm cache on a second request: 0 disk reads and exactly 1 stat for the whole request.
     read_calls = 0
@@ -145,6 +145,13 @@ def test_request_g_cache_avoids_repeated_users_reads_and_respects_revocation(iso
         with auth.identity_scope("alice", identity):
             for i in range(10):
                 assert storage.read_json_file(user_folder / f"item_{i}.json", {}) == {"idx": i}
+            # 2,000 hot-path check_storage_identity calls must stay well under 20ms.
+            t0 = time.perf_counter()
+            target_path = user_folder / "item_0.json"
+            for _ in range(2000):
+                auth.check_storage_identity(target_path)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            assert elapsed_ms < 20.0, f"2000 check_storage_identity calls took {elapsed_ms:.2f}ms"
         assert read_calls == 0
         assert stat_calls == 1
 

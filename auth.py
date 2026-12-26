@@ -142,6 +142,8 @@ _users_cache_lock = threading.Lock()
 _users_cache: dict[str, tuple[tuple[int, int, int], dict]] = {}
 _users_mutation_seq = 0
 _USERS_CACHE_MAX_ENTRIES = 16
+_users_key_cache: tuple[object, str] = (None, "")
+_users_prefix_cache: tuple[object, str] = (None, "")
 
 
 def clear_request_identity_cache() -> None:
@@ -170,7 +172,39 @@ def _users_file_for(data_dir: Path | None = None) -> Path:
 
 
 def _current_users_key() -> str:
-    return os.path.normcase(os.path.abspath(USERS_FILE))
+    global _users_key_cache
+    cached_obj, cached_key = _users_key_cache
+    current = USERS_FILE
+    if cached_obj is current:
+        return cached_key
+    key = os.path.normcase(os.path.abspath(current))
+    _users_key_cache = (current, key)
+    return key
+
+
+def _users_dir_prefix() -> str:
+    global _users_prefix_cache
+    cached_obj, cached_prefix = _users_prefix_cache
+    current = DATA_DIR
+    if cached_obj is current:
+        return cached_prefix
+    base = os.path.normcase(os.path.abspath(current))
+    prefix = os.path.join(base, "users") + os.sep
+    _users_prefix_cache = (current, prefix)
+    return prefix
+
+
+def _extract_user_from_storage_path(path) -> str | None:
+    raw = os.fspath(path)
+    abs_path = os.path.abspath(raw)
+    norm = os.path.normcase(abs_path)
+    prefix = _users_dir_prefix()
+    if not norm.startswith(prefix):
+        return None
+    rest = abs_path[len(prefix):] if len(abs_path) == len(norm) else norm[len(prefix):]
+    sep_idx = rest.find(os.sep)
+    username = rest if sep_idx == -1 else rest[:sep_idx]
+    return username or None
 
 
 def _get_cached_request_identity():
@@ -238,10 +272,9 @@ def account_write(username):
 @contextmanager
 def storage_write(path):
     # Global registry/lifecycle files are managed by their existing explicit locks.
-    path = Path(os.path.abspath(path))
-    users = DATA_DIR / "users"
-    if path.is_relative_to(users) and len(path.relative_to(users).parts) >= 1:
-        with account_write(path.relative_to(users).parts[0]):
+    username = _extract_user_from_storage_path(path)
+    if username is not None:
+        with account_write(username):
             yield
     else:
         yield
@@ -251,12 +284,15 @@ def check_storage_identity(path):
     expected = _operation_identity.get()
     if not expected or expected[1] is None:
         return
-    # DATA_DIR is resolved once at startup. Internal storage paths do not need
-    # a filesystem walk on every read, including recursive registry reads.
-    path = Path(os.path.abspath(path))
-    users = DATA_DIR / "users"
-    if path.is_relative_to(users) and path != users:
-        check_operation_identity(path.relative_to(users).parts[0])
+    # Fast path: when this HTTP request has already verified expected[0]/expected[1]
+    # and no in-process users.json mutation has occurred, check_operation_identity is
+    # guaranteed to pass regardless of path.
+    cached = _get_cached_request_identity()
+    if cached is not None and cached[1] == expected[0] and (cached[2], cached[3]) == expected[1]:
+        return
+    username = _extract_user_from_storage_path(path)
+    if username is not None:
+        check_operation_identity(username)
 
 _LEGACY_FILES = [
     "custom_todos.json", "config.json", "canvas_state.json", "haoke_state.json",

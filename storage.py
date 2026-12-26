@@ -105,8 +105,15 @@ def _copy_default(default):
     return copy.deepcopy(default)
 
 
+def _lock_key(path) -> str:
+    raw = os.fspath(path)
+    if os.path.isabs(raw) and ".." not in raw and "/./" not in raw and "\\.\\" not in raw:
+        return os.path.normcase(raw)
+    return os.path.normcase(os.path.abspath(raw))
+
+
 def _lock_for(path: Path) -> _ManagedLock:
-    key = os.path.normcase(os.path.abspath(path))
+    key = _lock_key(path)
     with _locks_guard:
         lock = _path_locks.get(key)
         if lock is None:
@@ -226,13 +233,17 @@ def _atomic_write_bytes(path: Path, data: bytes, *, fsync: bool = True) -> None:
 
 def read_json_file(path: Path, default):
     import auth
-    path = Path(path)
+    if not isinstance(path, Path):
+        path = Path(path)
     auth.check_storage_identity(path)
-    if not path.exists():
-        return _copy_default(default)
     with _lock_for(path):
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            with open(path, "rb") as f:
+                raw = f.read()
+        except FileNotFoundError:
+            return _copy_default(default)
+        try:
+            data = json.loads(raw)
             auth.check_storage_identity(path)
             return data
         except (json.JSONDecodeError, UnicodeDecodeError) as error:
