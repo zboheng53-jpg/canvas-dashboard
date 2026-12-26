@@ -1,0 +1,32 @@
+[Unit]
+Description=Canvas Dashboard Unified Async Sync Worker
+After=network.target canvas-dashboard.service user@1000.service
+Wants=user@1000.service
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/canvas-dashboard/current
+EnvironmentFile=-/etc/canvas-dashboard/canvas-dashboard.env
+EnvironmentFile=-/home/ubuntu/canvas-dashboard/current/release.env
+Environment=CANVAS_DASHBOARD_ENV=production
+Environment=TONGJIOJ_VPN_PROXY_URL=http://127.0.0.1:18080
+Environment=ZHIHUISHU_CHROMIUM_EXECUTABLE=/usr/bin/google-chrome-stable
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+ExecStart=/home/ubuntu/canvas-dashboard/current/.venv/bin/python sync_worker.py
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=canvas-sync-worker
+UMask=0077
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

@@ -41,6 +41,7 @@
       let stalePlatforms = [];
       let bootTjojToken = null;
       window.__bootstrapInFlight = true;
+      window.__bootstrapDone = false;
       if (typeof tongjiojPending !== 'undefined' && tongjiojPending === null) {
         bootTjojToken = { courseId: '', promise: null, force: false, bootstrap: true };
         tongjiojPending = bootTjojToken;
@@ -117,6 +118,10 @@
           }
         }
 
+        if (typeof applyReauthPlatforms === 'function') {
+          applyReauthPlatforms(data.reauth_platforms);
+        }
+
         if (typeof markSessionActivityRefreshed === 'function') {
           markSessionActivityRefreshed();
         }
@@ -134,6 +139,7 @@
         console.warn('Bootstrap load failed, falling back to individual requests:', err);
       } finally {
         window.__bootstrapInFlight = false;
+        window.__bootstrapDone = true;
         if (bootTjojToken && typeof tongjiojPending !== 'undefined' && tongjiojPending === bootTjojToken) {
           tongjiojPending = null;
         }
