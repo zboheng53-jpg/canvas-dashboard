@@ -1,20 +1,29 @@
 """Playwright operations for the Zhihuishu background worker."""
 import argparse
+import json
+import logging
 import os
 import socket
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import parse_qs, urlparse, urlunparse
+
+import requests
+from cryptography.fernet import Fernet
 
 import zhihuishu_store
+from storage import load_or_create_bytes, read_json_file, write_json_file
+
+logger = logging.getLogger(__name__)
 
 LOGIN_URL = "https://passport.zhihuishu.com/login"
 KEEPALIVE_URL = "https://onlineweb.zhihuishu.com/onlinestuh5"
 ASSIGNMENTS_URL = "https://onlineweb.zhihuishu.com/onlinestuh5"
 SMART_COURSE_HOST = "ai-smart-course-student-pro.zhihuishu.com"
 TASK_LIST_URL_FRAGMENT = "kg-run-student.zhihuishu.com/student/gateway/t/task/taskList"
+TASK_LIST_API_URL = f"https://{TASK_LIST_URL_FRAGMENT}"
 SMART_COURSE_LINK_SELECTOR = (
     f'a[href*="{SMART_COURSE_HOST}/singleCourse/"]'
 )
@@ -24,8 +33,25 @@ COMPLETED_TAB_TEXT = "已完成"
 TASK_TYPE_NAMES = {
     0: "\u77e5\u8bc6\u70b9\u5b66\u4e60",
     1: "\u4f5c\u4e1a",
+    2: "\u8003\u8bd5",
     3: "\u8bdd\u9898\u8ba8\u8bba",
+    4: "\u6d4b\u9a8c",
+    5: "\u7b7e\u5230",
+    6: "\u8d44\u6599",
+    7: "\u901a\u77e5",
 }
+TASK_TYPE_TO_ITEM_TYPE = {
+    0: "material",
+    1: "assignment",
+    2: "exam",
+    3: "other",
+    4: "quiz",
+    5: "checkin",
+    6: "material",
+    7: "notice",
+}
+_API_AUTH_ERROR_CODES = {401, 403, 10001, 10002, 40001, "401", "403", "10001", "40001"}
+_API_AUTH_ERROR_KEYWORDS = ("登录", "失效", "过期", "风控", "验证", "token", "unauthorized", "forbidden", "captcha")
 
 
 def profile_path(username: str) -> Path:
@@ -99,13 +125,70 @@ def smart_course_task_url(href: str) -> str:
     return urlunparse(parsed._replace(path="/" + "/".join(parts)))
 
 
-def normalize_assignment(raw: dict, url: str = "") -> dict:
+def _infer_item_type(raw: dict, display_type: str) -> str:
+    raw_task_type = raw.get("taskType")
+    if isinstance(raw_task_type, int) and raw_task_type in TASK_TYPE_TO_ITEM_TYPE:
+        return TASK_TYPE_TO_ITEM_TYPE[raw_task_type]
+    if isinstance(raw_task_type, str) and raw_task_type.strip().isdigit():
+        num = int(raw_task_type.strip())
+        if num in TASK_TYPE_TO_ITEM_TYPE:
+            return TASK_TYPE_TO_ITEM_TYPE[num]
+    label = str(display_type or "").lower()
+    if any(k in label for k in ("考试", "exam")):
+        return "exam"
+    if any(k in label for k in ("测验", "测试", "问卷", "quiz")):
+        return "quiz"
+    if any(k in label for k in ("作业", "assignment", "homework")):
+        return "assignment"
+    if any(k in label for k in ("签到", "考勤", "checkin")):
+        return "checkin"
+    if any(k in label for k in ("知识点", "资料", "课件", "视频", "学习", "material")):
+        return "material"
+    if any(k in label for k in ("通知", "公告", "notice")):
+        return "notice"
+    return "other"
+
+
+def _infer_remote_status(raw: dict, explicit_status: str | None = None) -> str:
+    if explicit_status in ("submitted", "pending", "unknown"):
+        return explicit_status
+    existing = raw.get("remote_status")
+    if existing in ("submitted", "pending", "unknown"):
+        return existing
+    for field in ("isFinish", "completed", "submitted", "isSubmit"):
+        if field in raw and raw[field] is not None:
+            val = raw[field]
+            if isinstance(val, bool):
+                return "submitted" if val else "pending"
+            if isinstance(val, int):
+                return "submitted" if val != 0 else "pending"
+    for field in ("finishStatus", "submitStatus", "status"):
+        if field not in raw or raw[field] is None:
+            continue
+        val = raw[field]
+        if isinstance(val, int):
+            if val == 0:
+                return "pending"
+            if val in (1, 2):
+                return "submitted"
+        elif isinstance(val, str):
+            s = val.strip().lower()
+            if s in ("submitted", "completed", "finished", "done", "1", "2", "已完成", "已提交"):
+                return "submitted"
+            if s in ("pending", "unfinished", "unsubmitted", "0", "未完成", "未提交"):
+                return "pending"
+    return "unknown"
+
+
+def normalize_assignment(raw: dict, url: str = "", remote_status: str | None = None) -> dict:
     raw_id = raw.get("id") or raw.get("workId") or raw.get("homeworkId") or raw.get("url") or raw.get("title")
     title = raw.get("title") or raw.get("name") or raw.get("workName") or raw.get("taskName") or "智慧树任务"
     course = raw.get("course") or raw.get("courseName") or raw.get("courseTitle") or ""
     due_str = raw.get("due_str") or raw.get("endTime") or raw.get("deadline") or ""
     due_ts = raw.get("due_ts") or raw.get("endTimeStamp") or raw.get("deadlineTs")
-    item_type = raw.get("type") or raw.get("typeName") or TASK_TYPE_NAMES.get(raw.get("taskType")) or "智慧树"
+    display_type = raw.get("type") or raw.get("typeName") or TASK_TYPE_NAMES.get(raw.get("taskType")) or "智慧树"
+    item_type = _infer_item_type(raw, str(display_type))
+    resolved_remote_status = _infer_remote_status(raw, explicit_status=remote_status)
     url = raw.get("url") or raw.get("href") or url
     return {
         "id": str(raw_id) if str(raw_id).startswith("zhs_") else f"zhs_{raw_id}",
@@ -113,7 +196,9 @@ def normalize_assignment(raw: dict, url: str = "") -> dict:
         "course": str(course),
         "due_str": str(due_str) if due_str else "",
         "due_ts": str(due_ts) if due_ts else _format_due_ts(due_str),
-        "type": str(item_type),
+        "type": str(display_type),
+        "item_type": item_type,
+        "remote_status": resolved_remote_status,
         "url": str(url),
     }
 
@@ -216,7 +301,7 @@ def _click_course_link(page, href: str):
         page.goto(href, wait_until="domcontentloaded", timeout=90_000)
         return page
 
-    time.sleep(2)
+    time.sleep(0.3)
     new_pages = [candidate for candidate in page.context.pages if candidate not in before_pages]
     return new_pages[-1] if new_pages else page
 
@@ -277,7 +362,7 @@ def _open_task_tab(page, fallback_url: str = "") -> bool:
 
     if _click_text(page, TASK_TAB_TEXT, timeout=5_000) or _click_task_tab_by_keywords(page):
         _wait_for_spa(page)
-        time.sleep(1)
+        time.sleep(0.2)
         if "/singleCourse/taskAndExam/" in page.url:
             return True
 
@@ -360,27 +445,264 @@ def _task_list_response_items(response) -> list[dict] | None:
     return data
 
 
-def _fetch_unfinished_homework_items(page) -> list[dict] | None:
+def _fetch_course_task_items(page) -> list[dict] | None:
+    """Capture both Completed (已完成 -> submitted) and Unfinished (未完成 -> pending) taskList responses."""
     _click_homework_task_type(page)
-    time.sleep(1)
+    time.sleep(0.2)
 
-    if _click_text(page, COMPLETED_TAB_TEXT, timeout=2_000):
-        try:
-            page.wait_for_response(lambda response: TASK_LIST_URL_FRAGMENT in response.url, timeout=5_000)
-        except Exception:
-            pass
-        time.sleep(0.5)
+    combined: list[dict] = []
+    any_ok = False
 
+    # 1. Capture Completed tab (已完成) instead of discarding it
+    completed_items = None
+    try:
+        with page.expect_response(
+            lambda response: TASK_LIST_URL_FRAGMENT in response.url,
+            timeout=8_000,
+        ) as completed_info:
+            if _click_text(page, COMPLETED_TAB_TEXT, timeout=2_000):
+                pass
+            else:
+                raise RuntimeError("completed tab not clickable")
+        completed_items = _task_list_response_items(completed_info.value)
+    except Exception:
+        completed_items = None
+
+    if completed_items is not None:
+        any_ok = True
+        for raw in completed_items:
+            item = dict(raw)
+            item["remote_status"] = "submitted"
+            combined.append(item)
+
+    # 2. Capture Unfinished tab (未完成)
+    unfinished_items = None
     try:
         with page.expect_response(
             lambda response: TASK_LIST_URL_FRAGMENT in response.url,
             timeout=15_000,
         ) as response_info:
             if not _click_text(page, UNFINISHED_TAB_TEXT, timeout=5_000):
-                return None
-        return _task_list_response_items(response_info.value)
+                unfinished_items = None
+            else:
+                pass
+        if response_info is not None:
+            unfinished_items = _task_list_response_items(response_info.value)
     except Exception:
+        unfinished_items = None
+
+    if unfinished_items is not None:
+        any_ok = True
+        for raw in unfinished_items:
+            item = dict(raw)
+            item["remote_status"] = "pending"
+            combined.append(item)
+
+    return combined if any_ok else None
+
+
+# Backward-compatible alias
+_fetch_unfinished_homework_items = _fetch_course_task_items
+
+
+def _api_meta_file(username: str) -> Path:
+    return zhihuishu_store.DATA_DIR / "users" / username / "zhihuishu_api_meta.json"
+
+
+def _fernet() -> Fernet:
+    key_file = zhihuishu_store.DATA_DIR / ".encryption_key"
+    return Fernet(load_or_create_bytes(key_file, Fernet.generate_key))
+
+
+def save_api_session_meta(username: str, cookies: list[dict] | dict, course_meta: list[dict]) -> None:
+    """Persist encrypted Zhihuishu cookies and course metadata for Fast Path API calls."""
+    if not cookies or not course_meta:
+        return
+    try:
+        enc_cookies = _fernet().encrypt(json.dumps(cookies, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        write_json_file(
+            _api_meta_file(username),
+            {
+                "cookies_encrypted": enc_cookies,
+                "course_meta": course_meta,
+                "updated_at": time.time(),
+            },
+        )
+    except Exception as exc:
+        logger.debug("Unable to save zhihuishu API session meta: %s", exc)
+
+
+def load_api_session_meta(username: str) -> tuple[list[dict] | dict | None, list[dict]]:
+    """Load decrypted Zhihuishu cookies and course metadata for Fast Path API calls."""
+    path = _api_meta_file(username)
+    if not path.exists():
+        return None, []
+    try:
+        data = read_json_file(path, {})
+        enc = data.get("cookies_encrypted")
+        course_meta = data.get("course_meta") or []
+        if not enc or not isinstance(course_meta, list) or not course_meta:
+            return None, []
+        cookies = json.loads(_fernet().decrypt(enc.encode("ascii")).decode("utf-8"))
+        return cookies, course_meta
+    except Exception:
+        return None, []
+
+
+def _extract_course_meta(course_links: list[dict]) -> list[dict]:
+    meta = []
+    for link in course_links:
+        task_url = link.get("task_url") or smart_course_task_url(link.get("href", ""))
+        if not task_url:
+            continue
+        parsed = urlparse(task_url)
+        parts = parsed.path.strip("/").split("/")
+        query = parse_qs(parsed.query)
+        entry = {
+            "course": link.get("course") or "",
+            "href": link.get("href") or "",
+            "task_url": task_url,
+        }
+        if len(parts) >= 4:
+            entry["recruitAndCourseId"] = parts[2]
+            entry["classId"] = parts[3]
+        if query.get("mapUid"):
+            entry["mapUid"] = query["mapUid"][0]
+        meta.append(entry)
+    return meta
+
+
+def _is_api_auth_or_risk_error(payload: dict | None, http_status: int | None = None) -> bool:
+    if http_status in (401, 403):
+        return True
+    if not isinstance(payload, dict):
+        return True
+    code = payload.get("code")
+    if code in _API_AUTH_ERROR_CODES:
+        return True
+    msg = str(payload.get("message") or payload.get("msg") or "").lower()
+    if any(kw in msg for kw in _API_AUTH_ERROR_KEYWORDS):
+        return True
+    return False
+
+
+def fetch_assignments_via_api(
+    cookies: list[dict] | dict | None,
+    course_meta: list[dict] | None,
+    session: requests.Session | None = None,
+) -> AssignmentFetchResult | None:
+    """Fast Path: directly query Zhihuishu taskList JSON API using exported cookies + course_meta.
+
+    Returns AssignmentFetchResult on success, or None when cookies/meta are missing or
+    API rejects with auth/risk-control error (signaling caller to fall back to headless browser).
+    """
+    if not cookies or not course_meta:
         return None
+
+    owns_session = session is None
+    sess = session or requests.Session()
+    try:
+        sess.headers.update({
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept": "application/json, text/plain, */*",
+            "Referer": f"https://{SMART_COURSE_HOST}/",
+        })
+        if isinstance(cookies, dict):
+            for k, v in cookies.items():
+                sess.cookies.set(str(k), str(v))
+        elif isinstance(cookies, list):
+            for c in cookies:
+                if isinstance(c, dict) and c.get("name") is not None:
+                    kwargs = {}
+                    if c.get("domain"):
+                        kwargs["domain"] = c["domain"]
+                    if c.get("path"):
+                        kwargs["path"] = c["path"]
+                    sess.cookies.set(str(c["name"]), str(c.get("value", "")), **kwargs)
+        else:
+            return None
+
+        raw_items: list[tuple[dict, str]] = []
+        succeeded_courses: list[str] = []
+        failed_courses: list[str] = []
+
+        for course in course_meta:
+            course_name = course.get("course") or course.get("courseName") or "未命名课程"
+            api_url = course.get("api_url") or TASK_LIST_API_URL
+            task_url = course.get("task_url") or course.get("href") or ""
+            base_params = dict(course.get("params") or {})
+            if not base_params:
+                if course.get("recruitAndCourseId"):
+                    base_params["recruitAndCourseId"] = course["recruitAndCourseId"]
+                if course.get("courseId"):
+                    base_params["courseId"] = course["courseId"]
+                if course.get("classId"):
+                    base_params["classId"] = course["classId"]
+                if course.get("mapUid"):
+                    base_params["mapUid"] = course["mapUid"]
+
+            course_ok = False
+            for finish_flag, r_status in ((0, "pending"), (1, "submitted")):
+                params = {**base_params, "status": finish_flag, "finishStatus": finish_flag}
+                try:
+                    resp = sess.get(api_url, params=params, timeout=15)
+                except Exception as exc:
+                    logger.warning("Zhihuishu API request error for %s: %s", course_name, exc)
+                    continue
+
+                http_status = getattr(resp, "status_code", 200)
+                if http_status in (401, 403):
+                    return None
+                try:
+                    payload = resp.json()
+                except Exception:
+                    # HTML login redirect or anti-bot challenge page
+                    return None
+
+                if _is_api_auth_or_risk_error(payload, http_status=http_status):
+                    return None
+
+                code = payload.get("code")
+                data = payload.get("data")
+                if (code is None or code in (200, 0)) and isinstance(data, list):
+                    course_ok = True
+                    for raw in data:
+                        item = dict(raw)
+                        item["remote_status"] = r_status
+                        if course_name and not item.get("courseName"):
+                            item["courseName"] = course_name
+                        raw_items.append((item, task_url))
+
+            if course_ok:
+                succeeded_courses.append(course_name)
+            else:
+                failed_courses.append(course_name)
+
+        if not succeeded_courses:
+            return None
+
+        seen = set()
+        items = []
+        for raw, item_url in raw_items:
+            item = normalize_assignment(raw, url=item_url)
+            if item["id"] in seen:
+                continue
+            seen.add(item["id"])
+            items.append(item)
+
+        return AssignmentFetchResult(
+            items,
+            ok=True,
+            partial=bool(failed_courses),
+            succeeded_courses=succeeded_courses,
+            failed_courses=failed_courses,
+        )
+    finally:
+        if owns_session:
+            sess.close()
 
 
 def open_login_browser(username: str) -> None:
@@ -395,7 +717,8 @@ def open_login_browser(username: str) -> None:
 
 def _check_session_page(page, context) -> bool:
     page.goto(KEEPALIVE_URL, wait_until="domcontentloaded", timeout=60_000)
-    time.sleep(2)
+    _wait_for_spa(page, timeout=15_000)
+    time.sleep(0.2)
     url = page.url.lower()
     try:
         text = page.locator("body").inner_text(timeout=5_000).lower()
@@ -442,34 +765,35 @@ def keepalive(username: str, context=None) -> bool:
             ctx.close()
 
 
-def _fetch_assignments_page(page, username: str) -> AssignmentFetchResult:
+def _fetch_assignments_page(page, username: str, already_on_assignments_page: bool = False) -> AssignmentFetchResult:
     raw_items = []
     reached_task_page = False
     succeeded_courses = []
     failed_courses = []
 
-    page.goto(ASSIGNMENTS_URL, wait_until="domcontentloaded", timeout=120_000)
-    _wait_for_spa(page)
-    time.sleep(2)
+    if not already_on_assignments_page:
+        page.goto(ASSIGNMENTS_URL, wait_until="domcontentloaded", timeout=120_000)
+        _wait_for_spa(page)
+        time.sleep(0.2)
     course_links = _collect_smart_course_links(page)
 
-    for course in course_links:
+    for idx, course in enumerate(course_links):
         course_name = course.get("course") or "未命名课程"
         course_page = None
         try:
             course_page = _click_course_link(page, course["href"])
             _wait_for_spa(course_page)
-            time.sleep(2)
+            time.sleep(0.2)
             if "passport" in course_page.url.lower():
                 failed_courses.append(course_name)
             elif _open_task_tab(course_page, course.get("task_url", "")):
                 reached_task_page = True
                 _wait_for_spa(course_page)
-                time.sleep(2)
-                unfinished_items = _fetch_unfinished_homework_items(course_page)
-                if unfinished_items is not None:
+                time.sleep(0.2)
+                course_items = _fetch_course_task_items(course_page)
+                if course_items is not None:
                     succeeded_courses.append(course_name)
-                    for raw in unfinished_items:
+                    for raw in course_items:
                         item = dict(raw)
                         if course.get("course") and not item.get("courseName"):
                             item["courseName"] = course["course"]
@@ -486,12 +810,13 @@ def _fetch_assignments_page(page, username: str) -> AssignmentFetchResult:
                     course_page.close()
                 except Exception:
                     pass
-            try:
-                page.goto(ASSIGNMENTS_URL, wait_until="domcontentloaded", timeout=120_000)
-                _wait_for_spa(page)
-                time.sleep(1)
-            except Exception:
-                pass
+            elif idx + 1 < len(course_links):
+                try:
+                    page.goto(ASSIGNMENTS_URL, wait_until="domcontentloaded", timeout=120_000)
+                    _wait_for_spa(page)
+                    time.sleep(0.2)
+                except Exception:
+                    pass
 
     if not raw_items and not reached_task_page:
         try:
@@ -538,6 +863,13 @@ def _fetch_assignments_page(page, username: str) -> AssignmentFetchResult:
         else:
             ok = True
             partial = False
+        if ok:
+            try:
+                cookies = page.context.cookies()
+                course_meta = _extract_course_meta(course_links)
+                save_api_session_meta(username, cookies, course_meta)
+            except Exception:
+                pass
     else:
         # No recognized course/task response is not evidence of an empty
         # account. A changed page or login HTML must preserve the old snapshot.
@@ -572,13 +904,13 @@ def run_user_cycle(username: str, should_fetch: bool = False, force_fetch: bool 
         context = _new_context(p, username)
         try:
             page = context.pages[0] if context.pages else context.new_page()
+            # Single navigation to onlinestuh5 serves as session check, keepalive, AND assignments entry
             session_ok = _check_session_page(page, context)
             if not session_ok:
                 return {"session_ok": False, "fetch_result": None}
-            _keepalive_page(page)
             fetch_result = None
             if should_fetch or force_fetch:
-                fetch_result = _fetch_assignments_page(page, username)
+                fetch_result = _fetch_assignments_page(page, username, already_on_assignments_page=True)
             return {"session_ok": True, "fetch_result": fetch_result}
         finally:
             context.close()

@@ -147,4 +147,3 @@ def test_start_background_refresh_uses_shared_executor(isolated_data, monkeypatc
         callback()
     active.clear()
     assert haoke_client.start_background_refresh("alice") is True
-    haoke_client._refreshing_users.clear()

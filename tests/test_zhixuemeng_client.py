@@ -24,9 +24,7 @@ def fake_jwt(username: str) -> str:
 
 @pytest.fixture(autouse=True)
 def clear_token_cache():
-    zhixuemeng_client._token_cache.clear()
     yield
-    zhixuemeng_client._token_cache.clear()
 
 
 def test_fetch_courses_filters_by_jwt_username_dedupes_and_sorts(monkeypatch):
@@ -183,10 +181,6 @@ def test_incomplete_course_scan_keeps_previous_trusted_snapshot(tmp_path, monkey
 def test_logout_removes_credentials_but_preserves_last_assignment_snapshot(tmp_path, monkeypatch):
     user_dir = _user_dir(tmp_path)
     monkeypatch.setattr(zhixuemeng_client, "user_dir", user_dir)
-    zhixuemeng_client._token_cache["alice"] = {
-        "token": "token",
-        "expires_at": datetime.now(zhixuemeng_client.CST) + timedelta(hours=1),
-    }
     config_file = user_dir("alice") / "config.json"
     config_file.write_text(
         json.dumps(
@@ -204,7 +198,6 @@ def test_logout_removes_credentials_but_preserves_last_assignment_snapshot(tmp_p
     zhixuemeng_client.logout("alice")
 
     config = json.loads(config_file.read_text(encoding="utf-8"))
-    assert "alice" not in zhixuemeng_client._token_cache
     assert "zhixuemeng_token_encrypted" not in config
     assert "zhixuemeng_selected_course" not in config
     assert config["calendar_feed_url"] == "keep-me"

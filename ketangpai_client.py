@@ -35,9 +35,35 @@ CST = timezone(timedelta(hours=8))
 _state_store = PlatformStateStore(lambda username: user_dir(username) / "ketangpai_state.json", str, cache_filename="ketangpai_cache.json")
 
 KEY_FILE = DATA_DIR / ".encryption_key"
+_REAL_REQUESTS_POST = requests.post
+_REAL_REQUESTS_GET = requests.get
+_AUTH_EXPIRED_CODES = {401, 403, 10001, 10002, 20001, 20002, 30001, 30002, 40001, "401", "403", "10001", "10002"}
+_AUTH_EXPIRED_KEYWORDS = ("token", "登录", "过期", "失效", "未授权", "重新登录", "unauthorized", "expired")
 
-# In-memory token cache: {username: {"token": str, "expires_at": datetime}}
-_token_cache: dict[str, dict] = {}
+
+def _http_post(session: requests.Session | None, url: str, **kwargs):
+    if session is not None and requests.post is _REAL_REQUESTS_POST:
+        return session.post(url, **kwargs)
+    return requests.post(url, **kwargs)
+
+
+def _http_get(session: requests.Session | None, url: str, **kwargs):
+    if session is not None and requests.get is _REAL_REQUESTS_GET:
+        return session.get(url, **kwargs)
+    return requests.get(url, **kwargs)
+
+
+def _is_auth_expired_response(data: dict | None, http_status: int | None = None) -> bool:
+    if http_status in (401, 403):
+        return True
+    if not isinstance(data, dict):
+        return False
+    if data.get("status") == 1:
+        return False
+    if data.get("code") in _AUTH_EXPIRED_CODES:
+        return True
+    msg = str(data.get("message") or data.get("msg") or "").lower()
+    return any(kw in msg for kw in _AUTH_EXPIRED_KEYWORDS)
 
 
 def _get_or_create_key() -> bytes:
@@ -162,10 +188,6 @@ def phone_login(username: str, phone: str, code: str) -> dict:
         if data.get("status") == 1:
             token = data["data"]["token"]
             _save_token(username, token)
-            _token_cache[username] = {
-                "token": token,
-                "expires_at": datetime.now(CST) + timedelta(days=7),
-            }
             return {"ok": True}
         return {"ok": False, "error": data.get("message", "登录失败")}
     except Exception as e:
@@ -173,8 +195,11 @@ def phone_login(username: str, phone: str, code: str) -> dict:
         return {"ok": False, "error": f"登录失败: {e}"}
 
 
-def password_login(username: str, account: str, password: str) -> dict:
-    """Login with account (email/phone) + password."""
+def password_login(username: str, account: str, password: str, remember_password: bool = False) -> dict:
+    """Login with account (email/phone) + password.
+
+    When remember_password=True, encrypts and stores credentials for silent token renewal.
+    """
     try:
         payload = {
             "email": account,
@@ -194,15 +219,70 @@ def password_login(username: str, account: str, password: str) -> dict:
         if data.get("status") == 1:
             token = data["data"]["token"]
             _save_token(username, token)
-            _token_cache[username] = {
-                "token": token,
-                "expires_at": datetime.now(CST) + timedelta(days=7),
-            }
+            if remember_password:
+                _save_credentials(username, account, password)
+            else:
+                _clear_saved_credentials(username)
             return {"ok": True}
         return {"ok": False, "error": data.get("message", "登录失败")}
     except Exception as e:
         logger.error(f"Ketangpai password login failed: {e}")
         return {"ok": False, "error": f"登录失败: {e}"}
+
+
+def _save_credentials(username: str, account: str, password: str):
+    config_file = user_dir(username) / "config.json"
+    enc = _encrypt_token(json.dumps({"account": account, "password": password}, ensure_ascii=False))
+
+    def update(config):
+        config["ketangpai_credentials_encrypted"] = enc
+        return config
+
+    locked_json_update(config_file, {}, update)
+
+
+def _clear_saved_credentials(username: str):
+    config_file = user_dir(username) / "config.json"
+    if not config_file.exists():
+        return
+
+    def update(config):
+        config.pop("ketangpai_credentials_encrypted", None)
+        return config
+
+    try:
+        locked_json_update(config_file, {}, update)
+    except Exception:
+        pass
+
+
+def _load_saved_credentials(username: str) -> tuple[str | None, str | None]:
+    config_file = user_dir(username) / "config.json"
+    if not config_file.exists():
+        return None, None
+    try:
+        config = read_json_file(config_file, {})
+        enc = config.get("ketangpai_credentials_encrypted")
+        if enc:
+            payload = json.loads(_decrypt_token(enc))
+            acc = payload.get("account")
+            pwd = payload.get("password")
+            if acc and pwd:
+                return str(acc), str(pwd)
+    except Exception:
+        pass
+    return None, None
+
+
+def _try_auto_reauth(username: str) -> str | None:
+    """Attempt silent token renewal using encrypted saved password (if opted in)."""
+    account, password = _load_saved_credentials(username)
+    if not account or not password:
+        return None
+    res = password_login(username, account, password, remember_password=True)
+    if res.get("ok"):
+        return _load_token(username)
+    return None
 
 
 def _save_token(username: str, token: str):
@@ -234,11 +314,11 @@ def has_token(username: str) -> bool:
 
 
 def logout(username: str):
-    _token_cache.pop(username, None)
     config_file = user_dir(username) / "config.json"
     if config_file.exists():
         def update(config):
             config.pop("ketangpai_token_encrypted", None)
+            config.pop("ketangpai_credentials_encrypted", None)
             config["ketangpai_connection_revision"] = int(config.get("ketangpai_connection_revision", 0)) + 1
             return config
         try:
@@ -251,18 +331,22 @@ def _get_token(username: str) -> str | None:
     return _load_token(username)
 
 
-def fetch_courses(username: str) -> dict:
+def fetch_courses(username: str, session: requests.Session | None = None, token: str | None = None) -> dict:
     """Fetch courses list for the current user."""
-    token = _get_token(username)
+    token = token or _get_token(username)
     if not token:
         return {"ok": False, "error": "未登录课堂派"}
     try:
-        r = requests.post(
+        r = _http_post(
+            session,
             f"{BASE_URL}/courseApi/simpleLists",
             json={"reqtimestamp": int(time_module.time() * 1000)},
             headers={"token": token, "Content-Type": "application/json"},
             timeout=15,
         )
+        http_status = getattr(r, "status_code", 200)
+        if http_status in (401, 403):
+            return {"ok": False, "error": "课堂派登录态已失效，请重新登录", "code": "needs_reauth", "needs_reauth": True}
         data = r.json()
         if data.get("status") == 1:
             raw_lists = data.get("data", {}).get("lists", [])
@@ -284,6 +368,13 @@ def fetch_courses(username: str) -> dict:
                         "classending": str(item.get("classending", "0")),
                     })
             return {"ok": True, "courses": courses}
+        if _is_auth_expired_response(data, http_status=http_status):
+            return {
+                "ok": False,
+                "error": data.get("message", "课堂派登录态已失效，请重新登录"),
+                "code": "needs_reauth",
+                "needs_reauth": True,
+            }
         return {"ok": False, "error": data.get("message", "获取课程失败")}
     except Exception as e:
         logger.error(f"Fetch ketangpai courses failed: {e}")
@@ -346,15 +437,15 @@ def _is_homework_completed(rec: dict) -> bool:
     return False
 
 
-def _parse_assignment(rec: dict, course_id: str, course_name: str) -> dict | None:
-    """Parse homework record (contenttype=4)."""
+def _parse_assignment(rec: dict, course_id: str, course_name: str) -> dict:
+    """Parse homework record (contenttype=4) without discarding completed items."""
     title = rec.get("title", "未命名作业")
     raw_id = rec.get("id", "")
     endtime = rec.get("endtime")
     mstatus = rec.get("mstatus", 0)
 
-    if _is_homework_completed(rec):
-        return None
+    is_submitted = _is_homework_completed(rec)
+    remote_status = "submitted" if is_submitted else "pending"
 
     due_str, due_date, due_ts = _parse_ketangpai_time(endtime)
 
@@ -367,23 +458,28 @@ def _parse_assignment(rec: dict, course_id: str, course_name: str) -> dict | Non
         "due_ts": due_ts,
         "type": "作业",
         "type_raw": "assignment",
+        "item_type": "assignment",
+        "remote_status": remote_status,
         "url": f"{WEB_URL}/courseHome?courseId={course_id}&tabActive=4",
-        "submitted": False,
+        "submitted": is_submitted,
         "mstatus": mstatus,
     }
 
 
-def _parse_test(rec: dict, course_id: str, course_name: str) -> dict | None:
-    """Parse test/exam record (contenttype=6)."""
+def _parse_test(rec: dict, course_id: str, course_name: str) -> dict:
+    """Parse test/exam record (contenttype=6) without discarding completed items."""
     title = rec.get("title", "随堂测试")
     raw_id = rec.get("id", "")
     endtime = rec.get("endtime")
     submit_state = rec.get("submit_state")
     over = rec.get("over", 0)
 
-    is_submitted = (submit_state not in (0, None)) or (over == 1)
-    if is_submitted:
-        return None
+    is_submitted = (
+        (submit_state not in (0, "0", None, ""))
+        or (over in (1, "1", True))
+        or (rec.get("submitted") is True)
+    )
+    remote_status = "submitted" if is_submitted else "pending"
 
     due_str, due_date, due_ts = _parse_ketangpai_time(endtime)
 
@@ -396,13 +492,25 @@ def _parse_test(rec: dict, course_id: str, course_name: str) -> dict | None:
         "due_ts": due_ts,
         "type": "测验",
         "type_raw": "exam",
+        "item_type": "quiz",
+        "remote_status": remote_status,
         "url": f"{WEB_URL}/courseHome?courseId={course_id}&tabActive=6",
-        "submitted": False,
+        "submitted": is_submitted,
     }
 
 
-def _scan_course_content(token: str, course_id: str, course_name: str, content_type: int) -> list[dict] | None:
-    """Fetch homework or tests for one course."""
+class _KetangpaiAuthError(Exception):
+    """Internal signal that Ketangpai rejected the current token."""
+
+
+def _scan_course_content(
+    token: str,
+    course_id: str,
+    course_name: str,
+    content_type: int,
+    session: requests.Session | None = None,
+) -> list[dict] | None:
+    """Fetch homework or tests for one course. Raises _KetangpaiAuthError on token expiry."""
     items = []
     page = 1
     max_pages = 5
@@ -421,14 +529,20 @@ def _scan_course_content(token: str, course_id: str, course_name: str, content_t
                 "sort": [],
                 "reqtimestamp": int(time_module.time() * 1000),
             }
-            r = requests.post(
+            r = _http_post(
+                session,
                 f"{BASE_URL}/FutureV2/CourseMeans/getCourseContent",
                 json=payload,
                 headers={"token": token, "Content-Type": "application/json"},
                 timeout=15,
             )
+            http_status = getattr(r, "status_code", 200)
+            if http_status in (401, 403):
+                raise _KetangpaiAuthError(f"HTTP {http_status}")
             data = r.json()
             if data.get("status") != 1:
+                if _is_auth_expired_response(data, http_status=http_status):
+                    raise _KetangpaiAuthError(data.get("message", "token expired"))
                 return None
             records = data.get("data", {}).get("list") or data.get("data", {}).get("lists") or []
             for rec in records:
@@ -440,6 +554,8 @@ def _scan_course_content(token: str, course_id: str, course_name: str, content_t
             if page >= page_total:
                 break
             page += 1
+        except _KetangpaiAuthError:
+            raise
         except Exception as e:
             logger.warning(f"Failed to scan course {course_id} content {content_type}: {e}")
             return None
@@ -448,6 +564,131 @@ def _scan_course_content(token: str, course_id: str, course_name: str, content_t
 
 
 CACHE_TTL = 30 * 60  # 30 minutes
+
+
+def _needs_reauth_response(cache_file, course_id, error: str = "课堂派登录态已失效，请重新登录") -> dict:
+    fallback = _fallback_assignments_cache(cache_file, course_id)
+    if fallback is not None:
+        fallback.update(code="needs_reauth", needs_reauth=True, error=error)
+        return fallback
+    return {
+        "ok": False,
+        "error": error,
+        "items": [],
+        "code": "needs_reauth",
+        "needs_reauth": True,
+    }
+
+
+def _fetch_assignments_live(username: str, token: str, cache_file, course_id: str | None) -> tuple[dict | None, bool]:
+    """Perform one live fetch pass with a shared Session.
+
+    Returns (result_dict, auth_expired).
+    """
+    session = requests.Session()
+    try:
+        courses_res = fetch_courses(username, session=session, token=token)
+        if not courses_res.get("ok"):
+            if courses_res.get("needs_reauth") or courses_res.get("code") == "needs_reauth":
+                return None, True
+            fallback = _fallback_assignments_cache(cache_file, course_id)
+            if fallback is not None:
+                return fallback, False
+            return {"ok": False, "error": courses_res.get("error", "获取课程列表失败"), "items": []}, False
+
+        courses = courses_res.get("courses", [])
+        if not courses:
+            write_json_file(cache_file, {"_ts": time_module.time(), "items": [], "courses": [], "sync_complete": True})
+            return {"ok": True, "items": [], "cached": False, "sync_complete": True}, False
+
+        # Filter active courses:
+        # Highest fixTerm semester courses PLUS any courses with classending == "0"
+        fix_terms = [c["fixTerm"] for c in courses if c.get("fixTerm")]
+        latest_term = max(fix_terms) if fix_terms else ""
+
+        active_courses = [
+            c for c in courses
+            if (latest_term and c.get("fixTerm") == latest_term) or c.get("classending") == "0"
+        ]
+        if not active_courses:
+            active_courses = courses
+
+        logger.info(f"Scanning {len(active_courses)} active Ketangpai courses...")
+
+        items = []
+        succeeded_course_ids = set()
+        failed_course_ids = set()
+
+        for c in active_courses:
+            cid = str(c["id"])
+            cname = c["coursename"]
+            course_ok = True
+            course_items = []
+            for ctype in (4, 6):
+                try:
+                    scanned = _scan_course_content(token, cid, cname, ctype, session=session)
+                except _KetangpaiAuthError:
+                    return None, True
+                if scanned is None:
+                    course_ok = False
+                else:
+                    course_items.extend(scanned)
+            if course_ok:
+                succeeded_course_ids.add(cid)
+                items.extend(course_items)
+            else:
+                failed_course_ids.add(cid)
+                # Keep any partial content fetched for this course only if we merge below
+                items.extend(course_items)
+
+        if not succeeded_course_ids and failed_course_ids:
+            fallback = _fallback_assignments_cache(cache_file, course_id)
+            if fallback is not None:
+                return fallback, False
+            return {"ok": False, "error": "课程任务同步不完整，已保留上次可信数据", "items": [], "sync_complete": False}, False
+
+        # Single-course failure does not blow up the whole batch: preserve cached items for failed courses
+        sync_complete = not bool(failed_course_ids)
+        if failed_course_ids and cache_file.exists():
+            try:
+                old_cache = read_json_file(cache_file, {})
+                for old_item in old_cache.get("items", []):
+                    url = old_item.get("url", "")
+                    if any(f"courseId={fcid}" in url for fcid in failed_course_ids):
+                        items.append(old_item)
+            except Exception:
+                pass
+
+        # Deduplicate and sort by due_ts
+        seen_ids = set()
+        unique_items = []
+        for it in items:
+            if it["id"] not in seen_ids:
+                seen_ids.add(it["id"])
+                unique_items.append(it)
+
+        unique_items.sort(key=lambda x: (0 if x["due_ts"] else 1, x["due_ts"] or ""))
+        items = unique_items
+
+        # Save cache atomically
+        write_json_file(cache_file, {
+            "_ts": time_module.time(),
+            "items": items,
+            "courses": courses,
+            "sync_complete": sync_complete,
+        })
+
+        filtered = [i for i in items if f"courseId={course_id}" in i.get("url", "")] if course_id else items
+        return {
+            "ok": True,
+            "items": filtered,
+            "cached": False,
+            "sync_complete": sync_complete,
+            "partial": not sync_complete,
+            "failed_courses": sorted(failed_course_ids),
+        }, False
+    finally:
+        session.close()
 
 
 def fetch_assignments(username: str, course_id: str = None, force_fetch: bool = False) -> dict:
@@ -478,88 +719,27 @@ def fetch_assignments(username: str, course_id: str = None, force_fetch: bool = 
             pass
 
     if cached is not None:
-        items = [
-            i for i in cached.get("items", [])
-            if not (i.get("type_raw") == "assignment" and _is_homework_completed(i))
-        ]
-    else:
-        courses_res = fetch_courses(username)
-        if not courses_res.get("ok"):
-            fallback = _fallback_assignments_cache(cache_file, course_id)
-            if fallback is not None:
-                return fallback
-            return {"ok": False, "error": courses_res.get("error", "获取课程列表失败"), "items": []}
-
-        courses = courses_res.get("courses", [])
-        if not courses:
-            write_json_file(cache_file, {"_ts": time_module.time(), "items": [], "courses": [], "sync_complete": True})
-            return {"ok": True, "items": [], "cached": False, "sync_complete": True}
-
-        # Filter active courses:
-        # Highest fixTerm semester courses PLUS any courses with classending == "0"
-        fix_terms = [c["fixTerm"] for c in courses if c.get("fixTerm")]
-        latest_term = max(fix_terms) if fix_terms else ""
-
-        active_courses = [
-            c for c in courses
-            if (latest_term and c.get("fixTerm") == latest_term) or c.get("classending") == "0"
-        ]
-        if not active_courses:
-            active_courses = courses
-
-        logger.info(f"Scanning {len(active_courses)} active Ketangpai courses...")
-
-        # Concurrently fetch homework (contenttype=4) and tests (contenttype=6)
-        tasks = []
-        for c in active_courses:
-            cid = c["id"]
-            cname = c["coursename"]
-            tasks.append((cid, cname, 4))
-            tasks.append((cid, cname, 6))
-
-        items = []
-        complete = True
-        for cid, cname, ctype in tasks:
-            course_items = _scan_course_content(token, cid, cname, ctype)
-            if course_items is None:
-                complete = False
-            else:
-                items.extend(course_items)
-
-        if not complete:
-            fallback = _fallback_assignments_cache(cache_file, course_id)
-            if fallback is not None:
-                return fallback
-            return {"ok": False, "error": "课程任务同步不完整，已保留上次可信数据", "items": [], "sync_complete": False}
-
-        # Deduplicate and sort by due_ts
-        seen_ids = set()
-        unique_items = []
-        for it in items:
-            if it["id"] not in seen_ids:
-                seen_ids.add(it["id"])
-                unique_items.append(it)
-
-        unique_items.sort(key=lambda x: (0 if x["due_ts"] else 1, x["due_ts"] or ""))
-        items = unique_items
-
-        # Save cache atomically
-        write_json_file(cache_file, {
-            "_ts": time_module.time(),
+        items = list(cached.get("items", []))
+        if course_id:
+            items = [i for i in items if f"courseId={course_id}" in i.get("url", "")]
+        return {
+            "ok": True,
             "items": items,
-            "courses": courses,
-            "sync_complete": True,
-        })
+            "cached": True,
+            "sync_complete": bool(cached.get("sync_complete", True)),
+        }
 
-    if course_id:
-        items = [i for i in items if f"courseId={course_id}" in i.get("url", "")]
+    result, auth_expired = _fetch_assignments_live(username, token, cache_file, course_id)
+    if auth_expired:
+        logger.info("Ketangpai token expired for %s, attempting silent reauth", username)
+        new_token = _try_auto_reauth(username)
+        if not new_token:
+            return _needs_reauth_response(cache_file, course_id)
+        result, auth_expired = _fetch_assignments_live(username, new_token, cache_file, course_id)
+        if auth_expired:
+            return _needs_reauth_response(cache_file, course_id)
 
-    return {
-        "ok": True,
-        "items": items,
-        "cached": cached is not None,
-        "sync_complete": bool(cached.get("sync_complete", True)) if cached is not None else True,
-    }
+    return result
 
 
 def _fallback_assignments_cache(cache_file, course_id):
@@ -567,10 +747,7 @@ def _fallback_assignments_cache(cache_file, course_id):
         return None
     try:
         cached = read_json_file(cache_file, {})
-        items = [
-            i for i in cached.get("items", [])
-            if not (i.get("type_raw") == "assignment" and _is_homework_completed(i))
-        ]
+        items = list(cached.get("items", []))
         if course_id:
             items = [i for i in items if f"courseId={course_id}" in i.get("url", "")]
         return {"ok": True, "items": items, "cached": True, "stale": True, "sync_complete": False}

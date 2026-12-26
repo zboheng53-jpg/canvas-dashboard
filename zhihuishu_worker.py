@@ -160,17 +160,36 @@ def _run_scheduled_cycle(username, now=None, force_fetch=False, expected_owner=N
     last_fetch_at = status.get('last_fetch_at')
     should_fetch = force_fetch or not last_fetch_at or (now - float(last_fetch_at)) >= FETCH_INTERVAL_SECONDS
     browser = _browser_module()
-    if hasattr(browser, 'run_user_cycle'):
-        result = browser.run_user_cycle(username, should_fetch=should_fetch, force_fetch=force_fetch, now=now)
-        session_ok = bool(result.get('session_ok'))
-        fetch_res = result.get('fetch_result')
-    else:
-        session_ok = browser.check_session(username)
-        fetch_res = None
-        if session_ok:
-            browser.keepalive(username)
-            if should_fetch:
-                fetch_res = browser.fetch_assignments(username)
+    session_ok = False
+    fetch_res = None
+    used_fast_path = False
+
+    # Fast Path: try direct JSON API using exported cookies + course_meta before launching Chromium
+    if should_fetch and hasattr(browser, 'fetch_assignments_via_api') and hasattr(browser, 'load_api_session_meta'):
+        try:
+            cookies, course_meta = browser.load_api_session_meta(username)
+            if cookies and course_meta:
+                api_res = browser.fetch_assignments_via_api(cookies, course_meta)
+                if api_res is not None and (getattr(api_res, "ok", False) if hasattr(api_res, "ok") else bool(api_res.get("ok") if isinstance(api_res, dict) else False)):
+                    session_ok = True
+                    fetch_res = api_res
+                    used_fast_path = True
+                    logger.info("Zhihuishu fast-path API fetch succeeded for %s", username)
+        except Exception as exc:
+            logger.debug("Zhihuishu fast-path API failed for %s, falling back to browser: %s", username, exc)
+
+    if not used_fast_path:
+        if hasattr(browser, 'run_user_cycle'):
+            result = browser.run_user_cycle(username, should_fetch=should_fetch, force_fetch=force_fetch, now=now)
+            session_ok = bool(result.get('session_ok'))
+            fetch_res = result.get('fetch_result')
+        else:
+            session_ok = browser.check_session(username)
+            fetch_res = None
+            if session_ok:
+                browser.keepalive(username)
+                if should_fetch:
+                    fetch_res = browser.fetch_assignments(username)
     with auth.account_operation(username, zhihuishu_store.DATA_DIR):
         if authoritative and auth.session_identity(username) != identity:
             return False
