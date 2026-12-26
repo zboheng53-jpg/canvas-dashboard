@@ -16,7 +16,8 @@ import auth
 from icalendar import Calendar
 from urllib.parse import urlsplit
 
-from platform_state import PlatformStateStore
+from platform_state import PlatformStateStore, filter_retention_candidates, state_to_retention_map
+from platforms.base import merge_platform_items_with_retention
 from storage import locked_json_update, read_json_file, write_json_file
 from time_semantics import SHANGHAI_TZ, now_shanghai, parse_due
 from user_paths import user_dir
@@ -254,6 +255,22 @@ def update_override(username, item_id, patch=None, restore=False):
     return _state_store.update_override(username, resolve_item_id(username, item_id), patch, restore)
 
 
+def _merge_canvas_items_with_retention(username: str, fresh_items: list[dict]) -> list[dict]:
+    cache_file = user_dir(username) / "canvas_cache.json"
+    existing_items = read_json_file(cache_file, []) if cache_file.exists() else []
+    if not isinstance(existing_items, list):
+        existing_items = []
+    local_states = state_to_retention_map(_state_store.load(username))
+    merged = merge_platform_items_with_retention(
+        filter_retention_candidates(existing_items, fresh_items),
+        fresh_items,
+        local_states,
+        now_shanghai(),
+    )
+    merged.sort(key=lambda x: (0 if x.get("due_ts") else 1, x.get("due_ts") or ""))
+    return merged
+
+
 def fetch_canvas_planner(username):
     """Fetch incomplete planner items from the Canvas iCal feed."""
     feed_url = get_feed_url(username)
@@ -271,13 +288,21 @@ def fetch_canvas_planner(username):
         resp = requests.get(feed_url, timeout=30, allow_redirects=False)
         if resp.status_code != 200:
             logger.warning(f"Calendar feed returned {resp.status_code}")
-            return _fallback_cache(username)
+            fallback = _fallback_cache(username)
+            if resp.status_code in (401, 403):
+                fallback.update(
+                    code="needs_reauth",
+                    needs_reauth=True,
+                    error="Canvas 日历链接已失效或无权限，请重新配置",
+                )
+            return fallback
 
         items = _parse_ical(resp.text)
         _migrate_state_from_cache(username, items)
+        merged = _merge_canvas_items_with_retention(username, items)
         cache_file = user_dir(username) / "canvas_cache.json"
-        write_json_file(cache_file, items)
-        return {"ok": True, "data": items, "cached": False}
+        write_json_file(cache_file, merged)
+        return {"ok": True, "data": merged, "cached": False}
 
     except requests.RequestException as e:
         logger.warning("Calendar feed request failed (%s)", type(e).__name__)
@@ -354,6 +379,8 @@ def _parse_ical(raw):
             "due_date_only": due_date_only,
             "type": "作业",
             "type_raw": "assignment",
+            "item_type": "assignment",
+            "remote_status": "unknown",
             "url": url,
         })
 
@@ -437,10 +464,18 @@ def _run_background_refresh(username: str, initial_identity=None, revision=None)
     if not feed_url:
         return
     valid, error = validate_feed_url(feed_url)
+    needs_reauth = False
+    error_code = None
+    error_message = "Canvas 刷新失败，已保留上次数据"
     try:
         if not valid:
             raise ValueError("invalid_feed_url")
         resp = requests.get(feed_url, timeout=30, allow_redirects=False)
+        if resp.status_code in (401, 403):
+            needs_reauth = True
+            error_code = "needs_reauth"
+            error_message = "Canvas 日历链接已失效或无权限，请重新配置"
+            raise ValueError(f"http_{resp.status_code}")
         if resp.status_code != 200:
             raise ValueError(f"http_{resp.status_code}")
         items = _parse_ical(resp.text)
@@ -450,17 +485,20 @@ def _run_background_refresh(username: str, initial_identity=None, revision=None)
                 platform_sync.record_result(
                     username, "canvas", ok=False,
                     has_cache=(user_dir(username) / "canvas_cache.json").exists(),
-                    error_code=type(exc).__name__, error_message="Canvas 刷新失败，已保留上次数据",
+                    error_code=error_code or type(exc).__name__,
+                    error_message=error_message,
+                    needs_reauth=needs_reauth,
                 )
-        return {"ok": False}
+        return {"ok": False, **({"code": "needs_reauth", "needs_reauth": True} if needs_reauth else {})}
 
     # Check identity and connection before writeback!
     with auth.account_operation(username):
         if http_sync.get_account_identity(username) != initial_identity or not has_feed_url(username) or _connection_revision(username) != revision:
             return
         _migrate_state_from_cache(username, items)
+        merged = _merge_canvas_items_with_retention(username, items)
         cache_file = user_dir(username) / "canvas_cache.json"
-        write_json_file(cache_file, items)
+        write_json_file(cache_file, merged)
         platform_sync.record_result(username, "canvas", ok=True, has_cache=True)
 
 

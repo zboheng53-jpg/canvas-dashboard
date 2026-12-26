@@ -269,10 +269,14 @@ class PlatformStateStore:
                 _clear_archived()
                 if snapshot:
                     snap = state.setdefault("completed_items", {}).setdefault(str(item_id), {
-                        field: snapshot[field] for field in ("id", "title", "course", "due_ts", "due_str", "type", "url", "remote_status")
+                        field: snapshot[field]
+                        for field in ("id", "title", "course", "due_ts", "due_str", "type", "item_type", "url", "remote_status")
                         if field in snapshot
                     })
                     if isinstance(snap, dict):
+                        for field in ("item_type", "remote_status"):
+                            if field in snapshot and field not in snap:
+                                snap[field] = snapshot[field]
                         snap["completed_at"] = now_iso
                 elif isinstance((state.get("completed_items") or {}).get(str(item_id)), dict):
                     state["completed_items"][str(item_id)]["completed_at"] = now_iso
@@ -545,6 +549,58 @@ def _auto_delete_expired_hidden(items: list[dict], state: dict, now: datetime) -
         if item_id not in state["deleted"]:
             state["deleted"].append(item_id)
     return expired_ids
+
+
+def state_to_retention_map(state: dict | None) -> dict[str, dict]:
+    """Convert a PlatformStateStore state dict into the per-item map expected by
+    ``platforms.base.merge_platform_items_with_retention()``.
+    """
+    if not isinstance(state, dict):
+        return {}
+    hidden = {str(x) for x in (state.get("hidden") or [])}
+    deleted = {str(x) for x in (state.get("deleted") or [])}
+    expired_deleted = {str(x) for x in (state.get("expired_deleted") or [])}
+    completed = {str(x) for x in (state.get("completed") or [])}
+    reopened = {str(x) for x in (state.get("reopened") or [])}
+    all_ids = hidden | deleted | expired_deleted | completed | reopened
+    result: dict[str, dict] = {}
+    for item_id in all_ids:
+        local_completion = (
+            "completed"
+            if item_id in completed
+            else ("reopened" if item_id in reopened else "none")
+        )
+        result[item_id] = {
+            "ignored": item_id in hidden,
+            "deleted": item_id in deleted,
+            "expired_deleted": item_id in expired_deleted,
+            "local_completion": local_completion,
+        }
+    return result
+
+
+def filter_retention_candidates(
+    existing_items: list[dict] | None,
+    incoming_items: list[dict] | None,
+) -> list[dict]:
+    """Keep existing items that still exist upstream (preserving first_seen_at)
+    or carry a deadline anchor eligible for 30-day overdue retention.
+    """
+    incoming_ids = {
+        str(it["id"])
+        for it in (incoming_items or ())
+        if isinstance(it, dict) and it.get("id") is not None
+    }
+    candidates: list[dict] = []
+    for it in existing_items or ():
+        if not isinstance(it, dict) or it.get("id") is None:
+            continue
+        if str(it["id"]) in incoming_ids:
+            candidates.append(it)
+            continue
+        if it.get("due_effective_ts") or it.get("due_ts") or it.get("due_date") or it.get("due"):
+            candidates.append(it)
+    return candidates
 
 
 def include_completed_items(items, state):

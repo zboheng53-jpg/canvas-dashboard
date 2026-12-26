@@ -31,8 +31,10 @@ import settings
 import platform_sync
 import http_sync
 import auth
-from platform_state import PlatformStateStore
+from platform_state import PlatformStateStore, filter_retention_candidates, state_to_retention_map
+from platforms.base import merge_platform_items_with_retention
 from storage import locked_json_update, read_json_file, write_json_file, load_or_create_bytes, delete_file
+from time_semantics import now_shanghai
 from user_paths import DATA_DIR, user_dir
 
 logger = logging.getLogger(__name__)
@@ -1187,6 +1189,15 @@ def fetch_assignments(
 
     courses, all_assignments = parse_assignments_html(asg_html)
     all_todos = build_assignment_todos(all_assignments)
+    old_items = cached_payload.get("items", []) if isinstance(cached_payload, dict) else []
+    local_states = state_to_retention_map(load_state(username))
+    all_todos = merge_platform_items_with_retention(
+        filter_retention_candidates(old_items, all_todos),
+        all_todos,
+        local_states,
+        now_shanghai(),
+    )
+    all_todos.sort(key=lambda t: (0 if t.get("due_ts") else 1, t.get("due_ts") or "9999-99-99"))
 
     _save_courses(username, courses)
     _save_cache_payload(username, all_todos, courses)

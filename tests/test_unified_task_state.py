@@ -431,3 +431,89 @@ def test_frontend_ignored_split_unsubmitted_warning_and_shanghai_tz_browser(live
         assert tz_check["midnightDay"] == "2026-12-09"
     finally:
         page.close()
+
+
+def test_completed_items_snapshot_preserves_item_type_and_remote_status_after_upstream_drop(isolated_data):
+    store = PlatformStateStore(
+        lambda u: user_paths.user_dir(u) / "haoke_state.json",
+        int,
+        cache_filename="haoke_cache.json",
+    )
+    write_json_file(
+        user_paths.user_dir("alice") / "haoke_cache.json",
+        [
+            {
+                "id": 301,
+                "title": "第3周课件",
+                "course": "操作系统",
+                "due_ts": "2026-12-10T23:59:00+08:00",
+                "type": "资料",
+                "item_type": "material",
+                "remote_status": "pending",
+            },
+            {
+                "id": 302,
+                "title": "随堂小测",
+                "course": "操作系统",
+                "due_ts": "2026-12-10T23:59:00+08:00",
+                "type": "测验",
+                "item_type": "quiz",
+                "remote_status": "submitted",
+            },
+        ],
+    )
+
+    store.update("alice", "complete", 301, actor="web")
+    store.update("alice", "complete", 302, actor="web")
+    loaded = store.load("alice")
+    assert loaded["completed_items"]["301"]["item_type"] == "material"
+    assert loaded["completed_items"]["301"]["remote_status"] == "pending"
+    assert loaded["completed_items"]["302"]["item_type"] == "quiz"
+    assert loaded["completed_items"]["302"]["remote_status"] == "submitted"
+
+    # Simulate both items disappearing from upstream cache
+    resp = build_platform_todos_response({"ok": True, "data": []}, loaded)
+    by_id = {it["id"]: it for it in resp["data"]}
+    assert by_id[301]["item_type"] == "material"
+    assert by_id[301]["remote_status"] == "pending"
+    assert by_id[301]["unsubmitted_warning"] is True
+    assert by_id[302]["item_type"] == "quiz"
+    assert by_id[302]["remote_status"] == "submitted"
+    assert by_id[302]["unsubmitted_warning"] is False
+
+
+def test_agent_ledger_snapshot_preserves_item_type_and_remote_status(isolated_data):
+    user_dir = user_paths.user_dir("alice")
+    write_json_file(
+        user_dir / "haoke_cache.json",
+        [
+            {
+                "id": 501,
+                "title": "章节测验",
+                "course": "算法",
+                "due_ts": "2026-12-20T23:59:00+08:00",
+                "item_type": "quiz",
+                "remote_status": "pending",
+                "url": "",
+                "description": "",
+            }
+        ],
+    )
+    agent_ledger.record(
+        "alice",
+        "haoke",
+        {"connection_state": "connected", "consecutive_failures": 0, "last_attempt_at": "2026-12-10T00:00:00+08:00"},
+        successful=True,
+    )
+    snaps = read_json_file(user_dir / "agent_snapshots.json", {})
+    item_snap = snaps["haoke"]["items"]["haoke:501"]
+    assert item_snap["item_type"] == "quiz"
+    assert item_snap["remote_status"] == "pending"
+
+    cursor = agent_ledger.changes("alice")["cursor"]
+    agent_ledger.record_local_state("alice", "haoke", 501, action="complete", actor="web")
+    delta = agent_ledger.changes("alice", cursor)
+    ev = delta["events"][-1]
+    assert ev["type"] == "assignment_completed"
+    assert ev["item_type"] == "quiz"
+    assert ev["remote_status"] == "pending"

@@ -588,3 +588,410 @@ def test_platform_http_records_needs_reauth_state(tmp_path, monkeypatch, platfor
     st = platform_sync.get("alice", platform_name)
     assert st["connection_state"] == "needs_reauth"
     assert st["error_code"] == "needs_reauth"
+
+
+# =====================================================================
+# 7. Phase 4 wiring: remember_password route passthrough
+# =====================================================================
+
+
+def test_api_zxm_and_ktp_login_password_passthrough_remember_password(isolated_data, monkeypatch):
+    import app as dashboard_app
+    import auth
+    from operation_helpers import operation_client
+
+    auth.register("remuser", "password123")
+    monkeypatch.setitem(dashboard_app.app.config, "TESTING", True)
+
+    zxm_tok = _fake_jwt("zxm_rem")
+
+    def fake_login_post(url, **kw):
+        resp = MagicMock(status_code=200)
+        if "/sys/mLogin" in url:
+            resp.json.return_value = {"success": True, "result": {"token": zxm_tok}}
+            return resp
+        if "/UserApi/login" in url:
+            resp.json.return_value = {"status": 1, "data": {"token": "ktp_rem_tok"}}
+            return resp
+        raise AssertionError(f"Unexpected POST url: {url}")
+
+    monkeypatch.setattr(zhixuemeng_client.requests, "post", fake_login_post)
+
+    with operation_client(dashboard_app.app) as client:
+        identity = auth.session_identity("remuser")
+        with client.session_transaction() as sess:
+            sess["username"] = "remuser"
+            sess["account_id"] = identity[0]
+            sess["session_version"] = identity[1]
+            sess["_csrf_token"] = "csrf-rem"
+        headers = {"X-CSRF-Token": "csrf-rem"}
+
+        # 1. Zhixuemeng remember_password=True persists encrypted credentials
+        r1 = client.post(
+            "/api/zhixuemeng/login-password",
+            json={"username": "zxm_rem", "password": "zxm_secret", "remember_password": True},
+            headers=headers,
+        )
+        assert r1.status_code == 200 and r1.get_json()["ok"] is True
+        assert zhixuemeng_client._load_saved_credentials("remuser") == ("zxm_rem", "zxm_secret")
+
+        # 2. Zhixuemeng remember_password=False clears saved credentials
+        r2 = client.post(
+            "/api/zhixuemeng/login-password",
+            json={"username": "zxm_rem", "password": "zxm_secret", "remember_password": False},
+            headers=headers,
+        )
+        assert r2.status_code == 200 and r2.get_json()["ok"] is True
+        assert zhixuemeng_client._load_saved_credentials("remuser") == (None, None)
+
+        # 3. Ketangpai remember_password=True persists encrypted credentials
+        r3 = client.post(
+            "/api/ketangpai/login-password",
+            json={"account": "ktp@example.com", "password": "ktp_secret", "remember_password": True},
+            headers=headers,
+        )
+        assert r3.status_code == 200 and r3.get_json()["ok"] is True
+        assert ketangpai_client._load_saved_credentials("remuser") == ("ktp@example.com", "ktp_secret")
+
+        # 4. Ketangpai default (omitted remember_password) clears saved credentials
+        r4 = client.post(
+            "/api/ketangpai/login-password",
+            json={"account": "ktp@example.com", "password": "ktp_secret"},
+            headers=headers,
+        )
+        assert r4.status_code == 200 and r4.get_json()["ok"] is True
+        assert ketangpai_client._load_saved_credentials("remuser") == (None, None)
+
+
+# =====================================================================
+# 8. Phase 4 wiring: background start_refresh() auto-reauth under write_check
+# =====================================================================
+
+
+@pytest.mark.parametrize("platform_name", ["ketangpai", "zhixuemeng"])
+def test_platform_http_start_refresh_auto_reauth_succeeds_under_write_check(
+    isolated_data, monkeypatch, platform_name
+):
+    import time
+    import auth
+    import http_sync
+    import user_paths
+
+    auth.register("alice", "password123")
+    monkeypatch.setattr(http_sync, "_platforms", {})
+
+    if platform_name == "ketangpai":
+        old_tok = "ktp_tok_expired"
+        new_tok = "ktp_tok_renewed"
+        login_tokens = iter([old_tok, new_tok])
+
+        def fake_ktp_post(url, **kw):
+            resp = MagicMock(status_code=200)
+            if "/UserApi/login" in url:
+                resp.json.return_value = {"status": 1, "data": {"token": next(login_tokens)}}
+                return resp
+            tok = kw.get("headers", {}).get("token")
+            if tok == old_tok:
+                resp.status_code = 401
+                resp.json.return_value = {"status": 0, "code": 401, "message": "token已过期"}
+                return resp
+            if "/courseApi/simpleLists" in url:
+                resp.json.return_value = {
+                    "status": 1,
+                    "data": {
+                        "toplists": [],
+                        "lists": [{"id": "c1", "coursename": "软件工程", "fixTerm": "202620271", "classending": "0"}],
+                    },
+                }
+                return resp
+            payload = kw.get("json", {})
+            if payload.get("contenttype") == 4:
+                resp.json.return_value = {
+                    "status": 1,
+                    "data": {
+                        "pageTotal": 1,
+                        "lists": [{"id": "hw99", "title": "续期后作业", "endtime": "2099-01-10 23:59:00", "mstatus": 0}],
+                    },
+                }
+            else:
+                resp.json.return_value = {"status": 1, "data": {"pageTotal": 1, "lists": []}}
+            return resp
+
+        monkeypatch.setattr(ketangpai_client.requests, "post", fake_ktp_post)
+        assert ketangpai_client.password_login("alice", "u@test.com", "secret", remember_password=True)["ok"] is True
+        rev_before = read_json_file(user_paths.user_dir("alice") / "config.json", {})["ketangpai_connection_revision"]
+        assert rev_before == 1
+        expected_id = "ktp_hw_hw99"
+        cache_path = user_paths.user_dir("alice") / "ketangpai_cache.json"
+        rev_key = "ketangpai_connection_revision"
+        client_mod = ketangpai_client
+    else:
+        old_tok = _fake_jwt("zxm_u1")
+        new_tok = _fake_jwt("zxm_u1") + "_renewed"
+        login_tokens = iter([old_tok, new_tok])
+
+        def fake_zxm_post(url, **kw):
+            resp = MagicMock(status_code=200)
+            resp.json.return_value = {"success": True, "result": {"token": next(login_tokens)}}
+            return resp
+
+        def fake_zxm_get(url, **kw):
+            tok = kw.get("headers", {}).get("X-Access-Token")
+            if tok == old_tok:
+                resp = MagicMock(status_code=401)
+                resp.json.return_value = {"success": False, "code": 401, "message": "Token失效"}
+                return resp
+            resp = MagicMock(status_code=200)
+            if "/edu/eduCourseUser/list" in url:
+                resp.json.return_value = {
+                    "success": True,
+                    "result": {"records": [{"courseCode": "C1", "courseName": "高等数学", "semester_dictText": "2026-2027第一学期"}]},
+                }
+            else:
+                resp.json.return_value = {
+                    "success": True,
+                    "result": {
+                        "records": [{
+                            "id": "w99",
+                            "title": "续期后智学盟作业",
+                            "courseName": "高等数学",
+                            "endTime": "2099-01-10 23:59:59",
+                            "workCls": "10",
+                            "workCls_dictText": "作业",
+                            "submitStatus": 0,
+                        }]
+                    },
+                }
+            return resp
+
+        monkeypatch.setattr(zhixuemeng_client.requests, "post", fake_zxm_post)
+        monkeypatch.setattr(zhixuemeng_client.requests, "get", fake_zxm_get)
+        assert zhixuemeng_client.password_login("alice", "zxm_u1", "secret", remember_password=True)["ok"] is True
+        rev_before = read_json_file(user_paths.user_dir("alice") / "config.json", {})["zhixuemeng_connection_revision"]
+        assert rev_before == 1
+        expected_id = "zxm_w99"
+        cache_path = user_paths.user_dir("alice") / "zhixuemeng_cache.json"
+        rev_key = "zhixuemeng_connection_revision"
+        client_mod = zhixuemeng_client
+
+    # Run REAL platform_http.start_refresh() with REAL http_sync + write_check!
+    assert platform_http.start_refresh("alice", platform_name) is True
+    deadline = time.monotonic() + 5.0
+    while http_sync.is_refreshing("alice", platform_name) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not http_sync.is_refreshing("alice", platform_name)
+
+    # Silent auto-reauth must NOT bump connection revision and must NOT self-cancel!
+    cfg = read_json_file(user_paths.user_dir("alice") / "config.json", {})
+    assert cfg[rev_key] == rev_before
+    assert client_mod._load_token("alice") == new_tok
+
+    cached = read_json_file(cache_path, {})
+    assert [it["id"] for it in cached.get("items", [])] == [expected_id]
+
+    sync_state = platform_sync.get("alice", platform_name)
+    assert sync_state["connection_state"] == "connected"
+    assert sync_state["error_code"] is None
+    assert sync_state["last_success_at"] is not None
+
+    stats = http_sync.snapshot()["platforms"][platform_name]
+    assert stats["cancelled"] == 0
+    assert stats["success"] >= 1
+
+
+def test_save_token_bump_revision_flag_and_concurrent_logout_still_cancels(isolated_data, monkeypatch):
+    import time
+    import auth
+    import http_sync
+    import user_paths
+
+    auth.register("alice", "password123")
+    monkeypatch.setattr(http_sync, "_platforms", {})
+
+    # Direct unit check of bump_revision flag on both clients
+    ketangpai_client._save_token("alice", "t1")
+    ketangpai_client._save_token("alice", "t2", bump_revision=False)
+    zhixuemeng_client._save_token("alice", "z1")
+    zhixuemeng_client._save_token("alice", "z2", bump_revision=False)
+    cfg = read_json_file(user_paths.user_dir("alice") / "config.json", {})
+    assert cfg["ketangpai_connection_revision"] == 1
+    assert cfg["zhixuemeng_connection_revision"] == 1
+
+    # Explicit logout mid-flight during auto-reauth MUST still cancel writeback
+    def fake_ktp_post(url, **kw):
+        resp = MagicMock(status_code=200)
+        if "/UserApi/login" in url:
+            if kw.get("json", {}).get("email") == "u@test.com" and ketangpai_client._load_token("alice") == "expired_t":
+                ketangpai_client.logout("alice")
+            resp.json.return_value = {"status": 1, "data": {"token": "reauth_after_logout"}}
+            return resp
+        resp.status_code = 401
+        resp.json.return_value = {"status": 0, "code": 401, "message": "token过期"}
+        return resp
+
+    monkeypatch.setattr(ketangpai_client.requests, "post", fake_ktp_post)
+    ketangpai_client._save_credentials("alice", "u@test.com", "secret")
+    ketangpai_client._save_token("alice", "expired_t")
+
+    assert platform_http.start_refresh("alice", "ketangpai") is True
+    deadline = time.monotonic() + 5.0
+    while http_sync.is_refreshing("alice", "ketangpai") and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not ketangpai_client.has_token("alice")
+    assert http_sync.snapshot()["platforms"]["ketangpai"]["cancelled"] >= 1
+
+
+# =====================================================================
+# 9. Phase 4 wiring: unified 30-day retention merge across platforms
+# =====================================================================
+
+
+def test_unified_30d_retention_respects_local_state_across_platforms(isolated_data, monkeypatch):
+    import auth
+    import user_paths
+    from time_semantics import now_shanghai
+
+    auth.register("alice", "password123")
+    now_dt = now_shanghai()
+    within_10d = (now_dt - timedelta(days=10)).isoformat()
+    expired_45d = (now_dt - timedelta(days=45)).isoformat()
+    future_5d = (now_dt + timedelta(days=5)).isoformat()
+
+    # 1) Haoke: retains unfinished & locally reopened within 30d; excludes locally completed, hidden, submitted, >30d; keeps int IDs
+    haoke_cache = user_paths.user_dir("alice") / "haoke_cache.json"
+    write_json_file(haoke_cache, [
+        {"id": 10, "title": "未完成留存", "due_ts": within_10d, "remote_status": "pending"},
+        {"id": 11, "title": "本地已完成", "due_ts": within_10d, "remote_status": "pending"},
+        {"id": 12, "title": "本地已忽略", "due_ts": within_10d, "remote_status": "pending"},
+        {"id": 13, "title": "重开已交项", "due_ts": within_10d, "remote_status": "submitted"},
+        {"id": 14, "title": "远端已交项", "due_ts": within_10d, "remote_status": "submitted"},
+        {"id": 15, "title": "超30天未完成", "due_ts": expired_45d, "remote_status": "pending"},
+    ])
+    haoke_client.save_state("alice", {
+        "completed": [11],
+        "hidden": [12],
+        "reopened": [13],
+        "deleted": [],
+        "highlighted": [],
+        "overrides": {},
+    })
+    monkeypatch.setattr(haoke_client, "has_credentials", lambda u: True)
+    monkeypatch.setattr(haoke_client, "_get_token", lambda u: "tok")
+    monkeypatch.setattr(haoke_client, "_fetch_all_todos", lambda tok: [
+        {"id": 20, "title": "新作业", "due_ts": future_5d, "remote_status": "pending"}
+    ])
+    h_res = haoke_client.fetch_haoke_todos("alice", publish=True)
+    assert h_res["ok"] is True
+    h_by_id = {it["id"]: it for it in h_res["data"]}
+    assert set(h_by_id) == {10, 13, 20}
+    assert all(isinstance(k, int) for k in h_by_id)
+    assert h_by_id[10]["retained_after_upstream_drop"] is True
+    assert h_by_id[13]["retained_after_upstream_drop"] is True
+    assert h_by_id[20]["retained_after_upstream_drop"] is False
+
+    # 2) Ketangpai: retains unfinished within 30d, excludes completed/hidden/>30d
+    ktp_cache = user_paths.user_dir("alice") / "ketangpai_cache.json"
+    ketangpai_client._save_token("alice", "ktp_tok")
+    write_json_file(ktp_cache, {
+        "_ts": 1,
+        "items": [
+            {"id": "ktp_hw_keep", "title": "留存未交", "due_ts": within_10d, "remote_status": "pending", "url": "https://www.ketangpai.com/#/courseHome?courseId=c1&tabActive=4"},
+            {"id": "ktp_hw_done", "title": "本地已完成", "due_ts": within_10d, "remote_status": "pending", "url": "https://www.ketangpai.com/#/courseHome?courseId=c1&tabActive=4"},
+            {"id": "ktp_hw_ign", "title": "本地已忽略", "due_ts": within_10d, "remote_status": "pending", "url": "https://www.ketangpai.com/#/courseHome?courseId=c1&tabActive=4"},
+            {"id": "ktp_hw_old", "title": "超30天", "due_ts": expired_45d, "remote_status": "pending", "url": "https://www.ketangpai.com/#/courseHome?courseId=c1&tabActive=4"},
+        ],
+    })
+    ketangpai_client.save_state("alice", {"completed": ["ktp_hw_done"], "hidden": ["ktp_hw_ign"], "deleted": [], "highlighted": [], "overrides": {}})
+
+    def ktp_post(url, **kw):
+        resp = MagicMock(status_code=200)
+        if "/courseApi/simpleLists" in url:
+            resp.json.return_value = {"status": 1, "data": {"toplists": [], "lists": [{"id": "c1", "coursename": "C1", "fixTerm": "202620271", "classending": "0"}]}}
+        elif kw.get("json", {}).get("contenttype") == 4:
+            resp.json.return_value = {"status": 1, "data": {"pageTotal": 1, "lists": [{"id": "fresh", "title": "新作业", "endtime": future_5d[:19].replace("T", " "), "mstatus": 0}]}}
+        else:
+            resp.json.return_value = {"status": 1, "data": {"pageTotal": 1, "lists": []}}
+        return resp
+
+    monkeypatch.setattr(ketangpai_client.requests, "post", ktp_post)
+    k_res = ketangpai_client.fetch_assignments("alice", force_fetch=True)
+    assert k_res["ok"] is True
+    k_by_id = {it["id"]: it for it in k_res["items"]}
+    assert set(k_by_id) == {"ktp_hw_keep", "ktp_hw_fresh"}
+    assert k_by_id["ktp_hw_keep"]["retained_after_upstream_drop"] is True
+
+    # 3) Zhixuemeng: retains unfinished within 30d for same _user, excludes completed/hidden/>30d
+    zxm_tok = _fake_jwt("zxm_alice")
+    zhixuemeng_client._save_token("alice", zxm_tok)
+    write_json_file(user_paths.user_dir("alice") / "zhixuemeng_cache.json", {
+        "_ts": 1,
+        "_user": "zxm_alice",
+        "items": [
+            {"id": "zxm_keep", "title": "留存未交", "due_ts": within_10d, "remote_status": "pending", "url": "https://h5.zhixuemeng.com/#/pages/class/banji_bjzy?courseCode=C1"},
+            {"id": "zxm_done", "title": "本地已完成", "due_ts": within_10d, "remote_status": "pending", "url": "https://h5.zhixuemeng.com/#/pages/class/banji_bjzy?courseCode=C1"},
+            {"id": "zxm_old", "title": "超30天", "due_ts": expired_45d, "remote_status": "pending", "url": "https://h5.zhixuemeng.com/#/pages/class/banji_bjzy?courseCode=C1"},
+        ],
+    })
+    zhixuemeng_client.save_state("alice", {"completed": ["zxm_done"], "hidden": [], "deleted": [], "highlighted": [], "overrides": {}})
+
+    def zxm_get(url, **kw):
+        resp = MagicMock(status_code=200)
+        if "/edu/eduCourseUser/list" in url:
+            resp.json.return_value = {"success": True, "result": {"records": [{"courseCode": "C1", "courseName": "数学"}]}}
+        else:
+            resp.json.return_value = {"success": True, "result": {"records": [{"id": "fresh", "title": "新作业", "courseName": "数学", "endTime": future_5d[:19].replace("T", " "), "workCls": "10", "submitStatus": 0}]}}
+        return resp
+
+    monkeypatch.setattr(zhixuemeng_client.requests, "get", zxm_get)
+    z_res = zhixuemeng_client.fetch_assignments("alice", force_fetch=True)
+    assert z_res["ok"] is True
+    z_by_id = {it["id"]: it for it in z_res["items"]}
+    assert set(z_by_id) == {"zxm_keep", "zxm_fresh"}
+    assert z_by_id["zxm_keep"]["retained_after_upstream_drop"] is True
+
+    # 4) Zhihuishu worker: retains unfinished within 30d, excludes completed/hidden/>30d
+    zhihuishu_store.save_status("alice", {"session": "active", "last_fetch_at": 0})
+    zhihuishu_store.save_cache("alice", [
+        {"id": "zhs_keep", "title": "留存未交", "due_ts": within_10d, "remote_status": "pending"},
+        {"id": "zhs_ign", "title": "本地已忽略", "due_ts": within_10d, "remote_status": "pending"},
+        {"id": "zhs_old", "title": "超30天", "due_ts": expired_45d, "remote_status": "pending"},
+    ])
+    zhihuishu_store.save_state("alice", {"completed": [], "hidden": ["zhs_ign"], "deleted": [], "highlighted": [], "overrides": {}})
+
+    class RetentionZhsBrowser:
+        @staticmethod
+        def run_user_cycle(username, should_fetch=True, force_fetch=False, now=None):
+            return {
+                "session_ok": True,
+                "fetch_result": zhihuishu_browser.AssignmentFetchResult(
+                    [{"id": "zhs_fresh", "title": "新作业", "due_ts": future_5d, "remote_status": "pending"}],
+                    ok=True,
+                ),
+            }
+
+    monkeypatch.setattr(zhihuishu_worker, "zhihuishu_browser", RetentionZhsBrowser, raising=False)
+    assert zhihuishu_worker._run_scheduled_cycle("alice", now=now_dt.timestamp(), force_fetch=True) is True
+    zhs_by_id = {it["id"]: it for it in zhihuishu_store.load_cache("alice")["items"]}
+    assert set(zhs_by_id) == {"zhs_keep", "zhs_fresh"}
+    assert zhs_by_id["zhs_keep"]["retained_after_upstream_drop"] is True
+
+    # 5) Tongji OJ: retains unfinished within 30d when dropped from HTML, excludes completed/hidden/>30d
+    tongji_oj_client.save_credentials("alice", "2550001", "pwd")
+    tongji_oj_client._save_cache_payload("alice", [
+        {"id": "tjoj_keep", "title": "留存OJ", "course_id": "45", "due_ts": within_10d, "remote_status": "unknown"},
+        {"id": "tjoj_done", "title": "已完成OJ", "course_id": "45", "due_ts": within_10d, "remote_status": "unknown"},
+        {"id": "tjoj_old", "title": "超30天OJ", "course_id": "45", "due_ts": expired_45d, "remote_status": "unknown"},
+    ], [{"id": "45", "name": "数据结构"}])
+    tongji_oj_client.save_state("alice", {"completed": ["tjoj_done"], "hidden": [], "deleted": [], "highlighted": [], "overrides": {}})
+    fresh_html = f"""
+    <h2 id="course_btn" data-id="45"><a>45: 数据结构</a></h2>
+    <div id="course45"><table class="sharif_table"><thead><tr><th>A</th></tr></thead><tbody>
+      <tr><td>新OJ作业</td><td>Default</td><td><a href="/assignments/problems_list/999">2 problems</a></td><td>0</td><td>100%</td><td>2026-01-01 00:00:00</td><td>{future_5d[:19].replace("T", " ")}</td><td>Open</td></tr>
+    </tbody></table></div>
+    """
+    monkeypatch.setattr(tongji_oj_client, "_fetch_authenticated_assignments", lambda u: (fresh_html, None))
+    oj_res = tongji_oj_client.fetch_assignments("alice", force_fetch=True)
+    assert oj_res["ok"] is True
+    oj_by_id = {it["id"]: it for it in oj_res["items"]}
+    assert set(oj_by_id) == {"tjoj_keep", "tjoj_999"}
+    assert oj_by_id["tjoj_keep"]["retained_after_upstream_drop"] is True

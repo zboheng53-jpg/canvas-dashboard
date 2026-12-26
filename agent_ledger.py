@@ -140,7 +140,10 @@ def _snapshot(username, source):
         if not isinstance(item, dict) or item.get("id") is None:
             return None
         key = assignment_id(source, item["id"])
-        result[key] = {field: item.get(field) for field in ("title", "course", "due_ts", "url", "description")}
+        result[key] = {
+            field: item.get(field)
+            for field in ("title", "course", "due_ts", "url", "description", "item_type", "remote_status")
+        }
     return result
 
 
@@ -248,6 +251,10 @@ def record(username, source, status, *, successful=False, attempt=False, actor="
                 for item_id, item in snapshot.items():
                     previous_item = previous.get(item_id)
                     event_item = {key: item[key] for key in ("title", "course", "url")}
+                    if item.get("item_type") is not None:
+                        event_item["item_type"] = item["item_type"]
+                    if item.get("remote_status") is not None:
+                        event_item["remote_status"] = item["remote_status"]
                     eid = canonical_entity_id("platform_assignment", item_id, source=source)
                     if previous_item is None:
                         emit("assignment_added", id=item_id, entity_id=eid, due_at=item["due_ts"], **event_item)
@@ -272,6 +279,11 @@ def record(username, source, status, *, successful=False, attempt=False, actor="
                         if missing[item_id] >= 2:
                             item = previous.pop(item_id)
                             eid = canonical_entity_id("platform_assignment", item_id, source=source)
+                            removed_extra = {}
+                            if item.get("item_type") is not None:
+                                removed_extra["item_type"] = item["item_type"]
+                            if item.get("remote_status") is not None:
+                                removed_extra["remote_status"] = item["remote_status"]
                             emit(
                                 "assignment_removed",
                                 id=item_id,
@@ -279,6 +291,7 @@ def record(username, source, status, *, successful=False, attempt=False, actor="
                                 title=item["title"],
                                 course=item["course"],
                                 url=item["url"],
+                                **removed_extra,
                             )
                             del missing[item_id]
                 else:
@@ -340,6 +353,12 @@ def record_local_state(username, source, raw_id, *, action=None, note=None, item
             "due_at": meta.get("due_ts") if "due_ts" in meta else meta.get("due_at", local_snap.get("due_ts")),
             "url": meta.get("url") or local_snap.get("url"),
         }
+        item_type = meta.get("item_type") or local_snap.get("item_type")
+        if item_type is not None:
+            base["item_type"] = item_type
+        remote_status = meta.get("remote_status") or local_snap.get("remote_status")
+        if remote_status is not None:
+            base["remote_status"] = remote_status
 
         def emit(kind, **extra):
             state["sequence"] += 1

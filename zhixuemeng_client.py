@@ -15,9 +15,12 @@ from datetime import datetime, timezone, timedelta
 import requests
 from cryptography.fernet import Fernet
 
+import auth
 import settings
-from platform_state import PlatformStateStore
+from platform_state import PlatformStateStore, filter_retention_candidates, state_to_retention_map
+from platforms.base import merge_platform_items_with_retention
 from storage import load_or_create_bytes, locked_json_update, read_json_file, write_json_file
+from time_semantics import now_shanghai
 from user_paths import user_dir, DATA_DIR
 
 logger = logging.getLogger(__name__)
@@ -115,7 +118,13 @@ def phone_login(username: str, phone: str, captcha: str) -> dict:
         return {"ok": False, "error": f"登录失败: {e}"}
 
 
-def password_login(username: str, zxm_username: str, password: str, remember_password: bool = False) -> dict:
+def password_login(
+    username: str,
+    zxm_username: str,
+    password: str,
+    remember_password: bool = False,
+    bump_revision: bool = True,
+) -> dict:
     """Login with username + password.
 
     When remember_password=True, encrypts and stores credentials for silent token renewal.
@@ -130,13 +139,15 @@ def password_login(username: str, zxm_username: str, password: str, remember_pas
         data = r.json()
         if data.get("success"):
             token = data["result"]["token"]
-            _save_token(username, token)
+            _save_token(username, token, bump_revision=bump_revision)
             if remember_password:
                 _save_credentials(username, zxm_username, password)
             else:
                 _clear_saved_credentials(username)
             return {"ok": True}
         return {"ok": False, "error": data.get("message", "登录失败")}
+    except auth.AccountIdentityChanged:
+        raise
     except Exception as e:
         logger.error(f"Password login failed: {e}")
         return {"ok": False, "error": f"登录失败: {e}"}
@@ -191,18 +202,19 @@ def _try_auto_reauth(username: str) -> str | None:
     zxm_user, password = _load_saved_credentials(username)
     if not zxm_user or not password:
         return None
-    res = password_login(username, zxm_user, password, remember_password=True)
+    res = password_login(username, zxm_user, password, remember_password=True, bump_revision=False)
     if res.get("ok"):
         return _load_token(username)
     return None
 
 
-def _save_token(username: str, token: str):
+def _save_token(username: str, token: str, bump_revision: bool = True):
     config_file = user_dir(username) / "config.json"
     enc = _encrypt_token(token)
     def update(config):
         config["zhixuemeng_token_encrypted"] = enc
-        config["zhixuemeng_connection_revision"] = int(config.get("zhixuemeng_connection_revision", 0)) + 1
+        if bump_revision:
+            config["zhixuemeng_connection_revision"] = int(config.get("zhixuemeng_connection_revision", 0)) + 1
         return config
     locked_json_update(config_file, {}, update)
 
@@ -565,7 +577,27 @@ def _fetch_assignments_live(username: str, token: str, zxm_username: str, cache_
                 return fallback, False
             return {"ok": False, "error": "课程作业同步不完整，已保留上次可信数据", "items": [], "sync_complete": False}, False
 
-        items.sort(key=lambda x: (0 if x["due_ts"] else 1, x["due_ts"] or ""))
+        old_items = []
+        if cache_file.exists():
+            try:
+                old_cache = read_json_file(cache_file, {})
+                if (
+                    isinstance(old_cache, dict)
+                    and isinstance(old_cache.get("items"), list)
+                    and (not old_cache.get("_user") or old_cache.get("_user") == zxm_username)
+                ):
+                    old_items = list(old_cache["items"])
+            except Exception:
+                old_items = []
+
+        local_states = state_to_retention_map(load_state(username))
+        items = merge_platform_items_with_retention(
+            filter_retention_candidates(old_items, items),
+            items,
+            local_states,
+            now_shanghai(),
+        )
+        items.sort(key=lambda x: (0 if x.get("due_ts") else 1, x.get("due_ts") or ""))
         logger.info(f"Fetched {len(items)} assignments from {len(course_codes)} courses")
 
         courses = [{"courseCode": rec.get("courseCode"), "courseName": rec.get("courseName", ""),

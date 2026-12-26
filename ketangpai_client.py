@@ -22,9 +22,12 @@ from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
+import auth
 import settings
-from platform_state import PlatformStateStore
+from platform_state import PlatformStateStore, filter_retention_candidates, state_to_retention_map
+from platforms.base import merge_platform_items_with_retention
 from storage import load_or_create_bytes, locked_json_update, read_json_file, write_json_file
+from time_semantics import now_shanghai
 from user_paths import DATA_DIR, user_dir
 
 logger = logging.getLogger(__name__)
@@ -195,7 +198,13 @@ def phone_login(username: str, phone: str, code: str) -> dict:
         return {"ok": False, "error": f"登录失败: {e}"}
 
 
-def password_login(username: str, account: str, password: str, remember_password: bool = False) -> dict:
+def password_login(
+    username: str,
+    account: str,
+    password: str,
+    remember_password: bool = False,
+    bump_revision: bool = True,
+) -> dict:
     """Login with account (email/phone) + password.
 
     When remember_password=True, encrypts and stores credentials for silent token renewal.
@@ -218,13 +227,15 @@ def password_login(username: str, account: str, password: str, remember_password
         data = r.json()
         if data.get("status") == 1:
             token = data["data"]["token"]
-            _save_token(username, token)
+            _save_token(username, token, bump_revision=bump_revision)
             if remember_password:
                 _save_credentials(username, account, password)
             else:
                 _clear_saved_credentials(username)
             return {"ok": True}
         return {"ok": False, "error": data.get("message", "登录失败")}
+    except auth.AccountIdentityChanged:
+        raise
     except Exception as e:
         logger.error(f"Ketangpai password login failed: {e}")
         return {"ok": False, "error": f"登录失败: {e}"}
@@ -279,18 +290,19 @@ def _try_auto_reauth(username: str) -> str | None:
     account, password = _load_saved_credentials(username)
     if not account or not password:
         return None
-    res = password_login(username, account, password, remember_password=True)
+    res = password_login(username, account, password, remember_password=True, bump_revision=False)
     if res.get("ok"):
         return _load_token(username)
     return None
 
 
-def _save_token(username: str, token: str):
+def _save_token(username: str, token: str, bump_revision: bool = True):
     config_file = user_dir(username) / "config.json"
     enc = _encrypt_token(token)
     def update(config):
         config["ketangpai_token_encrypted"] = enc
-        config["ketangpai_connection_revision"] = int(config.get("ketangpai_connection_revision", 0)) + 1
+        if bump_revision:
+            config["ketangpai_connection_revision"] = int(config.get("ketangpai_connection_revision", 0)) + 1
         return config
     locked_json_update(config_file, {}, update)
 
@@ -597,9 +609,27 @@ def _fetch_assignments_live(username: str, token: str, cache_file, course_id: st
             return {"ok": False, "error": courses_res.get("error", "获取课程列表失败"), "items": []}, False
 
         courses = courses_res.get("courses", [])
+        old_items = []
+        if cache_file.exists():
+            try:
+                old_cache = read_json_file(cache_file, {})
+                if isinstance(old_cache, dict) and isinstance(old_cache.get("items"), list):
+                    old_items = list(old_cache["items"])
+            except Exception:
+                old_items = []
+
         if not courses:
-            write_json_file(cache_file, {"_ts": time_module.time(), "items": [], "courses": [], "sync_complete": True})
-            return {"ok": True, "items": [], "cached": False, "sync_complete": True}, False
+            local_states = state_to_retention_map(load_state(username))
+            retained = merge_platform_items_with_retention(
+                filter_retention_candidates(old_items, []),
+                [],
+                local_states,
+                now_shanghai(),
+            )
+            retained.sort(key=lambda x: (0 if x.get("due_ts") else 1, x.get("due_ts") or ""))
+            write_json_file(cache_file, {"_ts": time_module.time(), "items": retained, "courses": [], "sync_complete": True})
+            filtered = [i for i in retained if f"courseId={course_id}" in i.get("url", "")] if course_id else retained
+            return {"ok": True, "items": filtered, "cached": False, "sync_complete": True}, False
 
         # Filter active courses:
         # Highest fixTerm semester courses PLUS any courses with classending == "0"
@@ -649,17 +679,13 @@ def _fetch_assignments_live(username: str, token: str, cache_file, course_id: st
 
         # Single-course failure does not blow up the whole batch: preserve cached items for failed courses
         sync_complete = not bool(failed_course_ids)
-        if failed_course_ids and cache_file.exists():
-            try:
-                old_cache = read_json_file(cache_file, {})
-                for old_item in old_cache.get("items", []):
-                    url = old_item.get("url", "")
-                    if any(f"courseId={fcid}" in url for fcid in failed_course_ids):
-                        items.append(old_item)
-            except Exception:
-                pass
+        if failed_course_ids and old_items:
+            for old_item in old_items:
+                url = old_item.get("url", "")
+                if any(f"courseId={fcid}" in url for fcid in failed_course_ids):
+                    items.append(old_item)
 
-        # Deduplicate and sort by due_ts
+        # Deduplicate, merge 30-day unfinished retention, and sort by due_ts
         seen_ids = set()
         unique_items = []
         for it in items:
@@ -667,8 +693,14 @@ def _fetch_assignments_live(username: str, token: str, cache_file, course_id: st
                 seen_ids.add(it["id"])
                 unique_items.append(it)
 
-        unique_items.sort(key=lambda x: (0 if x["due_ts"] else 1, x["due_ts"] or ""))
-        items = unique_items
+        local_states = state_to_retention_map(load_state(username))
+        items = merge_platform_items_with_retention(
+            filter_retention_candidates(old_items, unique_items),
+            unique_items,
+            local_states,
+            now_shanghai(),
+        )
+        items.sort(key=lambda x: (0 if x.get("due_ts") else 1, x.get("due_ts") or ""))
 
         # Save cache atomically
         write_json_file(cache_file, {
