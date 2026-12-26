@@ -113,35 +113,36 @@ def test_due_spec_buckets_with_custom_horizon():
 
 
 def test_semester_monday_alignment_and_week_num(tmp_path, monkeypatch):
-    # 2026-09-14 is Monday; 2026-09-13 is Sunday; 2026-09-09 is Wednesday
+    # 2026-09-14 is Monday; 2026-09-16 is Wednesday (same week); 2026-09-20 is Sunday (same week)
     assert normalize_semester_monday("2026-09-14") == date(2026, 9, 14)
-    assert normalize_semester_monday(date(2026, 9, 13)) == date(2026, 9, 14)
-    assert normalize_semester_monday("2026-09-09") == date(2026, 9, 14)
+    assert normalize_semester_monday(date(2026, 9, 16)) == date(2026, 9, 14)
+    assert normalize_semester_monday("2026-09-20") == date(2026, 9, 14)
 
-    assert compute_week_num("2026-09-13", "2026-09-13") == 0
-    assert compute_week_num("2026-09-14", "2026-09-13") == 1
+    assert compute_week_num("2026-09-13", "2026-09-14") == 0
+    assert compute_week_num("2026-09-14", "2026-09-14") == 1
+    assert compute_week_num("2026-09-16", "2026-09-16") == 1
     assert compute_week_num("2026-09-20", "2026-09-14") == 1
     assert compute_week_num("2026-09-21", "2026-09-14") == 2
 
     # services/academic.py single-term fallback returns Monday-aligned semester_start
     cfg = tmp_path / "term_config.json"
-    cfg.write_text(json.dumps({"term_label": "测试学期", "term_start": "2026-09-13"}), encoding="utf-8")
+    cfg.write_text(json.dumps({"term_label": "测试学期", "term_start": "2026-09-16"}), encoding="utf-8")
     monkeypatch.setattr(academic_service, "_TERM_CONFIG_FILE", cfg)
-    label, week, start_str = academic_service._load_term_config(date(2026, 9, 15))
+    label, week, start_str = academic_service._load_term_config(date(2026, 9, 16))
     assert (label, week, start_str) == ("测试学期", 1, "2026-09-14")
 
-    # schedule_store normalizes semester_start on save and uses unified week calculation
+    # schedule_store normalizes semester_start on save so a mid-week start date is still Week 1
     monkeypatch.setattr(user_paths, "DATA_DIR", tmp_path)
     schedule_store.save_courses(
         "alice",
         "测试学期",
-        "2026-09-13",
-        [{"name": "线性代数", "sessions": [{"weekday": 0, "weeks": [1], "start_time": "08:00", "end_time": "09:35"}]}],
+        "2026-09-19",  # Saturday -> aligns to Monday 2026-09-14
+        [{"name": "线性代数", "sessions": [{"weekday": 5, "weeks": [1], "start_time": "08:00", "end_time": "09:35"}]}],
         "2026-09-01T00:00:00Z",
     )
     saved = schedule_store.load_courses("alice")
     assert saved["semester_start"] == "2026-09-14"
-    entries = schedule_store.today_entries("alice", date(2026, 9, 14), "2026-09-13")
+    entries = schedule_store.today_entries("alice", date(2026, 9, 19), "2026-09-19")
     assert len(entries["timed"]) == 1 and entries["timed"][0]["title"] == "线性代数"
 
 

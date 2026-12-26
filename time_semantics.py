@@ -200,14 +200,13 @@ def _coerce_date(value: date | datetime | str) -> date:
 
 
 def normalize_semester_monday(d: date | datetime | str) -> date:
-    """Align a semester start date to the Monday containing or following it.
+    """Align a semester start date to the Monday of the week containing it.
 
     If `d` is already a Monday (`weekday() == 0`), it is returned unchanged.
-    Otherwise, returns the next Monday (`d + timedelta(days=(7 - d.weekday()) % 7)`).
+    Otherwise, returns `d - timedelta(days=d.weekday())` so `d` itself belongs to Week 1.
     """
     day = _coerce_date(d)
-    days_until_monday = (7 - day.weekday()) % 7
-    return day + timedelta(days=days_until_monday)
+    return day - timedelta(days=day.weekday())
 
 
 def compute_week_num(
