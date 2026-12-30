@@ -68,6 +68,7 @@ AGENT_WRITABLE_PREF_KEYS = (
 )
 
 SUPPORTED_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+AGENT_MCP_VERSION = "2.4.0"
 PLATFORM_STALE_HOURS = {
     "canvas": (2, 6),
     "haoke": (2, 6),
@@ -107,12 +108,18 @@ def _tool(description, properties=None, required=None, *, read_only=True, idempo
 
 TOOLS = {
     "get_overview": _tool(
-        "获取今日与明日课表、按紧急程度分组的待办（已逾期/今日/近期/无截止/暂缓与搁置/今日唤醒）、长期主线概览、自定义标签字典、本学期课程名、各平台健康度、用户个人约定与当前变动游标。",
+        "获取今日与明日课表、按紧急程度分组的待办（已逾期/今日/近期/无截止/暂缓与搁置/今日唤醒）、长期主线概览、自定义标签字典、本学期课程名、各平台健康度、用户个人约定与当前变动游标。发现已连接平台数据未确认时，会按冷却规则将后台同步排入现有队列。",
         {"horizon_days": {"type": "integer", "minimum": 1, "maximum": 30}},
+        read_only=False,
+        idempotent=True,
+        open_world=True,
     ),
     "list_changes": _tool(
-        "传入上次保存的 cursor 拉取增量变动（平台作业、网页与各端个人待办/日程/主线/标签变更、约定更新等，附带 actor 来源标识）；无变化时静默不打扰。",
+        "传入上次保存的 cursor 拉取增量变动（平台作业、网页与各端个人待办/日程/主线/标签变更、约定更新等，附带 actor 来源标识）；已连接平台未确认时会按冷却规则将后台同步排入现有队列，无新变化且未触发重试时保持静默。",
         {"cursor": TEXT, "limit": {"type": "integer", "minimum": 1, "maximum": 100}},
+        read_only=False,
+        idempotent=True,
+        open_world=True,
     ),
     "list_tasks": _tool(
         "按课程、来源、类型、状态或截止日期范围查询标准化任务列表（含客观时间信号、跟踪状态、标签与所属主线）。",
@@ -282,7 +289,7 @@ TOOLS = {
         destructive=False,
     ),
     "refresh_platforms": _tool(
-        "当用户主动要求立刻检查新作业时，触发已连接 HTTP 教学平台的后台刷新（内置 5 分钟冷却保护）。",
+        "当用户主动要求立刻检查新作业时触发后台刷新；get_overview 与 list_changes 发现已连接来源未确认时也会自动排入重试。使用现有有界队列，并按来源应用 5 分钟冷却保护。",
         {
             "sources": {
                 "type": "array",
@@ -679,8 +686,8 @@ def _build_instructions(prefs, tier="read", courses=None):
     high = [name for name, p in prefs["course_priorities"].items() if p == "high"]
     lines = [
         "1. 职责边界：本连接提供确定性的学校课表、6 平台作业事实、个人待办/日程/长期主线与变动小账本。",
-        "2. 准实时轮询：首次调用 get_overview 建立基线并保存 cursor；后续定时巡检只调 list_changes(cursor=...)。当 has_changes=false 时保持完全静默；遇到 resync_required=true 时重调 get_overview。",
-        "3. 掉线、部分未确认与陈旧告警：只要 sync_credibility.has_unconfirmed 为 true、degraded_sources/unconfirmed_sources 非空或收到 platform_offline，必须明确提醒用户对应平台异常/部分课程未确认/数据较旧；若同时活跃待办为 0，必须表述为“暂无已确认待办，部分来源尚未更新”，绝不可误报“无作业”或“全部清零”。",
+        "2. 准实时轮询：首次调用 get_overview 建立基线并保存 cursor；后续定时巡检只调 list_changes(cursor=...)。遇到已连接来源未确认时，get_overview/list_changes 会按来源冷却规则自动排入后台重试；仅当 has_changes=false 且没有触发重试或同步告警时保持完全静默。遇到 resync_required=true 时重调 get_overview。",
+        "3. 掉线、部分未确认与陈旧告警：只要 sync_credibility.has_unconfirmed 为 true、degraded_sources/unconfirmed_sources 非空或收到 platform_offline，必须明确提醒用户对应平台异常/部分课程未确认/数据较旧；若 refresh_check.triggered 非空，可说明后台重试已启动，但在完整同步确认前仍以旧缓存为准；若同时活跃待办为 0，必须表述为“暂无已确认待办，部分来源尚未更新”，绝不可误报“无作业”或“全部清零”。",
         _tier_instruction_line(tier, prefs),
         _onboarding_block(prefs, courses or []),
     ]
@@ -1222,6 +1229,14 @@ def _summarize_tool_output(name, output):
             lines.append(f"⚠️ 同步可信度提醒：{summary_text}")
         elif output["degraded_sources"]:
             lines.append(f"⚠️ 平台异常/陈旧（需提醒用户）: {', '.join(output['degraded_sources'])}")
+        refresh_check = output.get("refresh_check") or {}
+        if refresh_check.get("triggered"):
+            lines.append(
+                "已为以下来源启动后台重试（完成前仍以旧缓存为准）："
+                + ", ".join(refresh_check["triggered"])
+            )
+        if refresh_check.get("dispatch_failed"):
+            lines.append("后台重试未能入队：" + ", ".join(refresh_check["dispatch_failed"]))
         for label, bucket in (("逾期", s["overdue"]), ("今日截止", s["due_today"]), ("今日唤醒", s["surfaced_from_snooze"]), ("近期截止", s["upcoming"][:10]), ("无截止", s["undated"][:5])):
             for item in bucket:
                 course = f"[{item['course']}] " if item.get("course") else ""
@@ -1231,6 +1246,16 @@ def _summarize_tool_output(name, output):
     if name == "list_changes":
         if output.get("resync_required"):
             return f"游标已失效，请重新调用 get_overview 建立基线（最新游标: {output['cursor']}）。"
+        refresh_check = output.get("refresh_check") or {}
+        refresh_note = ""
+        if refresh_check.get("triggered"):
+            refresh_note = (
+                " 已为以下来源启动后台重试（完成前仍以旧缓存为准）："
+                + ", ".join(refresh_check["triggered"])
+                + "。"
+            )
+        elif refresh_check.get("dispatch_failed"):
+            refresh_note = " 后台重试未能入队：" + ", ".join(refresh_check["dispatch_failed"]) + "。"
         if not output.get("has_changes"):
             cred = output.get("sync_credibility") or {}
             issues = cred.get("issues") or []
@@ -1242,8 +1267,10 @@ def _summarize_tool_output(name, output):
                 suffix = f"（注意：以下平台异常/过期: {', '.join(degraded)}）"
             else:
                 suffix = ""
-            return f"无新变化，保持静默。cursor={output['cursor']}{suffix}"
+            return f"无新变化，保持静默。cursor={output['cursor']}{suffix}{refresh_note}"
         lines = [f"共 {len(output['events'])} 条变动（cursor={output['cursor']}）:"]
+        if refresh_note:
+            lines.append(refresh_note.strip())
         for ev in output["events"]:
             lines.append(f"- [{ev['type']}] actor={ev.get('actor', 'system')} {ev.get('source')} {ev.get('course') or ''} {ev.get('title') or ev.get('name') or ''} {ev.get('due_at') or ''}".strip())
         return "\n".join(lines)
@@ -1743,6 +1770,9 @@ def _run_tool(name, args):
                 visible=None if can_access_personal else _academic_change_visible,
             )
         degraded = credibility["degraded_sources"]
+        refresh_check = agent_refresh.request_unconfirmed_refresh(username, credibility)
+        for source in (refresh_check or {}).get("triggered", []):
+            credibility["platforms"][source]["refreshing"] = True
         enriched = [{**event, "priority": _priority(prefs, event.get("course"))} for event in result["events"]]
         payload = {
             **result,
@@ -1750,6 +1780,7 @@ def _run_tool(name, args):
             "degraded_sources": degraded,
             "unconfirmed_sources": credibility["unconfirmed_sources"],
             "sync_credibility": credibility,
+            "refresh_check": refresh_check,
             "needs_onboarding": not bool(prefs.get("onboarded")),
             "token_id": getattr(request, "agent_token_id", None),
             "active_rules": {
@@ -1772,7 +1803,12 @@ def _run_tool(name, args):
     prefs = _prefs(username)
 
     if name == "get_overview":
-        return _build_overview(username, prefs, horizon_days=args.get("horizon_days", 7))
+        overview = _build_overview(username, prefs, horizon_days=args.get("horizon_days", 7))
+        refresh_check = agent_refresh.request_unconfirmed_refresh(username, overview["sync_credibility"])
+        overview["refresh_check"] = refresh_check
+        for source in (refresh_check or {}).get("triggered", []):
+            overview["platforms"][source]["refreshing"] = True
+        return overview
 
     if name == "list_tasks":
         return _tasks(username, prefs, args)
@@ -1998,7 +2034,7 @@ def agent_guide():
     response = jsonify({
         "ok": True,
         "name": "Canvas Dashboard Academic & Planning Core",
-        "version": "2.3.0",
+        "version": AGENT_MCP_VERSION,
         "connection_mode": tier,
         "tier": tier,
         "token_id": getattr(request, "agent_token_id", None),
@@ -2148,7 +2184,7 @@ def _get_mcp_prompt(name, arguments):
         call_hint = f'list_changes(cursor="{cursor}")' if cursor else "get_overview（建立基线拿 cursor），之后定时调用 list_changes(cursor=...)"
         text = (
             f"请执行 24 小时学业与规划变动巡检：调用 {call_hint}。\n"
-            "- 若 has_changes 为 false，保持完全静默，不发送任何提醒；\n"
+            "- 若 has_changes 为 false 且没有同步告警或 refresh_check.triggered，保持完全静默；若 refresh_check.triggered 非空，说明后台重试已启动，但尚未代表数据恢复；\n"
             "- 过滤 actor 等于当前连接 `agent:<token_id>` 的自身写入事件，不要向用户回声重复播报；\n"
             "- 若有新作业（assignment_added）、DDL 改期（deadline_changed）或平台掉线（platform_offline），结合课程关注度与免打扰时段提醒用户；\n"
             "- 若收到 assignment_completed / assignment_ignored / custom_todo_* / schedule_item_* / track_* / tag_*，立即更新认知并停止多余催促；\n"
@@ -2189,7 +2225,7 @@ def mcp():
             result = {
                 "protocolVersion": negotiated,
                 "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
-                "serverInfo": {"name": "canvas-dashboard", "version": "2.3.0"},
+                "serverInfo": {"name": "canvas-dashboard", "version": AGENT_MCP_VERSION},
                 "instructions": instructions,
             }
         elif method == "ping":

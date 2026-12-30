@@ -71,6 +71,7 @@ def test_standard_mcp_tools_resources_prompts_and_origin_guard(workspace):
         "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}
     }).get_json()["result"]
     assert init["protocolVersion"] == "2025-11-25"
+    assert init["serverInfo"]["version"] == "2.4.0"
     assert set(init["capabilities"].keys()) == {"tools", "resources", "prompts"}
     assert "免打扰" in init["instructions"]
 
@@ -87,7 +88,10 @@ def test_standard_mcp_tools_resources_prompts_and_origin_guard(workspace):
     assert {"get_overview", "list_changes", "list_tasks", "get_timetable", "get_task",
             "save_preferences", "update_assignment", "refresh_platforms"} == names
     overview_spec = next(t for t in listed if t["name"] == "get_overview")
-    assert overview_spec["annotations"]["readOnlyHint"] is True
+    assert overview_spec["annotations"]["readOnlyHint"] is False
+    assert overview_spec["annotations"]["openWorldHint"] is True
+    changes_spec = next(t for t in listed if t["name"] == "list_changes")
+    assert changes_spec["annotations"]["readOnlyHint"] is False
 
     # Call get_overview -> structuredContent + concise readable text + needs_onboarding
     called = client.post("/mcp", headers=bearer(token), json={
@@ -276,6 +280,56 @@ def test_agent_refresh_and_manual_cooldown(workspace, monkeypatch):
     assert "canvas" in res["skipped_cooldown"]
     assert "tongjioj" in res["triggered"]
     assert "zhihuishu" in res["worker_managed"]
+
+
+def test_mcp_poll_queues_retry_for_connected_degraded_sources(workspace, monkeypatch):
+    client, headers = workspace
+    token = issue(client, headers)["token"]
+    old = (datetime.now(platform_sync.CST) - timedelta(hours=7)).isoformat()
+    user_dir = user_paths.user_dir("alice")
+    write_json_file(user_dir / "canvas_cache.json", [])
+
+    platform_sync.mark_connected("alice", "canvas")
+    platform_sync.record_result("alice", "canvas", ok=True, has_cache=True)
+
+    def age_complete_sync(status):
+        status.update({
+            "sync_state": "complete_success",
+            "data_state": "fresh",
+            "last_attempt_at": old,
+            "last_success_at": old,
+            "last_complete_sync_at": old,
+        })
+        return status
+
+    platform_sync.update("alice", "canvas", age_complete_sync)
+    platform_sync.mark_disconnected("alice", "ketangpai", has_cache=False)
+    requested = []
+
+    def request_refresh(username, sources=None, status_snapshot=None):
+        requested.append((username, sources))
+        return {
+            "triggered": ["canvas"],
+            "skipped_cooldown": [],
+            "offline_or_unconfigured": [],
+            "worker_managed": [],
+        }
+
+    monkeypatch.setattr(agent_refresh, "request_refresh", request_refresh)
+    response = tool(client, token, "list_changes").get_json()
+
+    assert requested == [("alice", ["canvas"])]
+    assert response["refresh_check"]["triggered"] == ["canvas"]
+    assert response["sync_credibility"]["platforms"]["canvas"]["refreshing"] is True
+
+    overview_call = client.post("/mcp", headers=bearer(token), json={
+        "jsonrpc": "2.0", "id": 42, "method": "tools/call",
+        "params": {"name": "get_overview", "arguments": {}},
+    }).get_json()["result"]
+    assert requested[-1] == ("alice", ["canvas"])
+    assert overview_call["structuredContent"]["refresh_check"]["triggered"] == ["canvas"]
+    assert overview_call["structuredContent"]["platforms"]["canvas"]["refreshing"] is True
+    assert "完成前仍以旧缓存为准" in overview_call["content"][0]["text"]
 
 
 def test_conversational_onboarding_save_preferences_and_web_reset(workspace):
