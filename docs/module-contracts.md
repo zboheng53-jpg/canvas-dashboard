@@ -116,7 +116,7 @@ canvas-dashboard/
   - `sync_credibility.py` 是 6 平台同步可信度的唯一真相源：统一定义 6 种显式同步状态（`complete_success` / `complete_empty` / `partial_success` / `transient_failure` / `auth_expired` / `schema_anomaly`）、课程/馈送级范围完整性（`directory_confirmed`、`expected_scope_count`、`confirmed_scopes`、`unconfirmed_scopes`）以及 HTTP 200 登录 HTML/错构响应判定（`classify_http_200_anomaly`、`validate_non_empty_records_schema`）。
   - 前后台通过 `platform_sync.begin_sync_attempt()` 与 `commit_sync_writeback()` 写回。相同 `attempt_seq` 只接受首次提交，旧批次不得覆盖新结果。声明完整时，若提供预期数量，按不同范围 ID 校验覆盖，存在未确认范围或覆盖矛盾则拒绝发布该缓存。部分成功可合并已确认范围，保留未确认内容。非完整态不推进 `last_complete_sync_at`。
   - 首屏为好课和同济 OJ 复用同一份同步状态。同济 OJ 的本地缓存读取、调度和提交遵守先账户锁、后刷新锁的顺序，避免读取触发事务恢复时与刷新线程互相等待。网络抓取在锁外执行。
-  - Web（`/api/bootstrap`、`/api/<platform>/todos`）、Agent/MCP（`get_overview`、`list_changes`）与日历（`/api/apple-calendar/subscription`、ICS 的 `X-WR-CALDESC` 和 `DESCRIPTION`）共用可信度判定。缺失缓存与确认空列表分开处理，已连接来源未确认时不显示「全部清零」。
+  - Web（`/api/bootstrap`、`/api/<platform>/todos`）、Agent/MCP（`get_overview`、`list_changes`）与日历（`/api/apple-calendar/subscription`、ICS 的 `X-WR-CALDESC` 和 `DESCRIPTION`）共用可信度判定。缺失缓存与确认空列表分开处理，已连接来源未确认时不显示「全部清零」。首页聚合与 MCP 总览/增量巡检遇到已连接但未确认的平台时，会调用共享有界刷新队列并遵守每来源冷却；只报告已入队或未入队，绝不把旧缓存说成已恢复。
   - `platform_sync_status.json` 只保存非敏感的连接、刷新、失败与日历资格状态；必须继续使用锁与原子写，并在损坏时 fail-closed。不得写入密码、Token、Cookie 或订阅地址。
   - 日历按各平台记录独立判断导出资格。首次完整同步或重连后完整同步才能启用已记录平台的导出。仅缺少该平台记录时保留旧缓存的兼容行为。断开连接保留缓存，明确清除平台数据则清除该平台缓存、本地状态、子任务和登录数据，保持其他来源独立。
 - **日历订阅 (`apple_calendar.py`, `services/workspace.py`)**：综合与分类订阅共用本地投影，作业覆盖六个平台与个人待办，读取订阅不触发上游同步。输出按 UTF-8 字节折行并规范文本换行，保留稳定 UID；通过 `REFRESH-INTERVAL` 与 `X-PUBLISHED-TTL` 建议 15 分钟拉取，实际刷新由日历客户端决定，不承诺实时推送。`create_token` 仅存储 `token_hash` 与 ISO8601 CST `created_at`（绝不保存明文 Token），`GET /api/apple-calendar/subscription` 返回激活状态与创建时间；重新生成或撤销链接会使旧地址失效。

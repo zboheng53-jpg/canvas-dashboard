@@ -13,6 +13,7 @@ import time
 from flask import Blueprint, Response, jsonify, request, session
 
 import dashboard_preferences
+import agent_refresh
 import http_sync
 import platform_http
 import platform_sync
@@ -422,10 +423,14 @@ def _build_platforms(
     platforms["tongjioj"] = t_res
 
     credibility = sync_credibility.evaluate_all(sync_platforms, now=now_cst, overrides=sync_overrides)
+    refresh_check = agent_refresh.request_unconfirmed_refresh(username, credibility)
+    for source in (refresh_check or {}).get("triggered", []):
+        platforms[source]["refreshing"] = True
+        credibility["platforms"][source]["refreshing"] = True
     for source in platform_sync.PLATFORMS:
         platforms[source]["sync"] = credibility["platforms"][source]
 
-    return platforms, credibility
+    return platforms, credibility, refresh_check
 
 
 def _overview_tracks(overview: dict) -> dict:
@@ -557,7 +562,7 @@ def api_bootstrap():
             }
 
         # 6 Platforms + unified sync credibility (pure pass over the single platform_sync.load read)
-        platforms, credibility = _build_platforms(
+        platforms, credibility, refresh_check = _build_platforms(
             username,
             now_cst=now_cst,
             retention_days=retention_days,
@@ -583,6 +588,7 @@ def api_bootstrap():
             "platforms": platforms,
             "reauth_platforms": reauth_platforms,
             "sync_credibility": credibility,
+            "refresh_check": refresh_check,
             **extra,
         }
     rest_bytes = json.dumps(rest_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")[1:]

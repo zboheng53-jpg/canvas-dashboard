@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import time
+from datetime import datetime, timedelta
 import sys
 from collections import Counter
 from pathlib import Path
 import pytest
 
+import agent_refresh
 import app as dashboard_app
 import auth
 import dashboard_preferences
@@ -133,6 +135,50 @@ def test_bootstrap_returns_full_payload_and_reauth_platforms(isolated_data, monk
     assert overview["projects"]["overview"]["active_tracks"][0]["next_tasks"][0]["title"] == "文献调研"
     assert "tracks" not in overview["projects"] and "recurring_todos" not in overview
     assert client.get("/api/bootstrap?campus=siping&view=overview", headers={"If-None-Match": compact.headers["ETag"]}).status_code == 304
+
+
+def test_bootstrap_queues_retry_for_stale_connected_platform(isolated_data, monkeypatch):
+    client = _authed_client(isolated_data, "staleuser")
+    account_dir = user_dir("staleuser")
+    old = (datetime.now(platform_sync.CST) - timedelta(hours=7)).isoformat()
+    write_json_file(account_dir / "canvas_cache.json", [])
+    platform_sync.mark_connected("staleuser", "canvas")
+    platform_sync.record_result("staleuser", "canvas", ok=True, has_cache=True)
+
+    def age_complete_sync(status):
+        status.update({
+            "sync_state": "complete_success",
+            "data_state": "fresh",
+            "last_attempt_at": old,
+            "last_success_at": old,
+            "last_complete_sync_at": old,
+        })
+        return status
+
+    platform_sync.update("staleuser", "canvas", age_complete_sync)
+    monkeypatch.setattr(dashboard_app, "has_feed_url", lambda username: username == "staleuser")
+    monkeypatch.setattr(dashboard_app, "_weather_cache", {
+        "siping": {"data": {"ok": True}, "cached_at": time.time()}
+    })
+    calls = []
+
+    def request_refresh(username, sources=None, status_snapshot=None):
+        calls.append((username, sources))
+        return {
+            "triggered": ["canvas"],
+            "skipped_cooldown": [],
+            "offline_or_unconfigured": [],
+            "worker_managed": [],
+        }
+
+    monkeypatch.setattr(agent_refresh, "request_refresh", request_refresh)
+    response = client.get("/api/bootstrap?campus=siping")
+
+    assert response.status_code == 200
+    assert calls == [("staleuser", ["canvas"])]
+    assert response.get_json()["refresh_check"]["triggered"] == ["canvas"]
+    assert response.get_json()["platforms"]["canvas"]["refreshing"] is True
+    assert response.get_json()["platforms"]["canvas"]["sync"]["refreshing"] is True
 
 
 def test_overview_reads_each_personal_store_once(isolated_data, monkeypatch):
