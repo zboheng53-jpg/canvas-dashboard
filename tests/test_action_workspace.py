@@ -142,9 +142,9 @@ def test_agent_uses_same_actions_aggregate_and_account_boundary(workspace):
     task = res.get_json()["task"]
     ref = f"project:{p['id']}:{task['id']}"
     assert c.get(f"/api/actions/{ref}").get_json()["action"]["title"] == "完成听力练习"
-    todos = workspace_service._aggregate_agent_todos("alice")
-    assert len(todos) == 1
-    assert todos[0]["due_date"] is None
+    today_items = c.get("/api/projects/todos").get_json()["items"]
+    assert [item["ref"] for item in today_items] == [ref]
+    assert today_items[0]["due_date"] is None
     assert c.post("/api/custom/todos", headers=h, json={"text": "日常准备"}).status_code == 200
     assert c.put("/api/agent/settings-v2", headers=h, json={"include_personal": True}).status_code == 200
     v2_tasks = c.post("/api/agent/v2/tools/list_tasks", headers=bearer, json={}).get_json()

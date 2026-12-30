@@ -37,6 +37,42 @@ def _response(item=None, **kwargs):
             "sync": {"connection_state": "connected", "data_state": "fresh", "refreshing": False}, **kwargs}
 
 
+def test_platform_completion_updates_list_and_detail_without_reading_other_surfaces(live_app, browser, test_now):
+    page = browser.new_page(viewport={"width": 1440, "height": 1000})
+    username = "ojlocalupdate"
+    _open_connected_oj(page, live_app, username)
+    title = "Single-item completion"
+    tongji_oj_client._save_cache_payload(username, [{**_item(test_now, title), "remote_status": "pending"}], [])
+    page.reload()
+    page.wait_for_function("window.__bootstrapDone && Object.values(platformRequests).every(n => n === 0)")
+    page.wait_for_load_state("networkidle")
+    row = page.locator(".todo-row-wrap").filter(has_text=title)
+    requests = []
+    page.on("request", lambda request: requests.append((request.method, request.url.split("/api/", 1)[1])) if "/api/" in request.url else None)
+
+    with page.expect_response("**/api/tongjioj/state"):
+        row.locator(".todo-check-slot .btn-dismiss").click()
+    page.wait_for_load_state("networkidle")
+    assert requests == [("POST", "tongjioj/state")]
+    heading = page.locator('[data-group-key="completed"] .todo-group-heading')
+    expect(heading).to_be_visible()
+    if heading.get_attribute("aria-expanded") == "false":
+        heading.click()
+    expect(row).to_contain_text("平台未交")
+
+    row.locator(".item-desktop-actions .btn-detail").click()
+    dialog = page.locator("#action-detail-dialog")
+    reopen = dialog.get_by_role("button", name="重新开启事项")
+    expect(reopen).to_be_visible()
+    page.wait_for_load_state("networkidle")
+    requests.clear()
+    reopen.click()
+    expect(dialog.get_by_role("button", name="完成事项")).to_be_visible()
+    page.wait_for_load_state("networkidle")
+    assert requests == [("PUT", "actions/tongjioj%3Atjoj_590")]
+    expect(row.locator(".todo-check-slot .btn-dismiss")).to_have_attribute("aria-label", "完成")
+
+
 @pytest.mark.parametrize("completed", [True, False])
 def test_oj_manual_completion_and_undo_survive_cache_upgrade_and_refresh(live_app, browser, test_now, monkeypatch, completed):
     page = browser.new_page(viewport={"width": 1440, "height": 1000})
@@ -150,7 +186,7 @@ def test_oj_refresh_failure_keeps_homework_and_shows_warning(live_app, browser, 
         pending[0].abort("failed")
     else:
         pending[0].fulfill(status=503, json={"ok": False, "error": "同步暂不可用"})
-    expect(page.locator("#list-updated")).to_have_text("1 处未同步")
+    expect(page.locator("#list-updated")).to_have_text("同济OJ同步失败")
     expect(page.locator("#btn-refresh")).not_to_have_attribute("aria-busy", "true")
     expect(page.locator("#todo-list")).to_contain_text("Cached OJ homework")
 
@@ -203,7 +239,7 @@ def test_slow_oj_refresh_leaves_production_request_threads_available(live_app, b
         calls.append(username)
         started.set()
         assert release.wait(10)
-        return "<html><body></body></html>", None
+        return '<h2 data-id="1"><a>1: community</a></h2><div id="course1"><table></table></div>', None
     monkeypatch.setattr(tongji_oj_client, "_run_background_refresh", observed_worker)
     monkeypatch.setattr(tongji_oj_client, "_fetch_authenticated_assignments", slow_assignments)
     try:
@@ -251,7 +287,7 @@ def test_refresh_burst_keeps_local_requests_responsive(live_app, browser, monkey
         finally:
             finished.set()
     monkeypatch.setattr(dashboard_app, "start_canvas_background_refresh",
-                        lambda username: http_sync.submit_http_sync(username, 'canvas', slow_canvas))
+                        lambda username, **kwargs: http_sync.submit_http_sync(username, 'canvas', slow_canvas, **kwargs))
     try:
         page.evaluate("""() => {
             window.slowPlatformsDone = false;
@@ -299,7 +335,8 @@ def test_refresh_waits_for_last_platform_then_shows_confirmed_failure_summary(li
     expect(page.locator("#list-updated")).to_be_hidden()
     expect(page.locator("#btn-refresh")).to_have_attribute("aria-busy", "true")
     pending[-1].fulfill(json=failure)
-    expect(page.locator("#list-updated")).to_have_text(f"{count} 处{'连接失败' if reauth else '未同步'}")
+    expected_summary = f"Canvas需要重新登录 等 {count} 项" if reauth else f"Canvas同步失败 等 {count} 项"
+    expect(page.locator("#list-updated")).to_have_text(expected_summary)
     expect(page.locator("#btn-refresh")).not_to_have_attribute("aria-busy", "true")
     assert page.locator("#btn-refresh svg").evaluate("node => getComputedStyle(node).animationName") == "none"
     # A successful retry removes the error summary without showing a success message.
@@ -316,6 +353,7 @@ def test_haoke_background_failure_stops_polling_without_restarting_stale_refresh
     username = "haokestatus"
     _open_connected_oj(page, live_app, username)
     tongji_oj_client.logout(username)
+    platform_sync.mark_unconfigured(username, "tongjioj")
     haoke_client.save_credentials(username, "fake-student", "fake-password")
     platform_sync.mark_connected(username, "haoke")
     cache_file = haoke_client._cache_file(username)
@@ -348,7 +386,7 @@ def test_haoke_background_failure_stops_polling_without_restarting_stale_refresh
     finally:
         release.set()
         assert finished.wait(2)
-    expect(page.locator("#list-updated")).to_have_text("1 处未同步", timeout=5000)
+    expect(page.locator("#list-updated")).to_have_text("好课课程目录暂时无法获取，已保留上次数据", timeout=5000)
     expect(page.locator("#btn-refresh")).not_to_have_attribute("aria-busy", "true")
     assert calls == [username]
 

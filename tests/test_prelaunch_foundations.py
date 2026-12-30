@@ -136,7 +136,7 @@ def test_haoke_full_queue_does_not_report_nonexistent_refresh(isolated_data, mon
     auth.register("alice", "password1")
     monkeypatch.setattr(dashboard, "has_haoke_credentials", lambda _: True)
     monkeypatch.setattr(dashboard, "get_haoke_cached_todos", lambda _: None)
-    monkeypatch.setattr(dashboard, "start_haoke_background_refresh", lambda _: False)
+    monkeypatch.setattr(dashboard, "start_haoke_background_refresh", lambda _, **kwargs: False)
     monkeypatch.setattr(dashboard, "is_haoke_refreshing", lambda _: False)
     response = client_for().get("/api/haoke/todos")
     assert response.status_code == 200 and response.json["data"] == []

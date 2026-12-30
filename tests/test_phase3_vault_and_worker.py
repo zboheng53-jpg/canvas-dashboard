@@ -32,6 +32,7 @@ from credential_vault import (
     IncompleteSyncError,
     KEY_VERSION_HKDF,
     ReauthRequiredError,
+    SchemaAnomalyError,
     UpstreamTransientError,
     V2_PREFIX,
     decrypt_payload,
@@ -973,8 +974,13 @@ def test_six_platform_adapters_bridge_fetch_and_reauth(tmp_path, monkeypatch):
     monkeypatch.setattr(tongji_oj_client, "_is_oj_authenticated_response", lambda resp: True)
     monkeypatch.setattr(
         tongji_oj_client,
-        "parse_assignments_html",
-        lambda html: ([{"id": "10", "name": "数据结构"}], [{"assignment_id": "99", "course_id": "10", "course": "数据结构", "title": "HW99", "problem_count": 2, "status": "open", "finish_time": "2026-12-31 23:59:00"}]),
+        "_scan_assignments_html",
+        lambda html: (
+            [{"id": "10", "name": "数据结构"}],
+            [{"assignment_id": "99", "course_id": "10", "course": "数据结构", "title": "HW99", "problem_count": 2, "status": "open", "finish_time": "2099-12-31 23:59:00"}],
+            set(),
+            True,
+        ),
     )
     oj_items = asyncio.run(
         TongjiOJAdapter().fetch_items(CredentialRecord("acc-1", "tongjioj", session_payload={"cookies": {"shjsession": "abc"}}))
@@ -1064,3 +1070,128 @@ def test_sync_worker_run_forever_honors_graceful_stop(tmp_path):
 
     elapsed = asyncio.run(_run())
     assert elapsed < 1.5
+
+
+def test_sync_worker_handles_schema_anomaly_and_structured_incomplete_sync(tmp_path):
+    """Verify AsyncSyncWorker protects cache on SchemaAnomalyError and merges confirmed scopes on IncompleteSyncError."""
+    _create_db_user(tmp_path, "acc-r3", "r3user")
+    vault = CredentialVault(tmp_path)
+    vault.save_credentials(
+        "acc-r3",
+        "haoke",
+        session_payload={"token": "ok"},
+        connection_state="connected",
+    )
+    prepo = db.PlatformRepo(tmp_path)
+    prepo.upsert_items(
+        "acc-r3",
+        "haoke",
+        [
+            {"id": "c1_done", "title": "高数旧已交", "course": "高数", "course_id": "c1", "remote_status": "submitted"},
+            {"id": "c2_keep", "title": "物理未确认", "course": "物理", "course_id": "c2", "remote_status": "pending", "due_ts": "2099-01-01T23:59:00+08:00"},
+        ],
+    )
+    with db.transaction(tmp_path, immediate=True) as conn:
+        conn.execute(
+            "UPDATE platform_items SET missing_streak = 3 WHERE account_id = 'acc-r3' AND platform = 'haoke' AND item_id = 'c2_keep'"
+        )
+    prepo.upsert_sync_status(
+        "acc-r3",
+        "haoke",
+        {
+            "connection_state": "connected",
+            "data_state": "fresh",
+            "last_success_at": "2026-07-09T08:00:00Z",
+        },
+    )
+
+    def _read_status_row():
+        conn = db.get_connection(tmp_path)
+        row = conn.execute(
+            "SELECT * FROM platform_sync_status WHERE account_id = 'acc-r3' AND platform = 'haoke'"
+        ).fetchone()
+        return dict(row), json.loads(row["extra_json"] or "{}")
+
+    class _ConfigurableAdapter:
+        platform = "haoke"
+        capabilities = PlatformCapabilities(supports_auto_renew=False, supports_async_http=True)
+
+        def __init__(self, behavior):
+            self._behavior = behavior
+
+        async def fetch_items(self, credential, **kw):
+            return self._behavior(credential)
+
+        async def renew_session(self, secret_payload, **kw):
+            raise ReauthRequiredError("unsupported")
+
+    # 1. SchemaAnomalyError -> cache untouched, connection_state stays connected, last_success_at unchanged, sync_state=schema_anomaly
+    enqueue_sync_job("acc-r3", "haoke", priority=PRIORITY_INTERACTIVE, data_dir=tmp_path)
+    schema_adapter = _ConfigurableAdapter(
+        lambda _c: (_ for _ in ()).throw(SchemaAnomalyError("返回登录页", code="http_200_html_login"))
+    )
+
+    async def _run_with(adapter):
+        async with AsyncSyncWorker(data_dir=tmp_path, adapters={"haoke": adapter}, retry_base_seconds=0.01) as worker:
+            return await worker.run_once(batch_size=5)
+
+    res_schema = asyncio.run(_run_with(schema_adapter))
+    assert len(res_schema) == 1
+    assert res_schema[0].status == "failed"
+    assert res_schema[0].sync_state == "schema_anomaly"
+    assert res_schema[0].error_code == "http_200_html_login"
+    row, extra = _read_status_row()
+    assert row["connection_state"] == "connected"
+    assert row["data_state"] == "cached"
+    assert row["last_success_at"] == "2026-07-09T08:00:00Z"
+    assert extra["sync_state"] == "schema_anomaly"
+    assert extra["anomaly_code"] == "http_200_html_login"
+    assert {it["id"] for it in prepo.list_items("acc-r3", "haoke")} == {"c1_done", "c2_keep"}
+
+    # 2. Structured IncompleteSyncError -> updates confirmed c1, preserves unconfirmed c2 without advancing missing_streak or last_success_at
+    with db.transaction(tmp_path, immediate=True) as conn:
+        conn.execute("DELETE FROM sync_jobs WHERE account_id = 'acc-r3'")
+    enqueue_sync_job("acc-r3", "haoke", priority=PRIORITY_INTERACTIVE, data_dir=tmp_path)
+    partial_adapter = _ConfigurableAdapter(
+        lambda _c: (_ for _ in ()).throw(
+            IncompleteSyncError(
+                "好课有 1 门课程尚未确认",
+                code="haoke_incomplete_sync",
+                failed_courses=["物理"],
+                confirmed_scopes=[{"id": "c1", "name": "高数"}],
+                unconfirmed_scopes=[{"id": "c2", "name": "物理", "reason": "超时", "error_code": "timeout"}],
+                partial_items=[{"id": "c1_new", "title": "高数新作业", "course": "高数", "course_id": "c1", "remote_status": "pending", "due_ts": "2099-01-02T23:59:00+08:00"}],
+                directory_confirmed=True,
+                expected_scope_count=2,
+            )
+        )
+    )
+    res_partial = asyncio.run(_run_with(partial_adapter))
+    assert len(res_partial) == 1
+    assert res_partial[0].status == "failed"
+    assert res_partial[0].sync_state == "partial_success"
+    row2, extra2 = _read_status_row()
+    assert row2["data_state"] == "partial"
+    assert row2["last_success_at"] == "2026-07-09T08:00:00Z"
+    assert extra2["sync_state"] == "partial_success"
+    assert extra2["confirmed_scopes"] == [{"id": "c1", "name": "高数"}]
+    assert extra2["unconfirmed_scopes"][0]["id"] == "c2"
+    assert extra2["item_counts"]["preserved_unconfirmed"] == 1
+    items_by_id = {it["id"]: it for it in prepo.list_items("acc-r3", "haoke")}
+    assert set(items_by_id) == {"c1_new", "c2_keep"}
+    assert items_by_id["c2_keep"]["missing_streak"] == 3
+
+    # 3. Complete empty sync [] -> sync_state=complete_empty and advances last_success_at
+    with db.transaction(tmp_path, immediate=True) as conn:
+        conn.execute("DELETE FROM sync_jobs WHERE account_id = 'acc-r3'")
+        conn.execute("DELETE FROM platform_items WHERE account_id = 'acc-r3'")
+    enqueue_sync_job("acc-r3", "haoke", priority=PRIORITY_INTERACTIVE, data_dir=tmp_path)
+    empty_adapter = _ConfigurableAdapter(lambda _c: [])
+    res_empty = asyncio.run(_run_with(empty_adapter))
+    assert len(res_empty) == 1
+    assert res_empty[0].status == "succeeded"
+    assert res_empty[0].sync_state == "complete_empty"
+    row3, extra3 = _read_status_row()
+    assert row3["data_state"] == "fresh"
+    assert row3["last_success_at"] != "2026-07-09T08:00:00Z"
+    assert extra3["sync_state"] == "complete_empty"

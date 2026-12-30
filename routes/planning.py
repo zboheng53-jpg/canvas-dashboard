@@ -8,7 +8,7 @@ import tag_store
 from remote_operations import background_operation
 import tongji_login_sessions
 import tongji_timetable
-from action_contract import action_fields, apply_tracking_fields, check_version, is_deferred, migrate_plan, short_title
+from action_contract import action_fields, short_title
 from datetime import datetime
 from flask import Blueprint, abort, jsonify, redirect, request, session
 from login_capacity import LoginCapacityError
@@ -21,7 +21,6 @@ from services.workspace import (
     _normalize_todos,
     _project_focus,
     _project_payload,
-    _project_status_response,
     _project_task_payload,
     _project_todo_fields,
     _project_todo_items,
@@ -36,11 +35,10 @@ from services.workspace import (
     _recurring_todo_update_response,
     _recurring_todos_list_response,
     _load_todos,
-    _purge_expired_completed_custom_todos,
+    build_custom_todos_view,
     _schedule_item_payload,
     _schedule_overlap,
     _schedule_update_payload,
-    _todo_timestamp,
     _todos_file,
     _validate_tag_and_track,
     _workspace_action_response,
@@ -48,6 +46,8 @@ from services.workspace import (
     _workspace_agenda_response,
     _workspace_day,
     clear_completed_todos,
+    delete_custom_record,
+    update_custom_record,
 )
 from storage import locked_json_update
 from web_common import CST, api_error, invalid_request_response, read_json_request
@@ -93,77 +93,20 @@ def api_custom_todos():
             return invalid_request_response()
         return jsonify({"ok": True, "todo": _create_custom_action(username, data)})
 
-    now_cst = datetime.now(CST)
-    today = now_cst.date()
-    today_iso = today.isoformat()
-    retention_days = dashboard_preferences.completed_retention_days(username)
-    tags_by_id = tag_store.tag_map(username)
-    tracks_by_id = {t["id"]: t for t in project_store.load_state(username)["projects"]}
-    todos = [
-        _project_todo_fields(username, t, tags_by_id=tags_by_id, tracks_by_id=tracks_by_id, today_iso=today_iso)
-        for t in _purge_expired_completed_custom_todos(username, retention_days, now=now_cst)
-    ]
-
-    for r_item in recurring_todo_store.get_homepage_items(
-        username,
-        today=today,
-        include_completed=True,
-        completed_retention_days=retention_days,
-        exclude_archived=True,
-    ):
-        tag = tags_by_id.get(r_item.get("tag_id")) if isinstance(r_item.get("tag_id"), int) else None
-        t_state = r_item.get("tracking_state") or "active"
-        snooze_until = r_item.get("snooze_until")
-        todos.append({
-            "id": r_item["id"],
-            "raw_id": r_item["id"],
-            "text": r_item["title"],
-            "details": r_item.get("details", ""),
-            "due_date": r_item["due_date"],
-            "done": r_item["done"],
-            "skipped": r_item.get("skipped", False),
-            "is_recurring": True,
-            "series_id": r_item["series_id"],
-            "original_due_date": r_item["original_due_date"],
-            "interval_weeks": r_item["interval_weeks"],
-            "repeat_label": r_item["repeat_label"],
-            "labels": [f"↻ {r_item['repeat_label']}"],
-            "tag_id": tag["id"] if tag else None,
-            "tag_name": tag["name"] if tag else None,
-            "tag_color": tag["color"] if tag else None,
-            "tracking_state": t_state,
-            "snooze_until": snooze_until,
-            "last_reviewed_at": r_item.get("last_reviewed_at"),
-            "is_deferred": is_deferred(t_state, snooze_until, today_iso=today_iso),
-            "active": True,
-            "source": "custom",
-            "created_at": r_item.get("series_created_at"),
-            "ref": r_item["action_ref"],
-        })
-
-    todos.sort(key=lambda t: (
-        1 if t["done"] else 0,
-        0 if t.get("due_date") else 1,
-        t.get("due_date") or "9999-99-99",
+    now = datetime.now(CST)
+    return jsonify(build_custom_todos_view(
+        username, now_cst=now, today_iso=now.date().isoformat(),
+        retention_days=dashboard_preferences.completed_retention_days(username),
+        tags_by_id=tag_store.tag_map(username),
+        tracks_by_id={t["id"]: t for t in project_store.load_state(username)["projects"]},
     ))
-    return jsonify({"ok": True, "data": [{**t, "ref": t.get("ref") or _custom_action_ref(t)} for t in todos], "today": today_iso})
 
 
 @bp.route("/api/custom/todos/<int:todo_id>", methods=["PUT", "DELETE"])
 def api_custom_todo_item(todo_id):
     username = session["username"]
     if request.method == "DELETE":
-        deleted = {"value": False}
-
-        def remove_todo(todos):
-            normalized = _normalize_todos(todos)
-            remaining = [t for t in normalized if t["id"] != todo_id]
-            deleted["value"] = len(remaining) < len(normalized)
-            return remaining
-
-        locked_json_update(_todos_file(username), [], remove_todo)
-        if deleted["value"]:
-            _emit_ledger(username, "custom_todo", "deleted", todo_id, {"id": todo_id}, actor="web")
+        delete_custom_record(username, todo_id, actor="web")
         return jsonify({"ok": True})
 
     if request.method == "PUT":
@@ -173,91 +116,34 @@ def api_custom_todo_item(todo_id):
         fields = _validate_tag_and_track(username, action_fields(data), data=data)
         if "text" in data:
             fields["text"] = short_title(data["text"])
-        result = {"conflict": False, "todo": None, "became_done": False}
-
-        def update_todos(current):
-            current = _normalize_todos(current)
-            now = _todo_timestamp()
-            for t in current:
-                if t["id"] == todo_id:
-                    check_version(t, fields)
-                    if (
-                        "subtasks" in data
-                        and data.get("updated_at")
-                        and data.get("updated_at") != t.get("updated_at")
-                    ):
-                        result["conflict"] = True
-                        result["todo"] = dict(t)
-                        break
-                    if "done" in data:
-                        if type(data["done"]) is not bool:
-                            raise ValueError("done must be bool")
-                        was_done = bool(t.get("done"))
-                        t["done"] = data["done"]
-                        t["completed_at"] = now if data["done"] else None
-                        t.pop("completed_archived", None)
-                        if data["done"] and not was_done:
-                            result["became_done"] = True
-                    if "text" in fields:
-                        old_text = t.get("text", "")
-                        if fields["text"] != old_text and len(old_text) > 40:
-                            t.setdefault("original_name", old_text)
-                        t["text"] = fields["text"]
-                    if "due_date" in data:
-                        t["due_date"] = fields.get("due_date")
-                    if "highlighted" in data:
-                        t["highlighted"] = fields["highlighted"]
-                    if "labels" in data:
-                        t["labels"] = data["labels"]
-                    if "track_id" in fields:
-                        new_track_id = fields["track_id"]
-                        if new_track_id != t.get("track_id"):
-                            if new_track_id is None:
-                                t["track_id"] = None
-                                t["track_order"] = None
-                            else:
-                                existing_orders = [
-                                    item.get("track_order") or 0
-                                    for item in current
-                                    if item.get("track_id") == new_track_id and item.get("track_order") is not None
-                                ]
-                                t["track_id"] = new_track_id
-                                t["track_order"] = max(existing_orders, default=-1) + 1
-                                if not t.get("uid"):
-                                    t["uid"] = f"project-task-{new_track_id}-{t['id']}@canvas-dashboard"
-                    for k, v in fields.items():
-                        if k not in ("expected_updated_at", "request_id", "review", "tracking_state", "snooze_until", "track_id", "text", "due_date", "highlighted"):
-                            t[k] = v
-                    apply_tracking_fields(t, fields, now)
-                    migrate_plan(t)
-                    t["updated_at"] = now
-                    result["todo"] = dict(t)
-                    break
-            return current
-
+        for key in ("done", "labels"):
+            if key in data:
+                fields[key] = data[key]
         try:
-            locked_json_update(_todos_file(username), [], update_todos)
+            todo, conflict = update_custom_record(
+                username,
+                todo_id,
+                fields,
+                legacy_subtasks_version=data.get("updated_at") if "subtasks" in data else None,
+                actor="web",
+                ledger_entity_id_fn=lambda _t: todo_id,
+            )
         except ValueError as exc:
             if str(exc) == "done must be bool":
                 return invalid_request_response()
             raise
-        if result["conflict"]:
+        if conflict:
             return jsonify({
                 "ok": False,
                 "code": "custom_todo_conflict",
                 "error": "Todo changed; refresh and try again",
-                "todo": result["todo"],
+                "todo": todo,
             }), 409
-        if result["todo"] is not None:
-            raw_todo = result["todo"]
-            if result["became_done"] and raw_todo.get("track_id"):
-                project_store.touch_track_progress(username, raw_todo["track_id"], raw_todo.get("completed_at"))
-            action_name = "completed" if "done" in data and raw_todo.get("done") else ("reopened" if "done" in data else "updated")
-            _emit_ledger(username, "custom_todo", action_name, todo_id, raw_todo, actor="web")
-            enriched = _project_todo_fields(username, raw_todo)
-            enriched["ref"] = _custom_action_ref(raw_todo)
-            result["todo"] = enriched
-        return jsonify({"ok": True, "todo": result["todo"]})
+        if todo is not None:
+            enriched = _project_todo_fields(username, todo)
+            enriched["ref"] = _custom_action_ref(todo)
+            todo = enriched
+        return jsonify({"ok": True, "todo": todo})
 
     return jsonify({"ok": False, "error": "Method not allowed"}), 405
 
@@ -450,26 +336,39 @@ def api_schedule_today():
 
 @bp.route("/api/projects", methods=["GET", "POST"])
 def api_projects():
+    return _track_collection_response(legacy=True)
+
+
+def _track_collection_response(*, legacy=False):
     username = session["username"]
     if request.method == "POST":
         payload = _project_payload(read_json_request())
         if payload is None:
             return invalid_request_response()
-        return jsonify({"ok": True, "project": project_store.create_project(username, payload)})
+        return _track_response(project_store.create_track(username, payload), legacy=legacy)
     state = project_store.load_state(username)
     return jsonify({
         "ok": True,
-        "projects": project_store.load_projects(username),
+        "projects" if legacy else "tracks": project_store.load_tracks(username, state=state),
         "last_viewed_project_id": state["last_viewed_project_id"],
     })
 
 
-@bp.route("/api/projects/overview")
-def api_projects_overview():
-    return jsonify({
-        "ok": True,
-        **project_store.overview(session["username"], today=datetime.now(CST).date()),
-    })
+def _track_response(track, *, legacy=False):
+    if track is None:
+        if legacy:
+            return api_error("project_not_found", "项目不存在", 404)
+        return api_error("track_not_found", "主线不存在", 404)
+    payload = {"ok": True, "project": track}
+    if not legacy:
+        payload["track"] = track
+    return jsonify(payload)
+
+
+@bp.route("/api/projects/overview", endpoint="api_projects_overview")
+@bp.route("/api/tracks/overview")
+def api_tracks_overview():
+    return jsonify({"ok": True, **project_store.overview(session["username"], today=datetime.now(CST).date())})
 
 
 @bp.route("/api/todos/completed/clear", methods=["POST"])
@@ -517,32 +416,35 @@ def api_project_unset_main():
 
 @bp.route("/api/projects/<int:project_id>/complete", methods=["POST"])
 def api_project_complete(project_id):
-    return _project_status_response(project_id, project_store.complete_project)
+    return _track_response(project_store.complete_track(session["username"], project_id), legacy=True)
 
 
 @bp.route("/api/projects/<int:project_id>/archive", methods=["POST"])
 def api_project_archive(project_id):
-    return _project_status_response(project_id, project_store.archive_project)
+    return _track_response(project_store.pause_track(session["username"], project_id), legacy=True)
 
 
 @bp.route("/api/projects/<int:project_id>/reopen", methods=["POST"])
 def api_project_reopen(project_id):
-    return _project_status_response(project_id, project_store.reopen_project)
+    return _track_response(project_store.reopen_track(session["username"], project_id), legacy=True)
 
 
 @bp.route("/api/projects/reorder", methods=["POST"])
 def api_projects_reorder():
-    data = read_json_request()
-    project_ids = data.get("project_ids") if data else None
-    if (
-        not isinstance(project_ids, list)
-        or not all(isinstance(value, int) and not isinstance(value, bool) for value in project_ids)
-    ):
+    return _reorder_tracks_response(legacy=True)
+
+
+def _reorder_tracks_response(*, legacy=False):
+    data = read_json_request() or {}
+    track_ids = data.get("track_ids") if not legacy and "track_ids" in data else data.get("project_ids")
+    if not isinstance(track_ids, list) or any(type(value) is not int for value in track_ids):
         return invalid_request_response()
-    projects = project_store.reorder_projects(session["username"], project_ids)
-    if projects is None:
-        return api_error("project_order_invalid", "项目顺序无效", 400)
-    return jsonify({"ok": True, "projects": projects})
+    tracks = project_store.reorder_tracks(session["username"], track_ids)
+    if tracks is None:
+        if legacy:
+            return api_error("project_order_invalid", "项目顺序无效", 400)
+        return api_error("track_order_invalid", "主线顺序无效", 400)
+    return jsonify({"ok": True, "projects" if legacy else "tracks": tracks})
 
 
 @bp.route("/api/projects/<int:project_id>/viewed", methods=["POST"])
@@ -555,27 +457,7 @@ def api_project_viewed(project_id):
 
 @bp.route("/api/tracks", methods=["GET", "POST"])
 def api_tracks():
-    username = session["username"]
-    if request.method == "POST":
-        payload = _project_payload(read_json_request())
-        if payload is None:
-            return invalid_request_response()
-        track = project_store.create_track(username, payload)
-        return jsonify({"ok": True, "track": track, "project": track})
-    state = project_store.load_state(username)
-    return jsonify({
-        "ok": True,
-        "tracks": project_store.load_tracks(username),
-        "last_viewed_track_id": state["last_viewed_project_id"],
-    })
-
-
-@bp.route("/api/tracks/overview")
-def api_tracks_overview():
-    return jsonify({
-        "ok": True,
-        **project_store.overview(session["username"], today=datetime.now(CST).date()),
-    })
+    return _track_collection_response()
 
 
 @bp.route("/api/tracks/<int:track_id>", methods=["GET", "PUT", "DELETE"])
@@ -605,49 +487,27 @@ def api_track(track_id):
 
 @bp.route("/api/tracks/<int:track_id>/pause", methods=["POST"])
 def api_track_pause(track_id):
-    track = project_store.pause_track(session["username"], track_id)
-    if track is None:
-        return api_error("track_not_found", "主线不存在", 404)
-    return jsonify({"ok": True, "track": track, "project": track})
+    return _track_response(project_store.pause_track(session["username"], track_id))
 
 
 @bp.route("/api/tracks/<int:track_id>/complete", methods=["POST"])
 def api_track_complete(track_id):
-    track = project_store.complete_track(session["username"], track_id)
-    if track is None:
-        return api_error("track_not_found", "主线不存在", 404)
-    return jsonify({"ok": True, "track": track, "project": track})
+    return _track_response(project_store.complete_track(session["username"], track_id))
 
 
 @bp.route("/api/tracks/<int:track_id>/reopen", methods=["POST"])
 def api_track_reopen(track_id):
-    track = project_store.reopen_track(session["username"], track_id)
-    if track is None:
-        return api_error("track_not_found", "主线不存在", 404)
-    return jsonify({"ok": True, "track": track, "project": track})
+    return _track_response(project_store.reopen_track(session["username"], track_id))
 
 
 @bp.route("/api/tracks/<int:track_id>/review", methods=["POST"])
 def api_track_review(track_id):
-    track = project_store.review_track(session["username"], track_id)
-    if track is None:
-        return api_error("track_not_found", "主线不存在", 404)
-    return jsonify({"ok": True, "track": track, "project": track})
+    return _track_response(project_store.review_track(session["username"], track_id))
 
 
 @bp.route("/api/tracks/reorder", methods=["POST"])
 def api_tracks_reorder():
-    data = read_json_request() or {}
-    track_ids = data.get("track_ids") if "track_ids" in data else data.get("project_ids")
-    if (
-        not isinstance(track_ids, list)
-        or not all(isinstance(value, int) and not isinstance(value, bool) for value in track_ids)
-    ):
-        return invalid_request_response()
-    tracks = project_store.reorder_tracks(session["username"], track_ids)
-    if tracks is None:
-        return api_error("track_order_invalid", "主线顺序无效", 400)
-    return jsonify({"ok": True, "tracks": tracks})
+    return _reorder_tracks_response()
 
 
 @bp.route("/api/projects/<int:project_id>/groups", methods=["POST"])
@@ -678,14 +538,15 @@ def api_project_task_create(project_id):
 
 @bp.route("/api/projects/<int:project_id>/tasks/<int:task_id>", methods=["PUT", "DELETE"])
 def api_project_task(project_id, task_id):
+    by_todo_id = request.args.get("by") == "todo_id"
     if request.method == "DELETE":
-        if not project_store.delete_task(session["username"], project_id, task_id, read_json_request() or {}):
+        if not project_store.delete_task(session["username"], project_id, task_id, read_json_request() or {}, by_todo_id=by_todo_id):
             return api_error("task_not_found", "任务不存在", 404)
         return jsonify({"ok": True})
     payload = _project_task_payload(read_json_request(), partial=True)
     if payload is None or not payload:
         return invalid_request_response()
-    task = project_store.update_task(session["username"], project_id, task_id, payload)
+    task = project_store.update_task(session["username"], project_id, task_id, payload, by_todo_id=by_todo_id)
     if task is None:
         return api_error("task_update_invalid", "任务不存在或分组无效", 400)
     return jsonify({"ok": True, "task": task})

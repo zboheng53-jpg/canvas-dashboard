@@ -28,6 +28,7 @@ from credential_vault import (
     CredentialRecord,
     IncompleteSyncError,
     ReauthRequiredError,
+    SchemaAnomalyError,
     UpstreamTransientError,
 )
 import db
@@ -39,11 +40,14 @@ from platforms.base import (
     PlatformAdapter,
     PlatformCapabilities,
 )
+import sync_credibility
 import tongji_oj_client
 import zhihuishu_browser
 import zhixuemeng_client
 
 logger = logging.getLogger(__name__)
+
+_ORIG_OJ_SCAN_HTML = tongji_oj_client._scan_assignments_html
 
 CANONICAL_PLATFORMS: tuple[str, ...] = (
     "canvas",
@@ -57,6 +61,17 @@ CANONICAL_PLATFORMS: tuple[str, ...] = (
 
 def _as_dict(payload: Any) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
+
+
+def _response_content_type(resp: Any) -> str | None:
+    headers = getattr(resp, "headers", None)
+    if headers is None:
+        return None
+    try:
+        ct = headers.get("Content-Type") or headers.get("content-type")
+        return ct if isinstance(ct, str) else None
+    except Exception:
+        return None
 
 
 def _extract_jwt_username(token: str) -> str | None:
@@ -132,6 +147,7 @@ class CanvasAdapter:
 
         status_code: int
         body_text: str
+        content_type: str | None = None
 
         used_async_client = False
         if http_client is not None:
@@ -139,6 +155,7 @@ class CanvasAdapter:
                 resp = await http_client.get(feed_url, follow_redirects=False)
                 status_code = int(getattr(resp, "status_code", 200))
                 body_text = str(getattr(resp, "text", ""))
+                content_type = _response_content_type(resp)
                 used_async_client = True
             except TypeError:
                 # FallbackAsyncHttpClient or minimal mock transport without follow_redirects
@@ -146,6 +163,7 @@ class CanvasAdapter:
                     resp = await http_client.get(feed_url)
                     status_code = int(getattr(resp, "status_code", 200))
                     body_text = str(getattr(resp, "text", ""))
+                    content_type = _response_content_type(resp)
                     used_async_client = True
                 except RuntimeError:
                     used_async_client = False
@@ -173,18 +191,50 @@ class CanvasAdapter:
                 ) from exc
             status_code = int(getattr(resp, "status_code", 200))
             body_text = str(getattr(resp, "text", ""))
+            content_type = _response_content_type(resp)
 
         if status_code in (401, 403):
             raise ReauthRequiredError("Canvas 日历链接认证失效，请重新配置", code=f"http_{status_code}")
         if status_code != 200:
             raise UpstreamTransientError(f"Canvas 日历源返回 HTTP {status_code}", code=f"http_{status_code}")
 
+        # Catch HTTP 200 HTML / login pages immediately even if _parse_ical is mocked.
+        if sync_credibility.looks_like_html(body_text, content_type=content_type):
+            anomaly = sync_credibility.classify_http_200_anomaly(
+                body_text,
+                expected_kind="ical",
+                content_type=content_type,
+            )
+            if anomaly is not None:
+                raise SchemaAnomalyError(
+                    anomaly.message,
+                    code=anomaly.anomaly_code,
+                    anomaly_code=anomaly.anomaly_code,
+                    detail=anomaly.detail,
+                )
+
         try:
             raw_items = await asyncio.to_thread(canvas_auth._parse_ical, body_text)
+        except SchemaAnomalyError:
+            raise
         except Exception as exc:
-            raise UpstreamTransientError(
-                f"Canvas iCal 解析失败: {type(exc).__name__}",
-                code="canvas_parse_error",
+            anomaly = sync_credibility.classify_http_200_anomaly(
+                body_text,
+                expected_kind="ical",
+                content_type=content_type,
+            )
+            if anomaly is not None:
+                raise SchemaAnomalyError(
+                    anomaly.message,
+                    code=anomaly.anomaly_code,
+                    anomaly_code=anomaly.anomaly_code,
+                    detail=anomaly.detail or str(exc),
+                ) from exc
+            raise SchemaAnomalyError(
+                f"Canvas iCal 解析异常，已保留上次数据 ({type(exc).__name__})",
+                code="invalid_ical_payload",
+                anomaly_code="invalid_ical_payload",
+                detail=str(exc),
             ) from exc
 
         return _normalize_items(raw_items, platform=self.platform)
@@ -249,6 +299,20 @@ class HaokeAdapter:
 
         try:
             raw_items = await asyncio.to_thread(haoke_client._fetch_all_todos, token)
+        except SchemaAnomalyError:
+            raise
+        except haoke_client._IncompleteCourses as exc:
+            normalized_partial = _normalize_items(list(exc.items or []), platform=self.platform)
+            raise IncompleteSyncError(
+                str(exc) or "好课部分课程同步失败",
+                code="haoke_incomplete_sync",
+                failed_courses=list(exc.failed_courses or []),
+                confirmed_scopes=list(getattr(exc, "confirmed_scopes", []) or []),
+                unconfirmed_scopes=list(getattr(exc, "unconfirmed_scopes", []) or []),
+                partial_items=[it.to_dict() for it in normalized_partial],
+                directory_confirmed=True,
+                expected_scope_count=getattr(exc, "expected_scope_count", None),
+            ) from exc
         except haoke_client.HaokeAuthError as exc:
             raise AuthExpiredError(str(exc), code="haoke_auth_expired") from exc
         except haoke_client.HaokeApiError as exc:
@@ -271,7 +335,12 @@ class HaokeAdapter:
         if not haoke_user or not password:
             raise ReauthRequiredError("缺少好课账号密码，无法自动续期", code="missing_secret")
 
-        token = await asyncio.to_thread(haoke_client._login, haoke_user, password)
+        try:
+            token = await asyncio.to_thread(haoke_client._login, haoke_user, password)
+        except SchemaAnomalyError:
+            raise
+        except haoke_client.HaokeApiError as exc:
+            raise UpstreamTransientError(str(exc), code="haoke_api_error") from exc
         if not token:
             raise ReauthRequiredError("好课自动重登失败，请重新配置账号密码", code="haoke_login_failed")
         return {"token": token}
@@ -338,27 +407,66 @@ class ZhixuemengAdapter:
         if not zxm_username:
             raise AuthExpiredError("智学盟令牌无法解析用户身份", code="invalid_token")
 
-        def _fetch_courses_sync() -> list[str]:
-            resp = requests.get(
-                f"{zhixuemeng_client.BASE_URL}/edu/eduCourseUser/list",
-                params={"pageSize": "10000", "username": zxm_username},
-                headers={"X-Access-Token": token},
-                timeout=15,
-            )
-            status = getattr(resp, "status_code", 200)
-            if status in (401, 403):
-                raise AuthExpiredError(f"智学盟课程接口返回 HTTP {status}", code=f"http_{status}")
-            data = resp.json()
-            if not data.get("success"):
-                if zhixuemeng_client._is_auth_expired_response(data, http_status=status):
-                    raise AuthExpiredError(data.get("message", "智学盟登录态已失效"), code="zxm_auth_expired")
-                raise UpstreamTransientError(data.get("message", "获取智学盟课程列表失败"), code="zxm_course_error")
-            records = (data.get("result") or {}).get("records") or []
-            return zhixuemeng_client._select_active_course_codes(records)
+        def _fetch_courses_sync() -> tuple[list[str], dict[str, str]]:
+            all_records: list[dict[str, Any]] = []
+            page = 1
+            while page <= zhixuemeng_client.MAX_COURSE_PAGES:
+                params = {"pageSize": "10000", "username": zxm_username}
+                if page > 1:
+                    params["pageNo"] = str(page)
+                resp = requests.get(
+                    f"{zhixuemeng_client.BASE_URL}/edu/eduCourseUser/list",
+                    params=params,
+                    headers={"X-Access-Token": token},
+                    timeout=15,
+                )
+                status = getattr(resp, "status_code", 200)
+                if status in (401, 403):
+                    raise AuthExpiredError(f"智学盟课程接口返回 HTTP {status}", code=f"http_{status}")
+                if isinstance(status, int) and status >= 400:
+                    raise UpstreamTransientError(f"智学盟课程接口返回 HTTP {status}", code=f"http_{status}")
+                data = zhixuemeng_client._parse_json_response(resp)
+                if not data.get("success"):
+                    if zhixuemeng_client._is_auth_expired_response(data, http_status=status):
+                        raise AuthExpiredError(data.get("message", "智学盟登录态已失效"), code="zxm_auth_expired")
+                    raise UpstreamTransientError(data.get("message", "获取智学盟课程列表失败"), code="zxm_course_error")
+                result_obj = data.get("result")
+                if not isinstance(result_obj, dict) or "records" not in result_obj or not isinstance(result_obj["records"], list):
+                    raise SchemaAnomalyError(
+                        "智学盟课程列表结构异常，已保留上次数据",
+                        code="schema_invalid_course_list",
+                        anomaly_code="schema_invalid_course_list",
+                    )
+                records = result_obj["records"]
+                if records:
+                    anomaly = sync_credibility.validate_non_empty_records_schema(
+                        records,
+                        [("courseCode",)],
+                        entity_name="zhixuemeng_courses",
+                    )
+                    if anomaly is not None:
+                        raise SchemaAnomalyError(
+                            anomaly.message,
+                            code=anomaly.anomaly_code,
+                            anomaly_code=anomaly.anomaly_code,
+                        )
+                all_records.extend(records)
+                if not zhixuemeng_client._jeecg_has_more_pages(result_obj, page, len(records), len(all_records)):
+                    break
+                if page >= zhixuemeng_client.MAX_COURSE_PAGES:
+                    raise UpstreamTransientError("智学盟课程列表分页超出上限", code="pagination_overflow")
+                page += 1
+
+            course_names = {
+                str(rec["courseCode"]): str(rec.get("courseName") or rec["courseCode"])
+                for rec in all_records
+                if rec.get("courseCode")
+            }
+            return zhixuemeng_client._select_active_course_codes(all_records), course_names
 
         try:
-            course_codes = await asyncio.to_thread(_fetch_courses_sync)
-        except (AuthExpiredError, ReauthRequiredError, UpstreamTransientError):
+            course_codes, course_names = await asyncio.to_thread(_fetch_courses_sync)
+        except (AuthExpiredError, ReauthRequiredError, SchemaAnomalyError, UpstreamTransientError):
             raise
         except Exception as exc:
             raise UpstreamTransientError(
@@ -368,38 +476,78 @@ class ZhixuemengAdapter:
 
         sem = course_semaphore or asyncio.Semaphore(self.capabilities.max_course_concurrency)
 
-        async def _scan_one(cc: str) -> tuple[str, list[dict[str, Any]] | None]:
+        async def _scan_one(
+            cc: str,
+        ) -> tuple[str, list[dict[str, Any]] | None, SchemaAnomalyError | None, str | None, str | None]:
             async with sem:
-                def _run_scan() -> list[dict[str, Any]] | None:
+                def _run_scan():
                     sess = requests.Session()
                     try:
                         try:
-                            return zhixuemeng_client._scan_course(token, cc, session=sess)
+                            return zhixuemeng_client._scan_course(token, cc, session=sess, raise_on_error=True)
                         except TypeError:
-                            return zhixuemeng_client._scan_course(token, cc)
+                            try:
+                                return zhixuemeng_client._scan_course(token, cc, session=sess)
+                            except TypeError:
+                                return zhixuemeng_client._scan_course(token, cc)
                     finally:
                         sess.close()
 
                 try:
                     res = await asyncio.to_thread(_run_scan)
-                    return cc, res
+                    if res is None:
+                        return cc, None, None, "课程作业获取失败", "course_fetch_failed"
+                    return cc, res, None, None, None
                 except zhixuemeng_client._ZxmAuthError as exc:
                     raise AuthExpiredError(str(exc), code="zxm_auth_expired") from exc
+                except SchemaAnomalyError as exc:
+                    return cc, None, exc, str(exc), exc.anomaly_code
+                except zhixuemeng_client._ZxmCourseError as exc:
+                    return cc, None, None, exc.reason, exc.error_code
 
         scan_results = await asyncio.gather(*(_scan_one(cc) for cc in course_codes))
         raw_items: list[dict[str, Any]] = []
+        confirmed_scopes: list[dict[str, Any]] = []
+        unconfirmed_scopes: list[dict[str, Any]] = []
         failed_courses: list[str] = []
-        for cc, course_items in scan_results:
+        schema_errors: list[SchemaAnomalyError] = []
+
+        for cc, course_items, schema_exc, reason, err_code in scan_results:
+            cc_str = str(cc)
+            cname = course_names.get(cc_str) or cc_str
             if course_items is None:
-                failed_courses.append(cc)
+                failed_courses.append(cname)
+                if schema_exc is not None:
+                    schema_errors.append(schema_exc)
+                unconfirmed_scopes.append(
+                    sync_credibility.SyncScope(
+                        id=cc_str,
+                        name=cname,
+                        status="unconfirmed",
+                        reason=reason or "课程作业获取失败",
+                        error_code=err_code or "course_fetch_failed",
+                    ).to_dict()
+                )
             else:
+                confirmed_scopes.append(
+                    sync_credibility.SyncScope(id=cc_str, name=cname, status="confirmed").to_dict()
+                )
                 raw_items.extend(course_items)
 
         if failed_courses:
+            if not confirmed_scopes and len(schema_errors) == len(failed_courses) and schema_errors:
+                raise schema_errors[0]
+            normalized_partial = _normalize_items(raw_items, platform=self.platform)
             raise IncompleteSyncError(
                 f"智学盟部分课程同步失败 ({len(failed_courses)} 门)",
                 code="zxm_incomplete_sync",
                 failed_courses=failed_courses,
+                confirmed_scopes=confirmed_scopes,
+                unconfirmed_scopes=unconfirmed_scopes,
+                partial_items=[it.to_dict() for it in normalized_partial],
+                directory_confirmed=True,
+                expected_scope_count=len(course_codes),
+                anomaly_code=schema_errors[0].anomaly_code if schema_errors else None,
             )
 
         return _normalize_items(raw_items, platform=self.platform)
@@ -421,10 +569,17 @@ class ZhixuemengAdapter:
                 headers={"Content-Type": "application/json"},
                 timeout=10,
             )
-            return resp.json()
+            status = getattr(resp, "status_code", 200)
+            if isinstance(status, int) and (status == 429 or status >= 500):
+                raise UpstreamTransientError(f"智学盟续期服务暂不可用 (HTTP {status})", code=f"http_{status}")
+            if isinstance(status, int) and status in (401, 403):
+                raise ReauthRequiredError("智学盟账号或密码错误", code=f"http_{status}")
+            return zhixuemeng_client._parse_json_response(resp)
 
         try:
             data = await asyncio.to_thread(_do_login)
+        except (ReauthRequiredError, SchemaAnomalyError, UpstreamTransientError):
+            raise
         except Exception as exc:
             raise UpstreamTransientError(
                 f"智学盟续期网络异常: {type(exc).__name__}",
@@ -504,6 +659,13 @@ class KetangpaiAdapter:
         if not courses_res.get("ok"):
             if courses_res.get("needs_reauth") or courses_res.get("code") == "needs_reauth":
                 raise AuthExpiredError(str(courses_res.get("error") or "课堂派登录态已失效"), code="ktp_auth_expired")
+            if courses_res.get("schema_anomaly"):
+                anomaly_code = str(courses_res.get("code") or "schema_anomaly")
+                raise SchemaAnomalyError(
+                    str(courses_res.get("error") or "课堂派课程列表结构异常"),
+                    code=anomaly_code,
+                    anomaly_code=anomaly_code,
+                )
             raise UpstreamTransientError(str(courses_res.get("error") or "课堂派课程获取失败"), code="ktp_course_error")
 
         courses = courses_res.get("courses") or []
@@ -519,44 +681,106 @@ class KetangpaiAdapter:
 
         sem = course_semaphore or asyncio.Semaphore(self.capabilities.max_course_concurrency)
 
-        async def _scan_course(course: dict[str, Any]) -> tuple[str, list[dict[str, Any]], bool]:
+        async def _scan_course(
+            course: dict[str, Any],
+        ) -> tuple[str, str, list[dict[str, Any]], bool, SchemaAnomalyError | None, str | None, str | None]:
             cid = str(course["id"])
-            cname = str(course.get("coursename") or "")
+            cname = str(course.get("coursename") or cid)
             async with sem:
-                def _run() -> tuple[list[dict[str, Any]], bool]:
+                def _run():
                     sess = requests.Session()
                     collected: list[dict[str, Any]] = []
                     ok = True
+                    schema_exc: SchemaAnomalyError | None = None
+                    reason: str | None = None
+                    err_code: str | None = None
                     try:
                         for ctype in (4, 6):
-                            scanned = ketangpai_client._scan_course_content(token, cid, cname, ctype, session=sess)
+                            try:
+                                try:
+                                    scanned = ketangpai_client._scan_course_content(
+                                        token, cid, cname, ctype, session=sess, raise_on_error=True
+                                    )
+                                except TypeError:
+                                    scanned = ketangpai_client._scan_course_content(
+                                        token, cid, cname, ctype, session=sess
+                                    )
+                            except ketangpai_client._IncompleteCoursePages as exc:
+                                ok = False
+                                reason = reason or exc.reason
+                                err_code = err_code or exc.error_code
+                                collected.extend(exc.items)
+                                continue
+                            except SchemaAnomalyError as exc:
+                                ok = False
+                                schema_exc = schema_exc or exc
+                                reason = reason or str(exc)
+                                err_code = err_code or exc.anomaly_code
+                                continue
+                            except ketangpai_client._KetangpaiCourseError as exc:
+                                ok = False
+                                reason = reason or exc.reason
+                                err_code = err_code or exc.error_code
+                                continue
                             if scanned is None:
                                 ok = False
+                                reason = reason or "课程任务获取失败"
+                                err_code = err_code or "course_fetch_failed"
                             else:
                                 collected.extend(scanned)
                     finally:
                         sess.close()
-                    return collected, ok
+                    return collected, ok, schema_exc, reason, err_code
 
                 try:
-                    collected, ok = await asyncio.to_thread(_run)
-                    return cid, collected, ok
+                    collected, ok, schema_exc, reason, err_code = await asyncio.to_thread(_run)
+                    return cid, cname, collected, ok, schema_exc, reason, err_code
                 except ketangpai_client._KetangpaiAuthError as exc:
                     raise AuthExpiredError(str(exc), code="ktp_auth_expired") from exc
 
         results = await asyncio.gather(*(_scan_course(c) for c in active_courses))
         raw_items: list[dict[str, Any]] = []
+        confirmed_scopes: list[dict[str, Any]] = []
+        unconfirmed_scopes: list[dict[str, Any]] = []
         failed_courses: list[str] = []
-        for cid, collected, ok in results:
-            if not ok:
-                failed_courses.append(cid)
-            raw_items.extend(collected)
+        schema_errors: list[SchemaAnomalyError] = []
+
+        for cid, cname, collected, ok, schema_exc, reason, err_code in results:
+            if ok:
+                confirmed_scopes.append(
+                    sync_credibility.SyncScope(id=cid, name=cname, status="confirmed").to_dict()
+                )
+                raw_items.extend(collected)
+            else:
+                failed_courses.append(cname)
+                if schema_exc is not None:
+                    schema_errors.append(schema_exc)
+                else:
+                    raw_items.extend(collected)
+                unconfirmed_scopes.append(
+                    sync_credibility.SyncScope(
+                        id=cid,
+                        name=cname,
+                        status="unconfirmed",
+                        reason=reason or "课程任务获取失败",
+                        error_code=err_code or "course_fetch_failed",
+                    ).to_dict()
+                )
 
         if failed_courses:
+            if not confirmed_scopes and len(schema_errors) == len(failed_courses) and schema_errors:
+                raise schema_errors[0]
+            normalized_partial = _normalize_items(raw_items, platform=self.platform)
             raise IncompleteSyncError(
                 f"课堂派部分课程同步不完整 ({len(failed_courses)} 门)",
                 code="ktp_incomplete_sync",
                 failed_courses=failed_courses,
+                confirmed_scopes=confirmed_scopes,
+                unconfirmed_scopes=unconfirmed_scopes,
+                partial_items=[it.to_dict() for it in normalized_partial],
+                directory_confirmed=True,
+                expected_scope_count=len(active_courses),
+                anomaly_code=schema_errors[0].anomaly_code if schema_errors else None,
             )
 
         return _normalize_items(raw_items, platform=self.platform)
@@ -586,10 +810,17 @@ class KetangpaiAdapter:
                 headers={"Content-Type": "application/json"},
                 timeout=10,
             )
-            return resp.json()
+            status = getattr(resp, "status_code", 200)
+            if isinstance(status, int) and (status == 429 or status >= 500):
+                raise UpstreamTransientError(f"课堂派续期服务暂不可用 (HTTP {status})", code=f"http_{status}")
+            if isinstance(status, int) and status in (401, 403):
+                raise ReauthRequiredError("课堂派账号或密码错误", code=f"http_{status}")
+            return ketangpai_client._parse_json_response(resp)
 
         try:
             data = await asyncio.to_thread(_do_login)
+        except (ReauthRequiredError, SchemaAnomalyError, UpstreamTransientError):
+            raise
         except Exception as exc:
             raise UpstreamTransientError(
                 f"课堂派续期网络异常: {type(exc).__name__}",
@@ -657,6 +888,57 @@ class ZhihuishuAdapter:
 
         return cookies, course_meta, username
 
+    def _handle_fetch_result(self, res: Any, *, source_label: str) -> list[NormalizedPlatformItem] | None:
+        if res is None:
+            return None
+        res_state = getattr(res, "sync_state", None)
+        res_ok = bool(getattr(res, "ok", False))
+        anomaly_code = getattr(res, "anomaly_code", None)
+        anomaly_msg = getattr(res, "anomaly_message", None)
+        err_msg = getattr(res, "error_message", None)
+
+        if res_state == "auth_expired":
+            raise ReauthRequiredError(
+                str(err_msg or "智慧树登录态已失效，请重新登录"),
+                code="zhs_needs_reauth",
+            )
+
+        if res_state == "schema_anomaly" or (not res_ok and anomaly_code):
+            code = str(anomaly_code or "schema_anomaly")
+            raise SchemaAnomalyError(
+                str(anomaly_msg or err_msg or f"智慧树{source_label}返回数据结构异常，已保留上次数据"),
+                code=code,
+                anomaly_code=code,
+            )
+
+        if not res_ok:
+            if res_state == "transient_failure":
+                raise UpstreamTransientError(
+                    str(err_msg or f"智慧树{source_label}抓取失败"),
+                    code=str(getattr(res, "error_code", None) or "zhs_fetch_failed"),
+                )
+            return None
+
+        partial = bool(getattr(res, "partial", False))
+        failed_courses = list(getattr(res, "failed_courses", []) or [])
+        unconfirmed_scopes = list(getattr(res, "unconfirmed_scopes", []) or [])
+        confirmed_scopes = list(getattr(res, "confirmed_scopes", []) or [])
+        if partial and (failed_courses or unconfirmed_scopes):
+            normalized_partial = _normalize_items(list(getattr(res, "items", []) or []), platform=self.platform)
+            raise IncompleteSyncError(
+                str(err_msg or f"智慧树部分课程{source_label}同步失败"),
+                code="zhs_partial_sync",
+                failed_courses=failed_courses,
+                confirmed_scopes=confirmed_scopes,
+                unconfirmed_scopes=unconfirmed_scopes,
+                partial_items=[it.to_dict() for it in normalized_partial],
+                directory_confirmed=getattr(res, "directory_confirmed", True),
+                expected_scope_count=getattr(res, "expected_scope_count", None),
+                anomaly_code=anomaly_code,
+            )
+
+        return _normalize_items(list(getattr(res, "items", []) or []), platform=self.platform)
+
     async def fetch_items(
         self,
         credential: CredentialRecord,
@@ -673,25 +955,15 @@ class ZhihuishuAdapter:
                 cookies,
                 course_meta,
             )
-            if api_res is not None and getattr(api_res, "ok", False):
-                if getattr(api_res, "partial", False) and getattr(api_res, "failed_courses", None):
-                    raise IncompleteSyncError(
-                        "智慧树部分课程 API 同步失败",
-                        code="zhs_partial_sync",
-                        failed_courses=list(api_res.failed_courses),
-                    )
-                return _normalize_items(list(api_res.items), platform=self.platform)
+            handled = self._handle_fetch_result(api_res, source_label=" API ")
+            if handled is not None:
+                return handled
 
         if self.allow_browser_fallback and username:
             browser_res = await asyncio.to_thread(zhihuishu_browser.fetch_assignments, username)
-            if browser_res is not None and getattr(browser_res, "ok", False):
-                if getattr(browser_res, "partial", False) and getattr(browser_res, "failed_courses", None):
-                    raise IncompleteSyncError(
-                        "智慧树部分课程浏览器同步失败",
-                        code="zhs_partial_sync",
-                        failed_courses=list(browser_res.failed_courses),
-                    )
-                return _normalize_items(list(browser_res.items), platform=self.platform)
+            handled = self._handle_fetch_result(browser_res, source_label="浏览器")
+            if handled is not None:
+                return handled
 
         raise ReauthRequiredError(
             "智慧树会话已失效或缺少 API 会话元数据，请重新登录",
@@ -793,22 +1065,92 @@ class TongjiOJAdapter:
                     timeout=(8, tongji_oj_client.settings.TONGJIOJ_READ_TIMEOUT_SECONDS),
                     allow_redirects=True,
                 )
-                if resp.status_code in (502, 503, 504):
-                    raise UpstreamTransientError(f"同济 OJ 网关返回 HTTP {resp.status_code}", code=f"http_{resp.status_code}")
+                status = getattr(resp, "status_code", 200)
+                if status in (429, 500, 502, 503, 504) or (isinstance(status, int) and status >= 500):
+                    raise UpstreamTransientError(f"同济 OJ 网关返回 HTTP {status}", code=f"http_{status}")
                 if not tongji_oj_client._is_oj_authenticated_response(resp):
                     raise AuthExpiredError("同济 OJ 会话已过期", code="oj_session_expired")
-                _, all_assignments = tongji_oj_client.parse_assignments_html(resp.text)
-                return tongji_oj_client.build_assignment_todos(
+
+                if tongji_oj_client._scan_assignments_html is _ORIG_OJ_SCAN_HTML:
+                    detail = tongji_oj_client._scan_assignments_html_detailed(resp.text)
+                else:
+                    courses_raw, assignments_raw, failed_raw, recognized_raw = tongji_oj_client._scan_assignments_html(resp.text)
+                    failed_set = set(failed_raw or ())
+                    course_names = {str(c.get("id")): str(c.get("name") or c.get("id")) for c in (courses_raw or []) if isinstance(c, dict) and c.get("id") is not None}
+                    confirmed_list = [
+                        sync_credibility.SyncScope(id=str(c["id"]), name=str(c.get("name") or c["id"]), status="confirmed").to_dict()
+                        for c in (courses_raw or [])
+                        if isinstance(c, dict) and c.get("id") is not None and str(c["id"]) not in failed_set
+                    ]
+                    unconfirmed_list = [
+                        sync_credibility.SyncScope(
+                            id=str(fc),
+                            name=course_names.get(str(fc), str(fc)),
+                            status="unconfirmed",
+                            reason="课程作业列表解析不完整",
+                            error_code="course_table_missing",
+                        ).to_dict()
+                        for fc in sorted(failed_set)
+                    ]
+                    detail = {
+                        "courses": courses_raw or [],
+                        "assignments": assignments_raw or [],
+                        "failed_courses": failed_set,
+                        "confirmed_scopes": confirmed_list,
+                        "unconfirmed_scopes": unconfirmed_list,
+                        "recognized": bool(recognized_raw),
+                        "truncated": False,
+                        "directory_confirmed": bool(recognized_raw),
+                        "anomaly_code": None if recognized_raw else "unrecognized_page_structure",
+                        "anomaly_message": None if recognized_raw else "同济OJ作业列表结构异常，已保留上次数据",
+                        "all_shifted": False,
+                    }
+
+                recognized = bool(detail.get("recognized"))
+                all_shifted = bool(detail.get("all_shifted"))
+                truncated = bool(detail.get("truncated"))
+                confirmed_scopes = list(detail.get("confirmed_scopes") or [])
+                unconfirmed_scopes = list(detail.get("unconfirmed_scopes") or [])
+                failed_courses = set(detail.get("failed_courses") or ())
+                courses = list(detail.get("courses") or [])
+                all_assignments = list(detail.get("assignments") or [])
+
+                if not recognized or all_shifted or (truncated and not confirmed_scopes):
+                    anomaly_code = str(detail.get("anomaly_code") or "unrecognized_page_structure")
+                    raise SchemaAnomalyError(
+                        str(detail.get("anomaly_message") or "同济OJ作业列表结构异常，已保留上次数据"),
+                        code=anomaly_code,
+                        anomaly_code=anomaly_code,
+                    )
+
+                todos = tongji_oj_client.build_assignment_todos(
                     all_assignments,
                     selected_course=selected_course,
                     now=now,
                 )
+
+                if failed_courses or unconfirmed_scopes:
+                    normalized_partial = _normalize_items(todos, platform=self.platform)
+                    failed_names = [s["name"] for s in unconfirmed_scopes if s.get("name")] or sorted(str(c) for c in failed_courses)
+                    raise IncompleteSyncError(
+                        f"同济 OJ 部分课程解析不完整 ({len(failed_names)} 门)",
+                        code="oj_incomplete_sync",
+                        failed_courses=failed_names,
+                        confirmed_scopes=confirmed_scopes,
+                        unconfirmed_scopes=unconfirmed_scopes,
+                        partial_items=[it.to_dict() for it in normalized_partial],
+                        directory_confirmed=bool(detail.get("directory_confirmed", True)),
+                        expected_scope_count=len(courses) if courses else None,
+                        anomaly_code=detail.get("anomaly_code"),
+                    )
+
+                return todos
             finally:
                 sess.close()
 
         try:
             raw_items = await asyncio.to_thread(_fetch_list_sync)
-        except (AuthExpiredError, ReauthRequiredError, UpstreamTransientError):
+        except (AuthExpiredError, ReauthRequiredError, SchemaAnomalyError, IncompleteSyncError, UpstreamTransientError):
             raise
         except requests.RequestException as exc:
             raise UpstreamTransientError(

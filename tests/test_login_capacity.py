@@ -141,7 +141,7 @@ def test_zhihuishu_login_session_complete_current_lifecycle(isolated_data, monke
         'stop_session',
         lambda username, token=None: stopped.append((username, token)) or True,
     )
-    monkeypatch.setattr(zhihuishu_worker, 'run_scheduled_cycle', lambda username, force_fetch=False: False)
+    monkeypatch.setattr(zhihuishu_worker, 'run_scheduled_cycle', lambda username, force_fetch=False, verify_browser=False: False)
     not_ready = client.post('/api/zhihuishu/login-session/complete', headers=headers)
     assert not_ready.status_code == 400
     assert stopped == [('alice', 'tok_active_1234567')]
@@ -150,7 +150,8 @@ def test_zhihuishu_login_session_complete_current_lifecycle(isolated_data, monke
     stopped.clear()
     refreshed = []
 
-    def ok_cycle(username, force_fetch=False):
+    def ok_cycle(username, force_fetch=False, verify_browser=False):
+        assert verify_browser
         refreshed.append((username, force_fetch))
         zhihuishu_store.save_status(username, {'session': 'active', 'last_error': ''})
         return True

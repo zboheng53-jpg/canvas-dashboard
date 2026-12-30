@@ -11,6 +11,7 @@ import pytest
 import app as dashboard_app
 import ketangpai_client
 from storage import read_json_file, write_json_file
+from test_agent_v2 import issue, tool
 
 
 def _user_dir(root: Path):
@@ -200,7 +201,7 @@ def test_fetch_courses_dedupes_and_formats(monkeypatch, test_env):
     user = "alice"
     ketangpai_client._save_token(user, "tok_valid")
 
-    mock_resp = MagicMock()
+    mock_resp = MagicMock(status_code=200)
     mock_resp.json.return_value = {
         "status": 1,
         "data": {
@@ -229,7 +230,7 @@ def test_fetch_assignments_filters_term_and_maps_todos(monkeypatch, test_env):
 
     # Mock courses API
     def fake_post(url, **kwargs):
-        resp = MagicMock()
+        resp = MagicMock(status_code=200)
         if "/courseApi/simpleLists" in url:
             resp.json.return_value = {
                 "status": 1,
@@ -466,9 +467,9 @@ def test_agent_complete_ketangpai_todo(client_with_user, test_env):
     user_p = test_env / "users" / user
     write_json_file(user_p / "ketangpai_cache.json", {"items": [{"id": "item100", "title": "Homework", "due_ts": "2026-09-22T23:59:00"}]})
 
-    # Test completion helper
-    ok = workspace_service._complete_agent_todo(user, "item100", source="ketangpai")
-    assert ok is True
+    token = issue(client_with_user, client_with_user.csrf_headers, mode="collaborate")["token"]
+    completed = tool(client_with_user, token, "update_assignment", {"id": "ketangpai:item100", "status": "completed"})
+    assert completed.status_code == 200 and completed.get_json()["status"] == "completed"
 
     state = ketangpai_client.load_state(user)
     assert "item100" in state["completed"]
@@ -513,7 +514,7 @@ def test_homework_mstatus_graded_and_returned_filtering(monkeypatch, test_env):
     ketangpai_client._save_token(user, "tok_valid")
 
     def fake_post(url, **kwargs):
-        resp = MagicMock()
+        resp = MagicMock(status_code=200)
         if "/courseApi/simpleLists" in url:
             resp.json.return_value = {
                 "status": 1,

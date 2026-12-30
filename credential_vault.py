@@ -86,6 +86,23 @@ class UpstreamTransientError(CredentialVaultError):
         self.retry_after = retry_after
 
 
+class SchemaAnomalyError(CredentialVaultError):
+    """Raised when an upstream platform returns unexpected HTML/login pages,
+    renamed fields, or malformed payload structures (must protect old cache)."""
+
+    def __init__(
+        self,
+        message: str = "平台数据结构异常，已保留上次数据",
+        *,
+        code: str = "schema_anomaly",
+        anomaly_code: str | None = None,
+        detail: str | None = None,
+    ):
+        super().__init__(message, code=code)
+        self.anomaly_code = anomaly_code or code
+        self.detail = detail
+
+
 class IncompleteSyncError(CredentialVaultError):
     """Raised on partial or fail-closed incomplete sync (must not wipe cache)."""
 
@@ -95,9 +112,32 @@ class IncompleteSyncError(CredentialVaultError):
         *,
         code: str = "incomplete_sync",
         failed_courses: list[str] | None = None,
+        confirmed_scopes: list[dict[str, Any]] | None = None,
+        unconfirmed_scopes: list[dict[str, Any]] | None = None,
+        partial_items: list[Any] | None = None,
+        directory_confirmed: bool | None = None,
+        expected_scope_count: int | None = None,
+        anomaly_code: str | None = None,
     ):
         super().__init__(message, code=code)
-        self.failed_courses = list(failed_courses or [])
+        self.confirmed_scopes: list[dict[str, Any]] = [
+            dict(scope) for scope in (confirmed_scopes or []) if isinstance(scope, dict)
+        ]
+        self.unconfirmed_scopes: list[dict[str, Any]] = [
+            dict(scope) for scope in (unconfirmed_scopes or []) if isinstance(scope, dict)
+        ]
+        if failed_courses is not None:
+            self.failed_courses = [str(course) for course in failed_courses if course]
+        else:
+            self.failed_courses = [
+                str(scope.get("name") or scope.get("id") or "")
+                for scope in self.unconfirmed_scopes
+                if scope.get("name") or scope.get("id")
+            ]
+        self.partial_items: list[Any] = list(partial_items) if partial_items is not None else []
+        self.directory_confirmed = directory_confirmed
+        self.expected_scope_count = expected_scope_count
+        self.anomaly_code = anomaly_code
 
 
 # ---------------------------------------------------------------------------

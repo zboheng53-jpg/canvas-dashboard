@@ -4,10 +4,10 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Callable, Protocol, runtime_checkable
 
-from task_state import normalize_remote_status
-from time_semantics import now_shanghai as _now_shanghai, now_utc_iso, parse_due, to_shanghai
+from task_state import normalize_remote_status, resolve_task_state
+from time_semantics import now_shanghai as _now_shanghai, now_utc_iso, parse_due, parse_platform_due, to_shanghai
 
 DEFAULT_RETENTION_DAYS = 30
 
@@ -219,39 +219,61 @@ def _lookup_local_state(
 
 def _is_item_unfinished(item: dict[str, Any], state: dict[str, Any]) -> bool:
     """Return True if the item is neither ignored/deleted nor completed."""
-    if state.get("ignored") or state.get("deleted") or state.get("expired_deleted"):
+    if state.get("deleted") or state.get("expired_deleted"):
         return False
-    local_completion = str(state.get("local_completion") or "none").strip().lower()
-    if local_completion == "completed":
-        return False
-    if local_completion == "reopened":
-        return True
-    remote_status = normalize_remote_status(item.get("remote_status"))
-    return remote_status != "submitted"
+    return resolve_task_state(
+        is_platform=True,
+        remote_status=normalize_remote_status(item.get("remote_status"), raw_done=item.get("done")),
+        local_completion=state.get("local_completion"),
+        ignored=bool(state.get("ignored")),
+    ).status == "pending"
 
 
-def _retention_anchor_dt(item: dict[str, Any]) -> datetime | None:
+def _retention_anchor_dt(item: dict[str, Any], state: dict[str, Any]) -> datetime | None:
     """Determine the Shanghai datetime anchor for 30-day retention expiration."""
-    raw_eff = item.get("due_effective_ts")
+    raw_eff = item.get("due_effective_ts") if "due_ts" not in state else None
     if raw_eff:
         spec = parse_due(raw_eff)
         if spec.effective_dt is not None:
             return spec.effective_dt
 
-    raw_due = item.get("due_ts") or item.get("due_date") or item.get("due")
-    if raw_due:
-        kind_hint = "date_only" if item.get("due_date_only") else None
-        spec = parse_due(raw_due, kind_hint=kind_hint)
-        if spec.effective_dt is not None:
-            return spec.effective_dt
+    spec = parse_platform_due(item, state)
+    if spec.effective_dt is not None:
+        return spec.effective_dt
+    if "due_ts" not in state and item.get("due"):
+        legacy_due = parse_due(item["due"]).effective_dt
+        if legacy_due is not None:
+            return legacy_due
 
     for fallback_key in ("last_seen_at", "first_seen_at"):
         raw_ts = item.get(fallback_key)
         if raw_ts:
             spec = parse_due(raw_ts)
             if spec.effective_dt is not None:
-                return spec.effective_dt
+                return spec.original_dt or spec.effective_dt
     return None
+
+
+@dataclass(frozen=True)
+class MergeReport:
+    """Summary counters produced by ``merge_platform_items_with_retention``."""
+
+    total: int = 0
+    added: int = 0
+    updated: int = 0
+    retained: int = 0
+    preserved_unconfirmed: int = 0
+    pruned: int = 0
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "total": int(self.total),
+            "added": int(self.added),
+            "updated": int(self.updated),
+            "retained": int(self.retained),
+            "preserved_unconfirmed": int(self.preserved_unconfirmed),
+            "pruned": int(self.pruned),
+        }
 
 
 def merge_platform_items_with_retention(
@@ -260,7 +282,10 @@ def merge_platform_items_with_retention(
     local_states: dict[str, dict[str, Any]] | None,
     now_shanghai: datetime | None,
     retention_days: int = DEFAULT_RETENTION_DAYS,
-) -> list[dict[str, Any]]:
+    *,
+    preserve_unseen: Callable[[dict], bool] | None = None,
+    return_report: bool = False,
+) -> list[dict[str, Any]] | tuple[list[dict[str, Any]], MergeReport]:
     """Merge incoming upstream items with existing cached items under 30-day retention.
 
     Rules:
@@ -275,25 +300,33 @@ def merge_platform_items_with_retention(
          of ``now_shanghai`` (``now_shanghai - anchor_dt <= timedelta(days=retention_days)``).
        Retained items are marked ``retained_after_upstream_drop=True`` and have
        ``missing_streak`` incremented by 1.
-    3. Disappeared items older than ``retention_days`` (or already completed/ignored)
+    3. Unverified courses keep unobserved rows and their timestamps unchanged.
+       Disappeared items older than ``retention_days`` (or already completed/ignored)
        are automatically pruned.
+    4. When ``return_report=True``, returns ``(merged_items, MergeReport)``;
+       otherwise returns ``merged_items`` for full backward compatibility.
     """
     now_dt = to_shanghai(now_shanghai) if now_shanghai is not None else _now_shanghai()
     now_utc = now_utc_iso(now_dt)
     retention_window = timedelta(days=max(0, int(retention_days)))
 
     existing_by_id: dict[str, dict[str, Any]] = {}
-    existing_order: list[str] = []
     for raw in existing_items or []:
+        if not isinstance(raw, (dict, NormalizedPlatformItem)):
+            continue
         item = _as_item_dict(raw)
         if item.get("id") is None:
             continue
         item_id = str(item["id"])
         existing_by_id[item_id] = item
-        existing_order.append(item_id)
 
     merged: list[dict[str, Any]] = []
     seen_incoming: set[str] = set()
+    added_count = 0
+    updated_count = 0
+    retained_count = 0
+    preserved_unconfirmed_count = 0
+    pruned_count = 0
 
     for raw in incoming_items or []:
         item = _as_item_dict(raw)
@@ -304,6 +337,10 @@ def merge_platform_items_with_retention(
             continue
         seen_incoming.add(item_id)
         prev = existing_by_id.get(item_id)
+        if prev is None:
+            added_count += 1
+        else:
+            updated_count += 1
         item["id"] = item_id
         item["retained_after_upstream_drop"] = False
         item["missing_streak"] = 0
@@ -314,20 +351,37 @@ def merge_platform_items_with_retention(
         item["last_seen_at"] = now_utc
         merged.append(item)
 
-    for item_id in existing_order:
+    for item_id, existing in existing_by_id.items():
         if item_id in seen_incoming:
             continue
-        prev = dict(existing_by_id[item_id])
+        prev = dict(existing)
+        if preserve_unseen is not None and preserve_unseen(prev):
+            preserved_unconfirmed_count += 1
+            merged.append(prev)
+            continue
         state = _lookup_local_state(local_states, item_id, prev.get("platform"))
         if not _is_item_unfinished(prev, state):
+            pruned_count += 1
             continue
 
-        anchor = _retention_anchor_dt(prev)
-        if anchor is not None and (now_dt - anchor) > retention_window:
+        anchor = _retention_anchor_dt(prev, state)
+        if anchor is None or (now_dt - anchor) > retention_window:
+            pruned_count += 1
             continue
 
         prev["retained_after_upstream_drop"] = True
         prev["missing_streak"] = int(prev.get("missing_streak") or 0) + 1
+        retained_count += 1
         merged.append(prev)
 
+    if return_report:
+        report = MergeReport(
+            total=len(merged),
+            added=added_count,
+            updated=updated_count,
+            retained=retained_count,
+            preserved_unconfirmed=preserved_unconfirmed_count,
+            pruned=pruned_count,
+        )
+        return merged, report
     return merged

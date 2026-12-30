@@ -17,9 +17,11 @@
 
     function setCardStatus(platform, text, cls) {
       const el = document.getElementById(`card-status-${platform}`);
+      const isDanger = cls === 'danger' || (cls === 'attention' && /失败|错误|不可用|异常|重新登录/.test(text));
+      const isAttention = cls === 'attention' || cls === 'danger';
       const semantic = cls === 'connected'
         ? 'success'
-        : cls === 'attention' && /失败|错误|不可用/.test(text)
+        : isDanger
           ? 'danger'
           : cls === 'attention'
             ? 'warning'
@@ -29,14 +31,14 @@
       if (el) {
         el.textContent = text;
         applyStatusSemantic(el, semantic);
-        el.classList.toggle('attention', cls === 'attention');
+        el.classList.toggle('attention', isAttention);
         el.classList.toggle('connected', cls === 'connected');
       }
       const detailBadge = document.getElementById(`detail-status-badge-${platform}`);
       if (detailBadge) {
         detailBadge.textContent = text;
         applyStatusSemantic(detailBadge, semantic);
-        detailBadge.classList.toggle('attention', cls === 'attention');
+        detailBadge.classList.toggle('attention', isAttention);
         detailBadge.classList.toggle('connected', cls === 'connected');
       }
       updateAttentionStatus();
@@ -112,14 +114,403 @@
 
     const platformSyncs = {};
     const platformRequests = {};
+    let latestSyncCredibility = null;
     let workspaceRefreshing = false;
     let workspaceRefreshFailed = false;
     let connectionsRefreshActive = false;
     let connectionsRequestsPending = false;
     const REAUTH_PLATFORM_ORDER = ['canvas', 'haoke', 'zhixuemeng', 'zhihuishu', 'ketangpai', 'tongjioj'];
     const platformLabels = {canvas: 'Canvas', haoke: '好课', zhixuemeng: '智学盟', zhihuishu: '智慧树', ketangpai: '课堂派', tongjioj: '同济OJ'};
+    const SYNC_CREDIBILITY_PRIORITY = {
+      auth_expired: 1,
+      schema_anomaly: 2,
+      partial: 3,
+      transient_error: 4,
+      stale: 5,
+      unconfirmed: 6,
+      disconnected: 7,
+      confirmed: 99,
+      confirmed_empty: 99,
+      unconfigured: 100,
+    };
     let bootstrapReauthPlatforms = [];
     let dismissedReauthSignature = '';
+
+    function formatSyncDateTime(raw) {
+      if (!raw) return '尚未完成';
+      const dt = typeof raw === 'number' ? new Date(raw * 1000) : new Date(raw);
+      if (Number.isNaN(dt.getTime())) return String(raw);
+      try {
+        return new Intl.DateTimeFormat('zh-CN', {
+          timeZone: 'Asia/Shanghai',
+          month: '2-digit',
+          day: '2-digit',
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+        }).format(dt);
+      } catch (_) {
+        return dt.toLocaleString();
+      }
+    }
+
+    function applyPlatformCardStatusFromSync(platform, sync, { fallbackConnected = null, resultOk = true } = {}) {
+      if (sync && sync.connection_state === 'unconfigured' && fallbackConnected === true && resultOk === true) {
+        setCardStatus(platform, '已连接', 'connected');
+        return;
+      }
+      if (sync && typeof sync.ui_badge === 'string' && sync.ui_badge) {
+        let cls = 'neutral';
+        if (sync.refreshing && sync.credibility !== 'auth_expired' && sync.credibility !== 'disconnected' && sync.connection_state !== 'unconfigured') {
+          cls = 'info';
+        } else if (sync.connection_state === 'unconfigured' || sync.connection_state === 'disconnected') {
+          cls = 'neutral';
+        } else if (sync.severity === 'danger' || sync.reauth_required || sync.connection_state === 'needs_reauth' || sync.sync_state === 'schema_anomaly') {
+          cls = 'danger';
+        } else if (sync.severity === 'warning' || sync.is_confirmed === false) {
+          cls = 'attention';
+        } else if (sync.severity === 'info') {
+          cls = 'info';
+        } else if (sync.connection_state === 'connected' || sync.is_confirmed === true) {
+          cls = 'connected';
+        }
+        setCardStatus(platform, sync.ui_badge, cls);
+        return;
+      }
+
+      const conn = sync?.connection_state;
+      if (conn === 'unconfigured') {
+        setCardStatus(platform, '未连接', 'neutral');
+      } else if (conn === 'disconnected') {
+        setCardStatus(platform, '已断开', 'neutral');
+      } else if (conn === 'needs_reauth' || sync?.reauth_required) {
+        setCardStatus(platform, '需重新登录', 'danger');
+      } else if (sync?.refreshing) {
+        setCardStatus(platform, '同步中…', 'info');
+      } else if (sync?.sync_state === 'schema_anomaly') {
+        setCardStatus(platform, '数据异常', 'danger');
+      } else if (sync?.sync_state === 'partial_success' || sync?.data_state === 'partial') {
+        setCardStatus(platform, '部分未确认', 'attention');
+      } else if (!resultOk || sync?.error_code || sync?.error_message || sync?.sync_state === 'transient_failure') {
+        setCardStatus(platform, '同步失败', 'attention');
+      } else if (sync?.data_state === 'stale' || sync?.is_stale) {
+        setCardStatus(platform, '数据较旧', 'attention');
+      } else if (conn === 'connected' || fallbackConnected === true) {
+        setCardStatus(platform, '已连接', 'connected');
+      } else {
+        setCardStatus(platform, '未连接', 'neutral');
+      }
+    }
+
+    function applySyncCredibility(cred) {
+      latestSyncCredibility = cred && typeof cred === 'object' ? cred : null;
+      const platformsMap = latestSyncCredibility?.platforms;
+      if (platformsMap && typeof platformsMap === 'object') {
+        for (const platform of REAUTH_PLATFORM_ORDER) {
+          const entry = platformsMap[platform];
+          if (!entry || typeof entry !== 'object') continue;
+          const prev = platformSyncs[platform];
+          const keepRefreshing = Boolean(prev?.refreshing && !entry.refreshing && entry.connection_state === 'connected');
+          platformSyncs[platform] = {
+            ...entry,
+            ...(prev?.has_cache ? { has_cache: true } : {}),
+            ...(keepRefreshing ? { refreshing: true, ui_badge: '同步中…' } : {}),
+          };
+          applyPlatformCardStatusFromSync(platform, platformSyncs[platform]);
+          updateConnectionDataActions(platform);
+          renderPlatformSyncDetail(platform);
+        }
+      }
+      if (typeof renderCalendarCredibilityNotice === 'function' && latestSyncCredibility) {
+        renderCalendarCredibilityNotice(latestSyncCredibility);
+      }
+    }
+    window.applySyncCredibility = applySyncCredibility;
+
+    function mergeConfigSync(platform, configSync, { fallbackConnected = null } = {}) {
+      if (configSync && typeof configSync === 'object') {
+        const prev = platformSyncs[platform];
+        const keepRefreshing = Boolean((platformRequests[platform] > 0 || prev?.refreshing) && !configSync.refreshing && configSync.connection_state === 'connected');
+        platformSyncs[platform] = {
+          ...configSync,
+          ...(prev?.has_cache ? { has_cache: true } : {}),
+          ...(keepRefreshing ? { refreshing: true, ui_badge: '同步中…' } : {}),
+        };
+        applyPlatformCardStatusFromSync(platform, platformSyncs[platform], { fallbackConnected });
+        updateConnectionDataActions(platform, {
+          connected: platformSyncs[platform].connection_state === 'connected',
+          needsReauth: platformSyncs[platform].connection_state === 'needs_reauth',
+        });
+        renderPlatformSyncDetail(platform);
+        renderDashboardSyncStatus();
+        return;
+      }
+      const existing = platformSyncs[platform];
+      if (fallbackConnected === false) {
+        if (existing?.connection_state === 'disconnected') {
+          applyPlatformCardStatusFromSync(platform, existing, { fallbackConnected: false });
+        } else {
+          setCardStatus(platform, '未连接', 'neutral');
+        }
+      } else if (existing && existing.connection_state !== 'unconfigured') {
+        applyPlatformCardStatusFromSync(platform, existing, { fallbackConnected });
+      } else {
+        const isRefreshing = Boolean(existing?.refreshing);
+        if (fallbackConnected) {
+          setCardStatus(platform, isRefreshing ? '同步中…' : '已连接', isRefreshing ? 'info' : 'connected');
+        } else {
+          setCardStatus(platform, '未连接', 'neutral');
+        }
+      }
+      renderPlatformSyncDetail(platform);
+    }
+
+    function deriveIssueForPlatform(platform, sync) {
+      if (!sync || sync.connection_state === 'unconfigured') return null;
+      const explicitConfirmed = typeof sync.is_confirmed === 'boolean' ? sync.is_confirmed : null;
+      if (explicitConfirmed === true) return null;
+
+      let credibility = sync.credibility || null;
+      if (!credibility) {
+        if (sync.connection_state === 'needs_reauth' || sync.reauth_required || sync.sync_state === 'auth_expired') {
+          credibility = 'auth_expired';
+        } else if (sync.sync_state === 'schema_anomaly') {
+          credibility = 'schema_anomaly';
+        } else if (sync.sync_state === 'partial_success' || sync.data_state === 'partial' || (Array.isArray(sync.unconfirmed_scopes) && sync.unconfirmed_scopes.length > 0)) {
+          credibility = 'partial';
+        } else if (sync.sync_state === 'transient_failure' || sync.error_code || sync.error_message) {
+          credibility = 'transient_error';
+        } else if (sync.data_state === 'stale' || sync.is_stale) {
+          credibility = 'stale';
+        } else if (sync.connection_state === 'disconnected') {
+          credibility = 'disconnected';
+        } else if (explicitConfirmed === false || sync.data_state === 'unavailable') {
+          credibility = 'unconfirmed';
+        } else {
+          return null;
+        }
+      }
+      if (credibility === 'confirmed' || credibility === 'confirmed_empty' || credibility === 'unconfigured') {
+        return null;
+      }
+
+      const label = sync.label || platformLabels[platform] || platform;
+      let message = typeof sync.ui_summary === 'string' && sync.ui_summary.trim() ? sync.ui_summary.trim() : '';
+      if (!message) {
+        if (credibility === 'auth_expired') {
+          message = `${label}需要重新登录`;
+        } else if (credibility === 'schema_anomaly') {
+          message = `${label}数据格式异常，已保留上次数据`;
+        } else if (credibility === 'partial') {
+          const count = Number(sync.unconfirmed_scope_count || sync.unconfirmed_scopes?.length || sync.failed_courses?.length || 0);
+          message = count > 0 ? `${label}有 ${count} 门课程尚未确认` : `${label}部分内容尚未确认`;
+        } else if (credibility === 'stale') {
+          message = sync.stale_age_label && sync.stale_age_label !== '刚刚'
+            ? `${label}显示的是 ${sync.stale_age_label}前的数据`
+            : `${label}数据较旧，建议重新同步`;
+        } else if (credibility === 'disconnected') {
+          message = `${label}已断开连接`;
+        } else if (credibility === 'transient_error') {
+          message = `${label}同步失败`;
+        } else {
+          message = `${label}尚未完成同步`;
+        }
+      }
+      return {
+        platform,
+        label,
+        credibility,
+        severity: sync.severity || (credibility === 'auth_expired' || credibility === 'schema_anomaly' ? 'danger' : 'warning'),
+        message,
+        detail: sync.ui_detail || sync.error_message || '',
+        priority: SYNC_CREDIBILITY_PRIORITY[credibility] ?? 50,
+      };
+    }
+
+    function getVisibleSyncIssues({ includeRefreshing = false } = {}) {
+      const issues = [];
+      for (let i = 0; i < REAUTH_PLATFORM_ORDER.length; i += 1) {
+        const platform = REAUTH_PLATFORM_ORDER[i];
+        if (typeof visibleTodoSources !== 'undefined' && !visibleTodoSources.has(platform)) continue;
+        const sync = platformSyncs[platform];
+        if (!sync || sync.connection_state === 'unconfigured') continue;
+        if (!includeRefreshing && (platformRequests[platform] > 0 || sync.refreshing)) continue;
+        const issue = deriveIssueForPlatform(platform, sync);
+        if (issue) {
+          issue._order = i;
+          issues.push(issue);
+        }
+      }
+      issues.sort((a, b) => (a.priority - b.priority) || (a._order - b._order));
+      return issues;
+    }
+    window.getVisibleSyncIssues = getVisibleSyncIssues;
+
+    function hasUnconfirmedOverviewSources() {
+      if (typeof workspaceTodoReadErrors !== 'undefined' && workspaceTodoReadErrors.size > 0) return true;
+      if (workspaceRefreshFailed) return true;
+      return getVisibleSyncIssues({ includeRefreshing: true }).length > 0;
+    }
+    window.hasUnconfirmedOverviewSources = hasUnconfirmedOverviewSources;
+
+    function renderPlatformSyncDetail(platform) {
+      const container = document.getElementById(`sync-detail-${platform}`);
+      if (!container) return;
+      const sync = platformSyncs[platform];
+      if (!sync || sync.connection_state === 'unconfigured') {
+        container.classList.add('hidden');
+        container.replaceChildren();
+        return;
+      }
+
+      container.classList.remove('hidden');
+      container.replaceChildren();
+
+      const isRefreshing = Boolean(sync.refreshing || platformRequests[platform] > 0);
+      const badgeText = isRefreshing && sync.credibility !== 'auth_expired' && sync.credibility !== 'disconnected'
+        ? '同步中…'
+        : (sync.ui_badge || (sync.is_confirmed ? '已连接' : '待同步'));
+      const semantic = sync.severity === 'danger' || sync.reauth_required || sync.connection_state === 'needs_reauth' || sync.sync_state === 'schema_anomaly'
+        ? 'danger'
+        : (isRefreshing ? 'info' : (sync.severity === 'warning' || sync.is_confirmed === false ? 'warning' : (sync.is_confirmed ? 'success' : 'neutral')));
+
+      const head = document.createElement('div');
+      head.className = 'sync-detail-head';
+
+      const headInfo = document.createElement('div');
+      headInfo.className = 'sync-detail-head-info';
+
+      const pill = document.createElement('span');
+      pill.className = `ui-status ui-status--${semantic} sync-detail-badge`;
+      pill.textContent = badgeText;
+
+      const summary = document.createElement('strong');
+      summary.className = 'sync-detail-summary';
+      summary.textContent = sync.ui_summary || sync.ui_detail || (sync.is_confirmed ? '已完整同步' : '等待同步确认');
+
+      headInfo.append(pill, summary);
+
+      const resyncBtn = document.createElement('button');
+      resyncBtn.type = 'button';
+      resyncBtn.className = 'ui-button ui-button--secondary ui-button--sm sync-detail-resync-btn';
+      resyncBtn.dataset.resyncPlatform = platform;
+      resyncBtn.disabled = isRefreshing || sync.connection_state === 'disconnected';
+      resyncBtn.textContent = isRefreshing ? '同步中…' : '立即重新同步';
+      resyncBtn.addEventListener('click', () => resyncPlatformFromDetail(platform));
+
+      head.append(headInfo, resyncBtn);
+      container.append(head);
+
+      const meta = document.createElement('dl');
+      meta.className = 'sync-detail-meta';
+
+      const addMetaRow = (dtText, ddText) => {
+        const row = document.createElement('div');
+        row.className = 'sync-detail-meta-row';
+        const dt = document.createElement('dt');
+        dt.textContent = dtText;
+        const dd = document.createElement('dd');
+        dd.textContent = ddText;
+        row.append(dt, dd);
+        meta.append(row);
+      };
+
+      const completeTs = sync.last_complete_sync_at || sync.last_success_at;
+      const ageSuffix = sync.stale_age_label && sync.stale_age_label !== '刚刚' ? `（${sync.stale_age_label}前）` : '';
+      addMetaRow('上次完整同步', completeTs ? `${formatSyncDateTime(completeTs)}${ageSuffix}` : '尚未完成');
+
+      const attemptTs = sync.last_attempt_at;
+      const failCount = Number(sync.consecutive_failures || 0);
+      const attemptText = attemptTs
+        ? `${formatSyncDateTime(attemptTs)}${failCount > 0 ? ` · 连续失败 ${failCount} 次` : ''}`
+        : (failCount > 0 ? `连续失败 ${failCount} 次` : '—');
+      addMetaRow('最近尝试', attemptText);
+
+      const scopeKind = sync.scope_kind === 'feed' ? 'feed' : 'course';
+      let coverageText = sync.is_confirmed ? '全部已确认' : '尚未确认';
+      if (sync.directory_confirmed === false) {
+        coverageText = scopeKind === 'feed' ? '日历馈送未确认' : '课程目录未确认';
+      } else if (typeof sync.expected_scope_count === 'number') {
+        const confirmedCount = typeof sync.confirmed_scope_count === 'number'
+          ? sync.confirmed_scope_count
+          : (Array.isArray(sync.confirmed_scopes) ? sync.confirmed_scopes.length : 0);
+        const unit = scopeKind === 'feed' ? '个馈送' : '门课程';
+        coverageText = `${confirmedCount} / ${sync.expected_scope_count} ${unit}已确认`;
+      } else if ((sync.confirmed_scope_count || 0) > 0 || (sync.unconfirmed_scope_count || 0) > 0) {
+        const unit = scopeKind === 'feed' ? '个馈送' : '门课程';
+        coverageText = `已确认 ${sync.confirmed_scope_count || 0} ${unit}${sync.unconfirmed_scope_count ? `，${sync.unconfirmed_scope_count} ${unit}未确认` : ''}`;
+      }
+      addMetaRow(scopeKind === 'feed' ? '馈送覆盖' : '课程覆盖', coverageText);
+
+      const counts = sync.item_counts || {};
+      const preserved = Number(counts.preserved_unconfirmed || 0);
+      const retained = Number(counts.retained || 0);
+      if (preserved > 0 || retained > 0) {
+        const parts = [];
+        if (preserved > 0) parts.push(`已保护 ${preserved} 项未确认课程作业`);
+        if (retained > 0) parts.push(`30 天留存 ${retained} 项未完成作业`);
+        addMetaRow('受保护缓存', parts.join('；'));
+      }
+
+      container.append(meta);
+
+      const unconfirmedScopes = Array.isArray(sync.unconfirmed_scopes) ? sync.unconfirmed_scopes : [];
+      if (unconfirmedScopes.length > 0) {
+        const scopeBox = document.createElement('div');
+        scopeBox.className = 'sync-detail-scopes';
+        const scopeTitle = document.createElement('div');
+        scopeTitle.className = 'sync-detail-scopes-title';
+        scopeTitle.textContent = `未确认范围（${unconfirmedScopes.length}）`;
+        const list = document.createElement('ul');
+        list.className = 'sync-detail-scope-list';
+        unconfirmedScopes.slice(0, 8).forEach((s) => {
+          const li = document.createElement('li');
+          const nameEl = document.createElement('strong');
+          nameEl.textContent = s.name || s.id || '未知课程';
+          li.append(nameEl);
+          const reason = s.reason || s.error_code;
+          if (reason) {
+            const sep = document.createElement('span');
+            sep.className = 'sync-detail-scope-reason';
+            sep.textContent = ` — ${reason}`;
+            li.append(sep);
+          }
+          list.append(li);
+        });
+        if (unconfirmedScopes.length > 8) {
+          const more = document.createElement('li');
+          more.className = 'sync-detail-scope-more';
+          more.textContent = `等共 ${unconfirmedScopes.length} 项`;
+          list.append(more);
+        }
+        scopeBox.append(scopeTitle, list);
+        container.append(scopeBox);
+      }
+
+      const alertText = sync.anomaly_message || (!sync.is_confirmed && sync.error_message && unconfirmedScopes.length === 0 ? sync.error_message : '');
+      if (alertText) {
+        const alertBox = document.createElement('div');
+        alertBox.className = `ui-alert ui-alert--${semantic === 'danger' ? 'danger' : 'warning'} ui-alert--compact sync-detail-alert`;
+        alertBox.setAttribute('role', 'status');
+        alertBox.textContent = alertText;
+        container.append(alertBox);
+      }
+    }
+    window.renderPlatformSyncDetail = renderPlatformSyncDetail;
+
+    async function resyncPlatformFromDetail(platform) {
+      if (platform === 'canvas') await fetchCanvasTodos(true);
+      else if (platform === 'haoke') await fetchHaokeTodos(true);
+      else if (platform === 'zhixuemeng') await fetchZhixuemengTodos(true);
+      else if (platform === 'ketangpai') await fetchKetangpaiTodos('', true);
+      else if (platform === 'tongjioj') await fetchTongjiojTodos('', true);
+      else if (platform === 'zhihuishu') {
+        await fetchZhihuishuTodos();
+        await loadZhihuishuStatusInline();
+      }
+      renderPlatformSyncDetail(platform);
+    }
+    window.resyncPlatformFromDetail = resyncPlatformFromDetail;
 
     function applyReauthPlatforms(platforms) {
       bootstrapReauthPlatforms = Array.isArray(platforms)
@@ -216,11 +607,42 @@
         renderDashboardSyncStatus();
       };
     }
+    async function readPlatformTodoResponse(response) {
+      const result = await response.json();
+      if (!response.ok || !result || typeof result.ok !== 'boolean') {
+        throw new Error(result?.error || '平台待办读取失败');
+      }
+      return result;
+    }
+
+    function keepPlatformTodosOnFailure(result, deferRender) {
+      if (result.ok || result.need_setup || result.data?.length) return false;
+      if (!deferRender) renderUnifiedList();
+      return true;
+    }
+
     function recordPlatformFailure(platform, message = '网络错误') {
-      platformSyncs[platform] = {...platformSyncs[platform], refreshing: false,
+      const label = platformLabels[platform] || platform;
+      platformSyncs[platform] = {
+        ...platformSyncs[platform],
+        platform,
+        label,
+        refreshing: false,
         connection_state: platformSyncs[platform]?.connection_state || 'connected',
-        error_code: 'sync_failed', error_message: message};
+        sync_state: 'transient_failure',
+        credibility: 'transient_error',
+        is_confirmed: false,
+        is_degraded: true,
+        severity: 'warning',
+        ui_badge: '同步失败',
+        ui_summary: `${label}同步失败`,
+        ui_detail: message,
+        error_code: 'sync_failed',
+        error_message: message,
+      };
+      renderPlatformSyncDetail(platform);
       renderDashboardSyncStatus();
+      if (typeof renderUnifiedList === 'function') renderUnifiedList();
     }
     function platformHasCachedItems(platform) {
       const map = {
@@ -266,23 +688,33 @@
       if (!result?.sync) {
         if (!result?.ok && !result?.need_setup) recordPlatformFailure(platform, result?.error || '更新失败');
         updateConnectionDataActions(platform);
+        renderPlatformSyncDetail(platform);
         return;
       }
       const sync = {...result.sync};
       if (result.has_cache !== undefined) sync.has_cache = Boolean(result.has_cache);
-      if (result.stale && sync.data_state !== 'unavailable' && result.has_cache !== false) sync.data_state = 'stale';
-      else if (result.cached && sync.data_state === 'fresh') sync.data_state = 'cached';
+      if (typeof sync.is_confirmed !== 'boolean') {
+        if (result.stale && sync.data_state !== 'unavailable' && result.has_cache !== false) sync.data_state = 'stale';
+        else if (result.cached && sync.data_state === 'fresh') sync.data_state = 'cached';
+      }
       platformSyncs[platform] = sync;
       if (sync.connection_state === 'connected' || sync.connection_state === 'disconnected') {
         bootstrapReauthPlatforms = bootstrapReauthPlatforms.filter((p) => p !== platform);
       }
       updateConnectionDataActions(platform);
+      renderPlatformSyncDetail(platform);
       renderDashboardSyncStatus();
     }
     function syncPriority(sync) {
       if (sync.refreshing) return 99;
+      if (sync.credibility && SYNC_CREDIBILITY_PRIORITY[sync.credibility] !== undefined) {
+        return SYNC_CREDIBILITY_PRIORITY[sync.credibility];
+      }
       if (sync.connection_state === 'needs_reauth') return 1;
-      if (sync.error_code || sync.error_message) return 2;
+      if (sync.sync_state === 'schema_anomaly') return 2;
+      if (sync.sync_state === 'partial_success' || sync.data_state === 'partial') return 3;
+      if (sync.error_code || sync.error_message) return 4;
+      if (sync.data_state === 'stale') return 5;
       return 99;
     }
     function isPlatformConfigured(platform) {
@@ -298,6 +730,7 @@
       if (platformSyncs.tongjioj?.refreshing) fetchTongjiojTodos();
     });
 
+    let _syncStatusRefreshingEmpty = false;
     function renderDashboardSyncStatus() {
       const refreshing = workspaceRefreshing || connectionsRequestsPending || Object.values(platformRequests).some(count => count > 0)
         || Object.values(platformSyncs).some(sync => sync.refreshing);
@@ -309,22 +742,52 @@
         renderReauthBanner();
       }
       const button = document.getElementById('list-updated');
-      if (!button) return;
       const entries = Object.entries(platformSyncs).filter(([platform]) => {
         return typeof visibleTodoSources !== 'undefined' ? visibleTodoSources.has(platform) : true;
       });
       const active = entries.filter(([, sync]) => sync.connection_state !== 'unconfigured');
-      const issues = active.filter(([platform, sync]) => !platformRequests[platform] && syncPriority(sync) < 99).sort((a, b) => {
-        const priority = syncPriority(a[1]) - syncPriority(b[1]);
-        return priority || String(a[1].last_success_at || '').localeCompare(String(b[1].last_success_at || ''));
-      });
-      const connections = issues.filter(([, sync]) => sync.connection_state === 'needs_reauth').length;
-      const unsynced = issues.length - connections + Number(workspaceRefreshFailed);
-      const text = refreshing ? '' : [connections ? `${connections} 处连接失败` : '', unsynced ? `${unsynced} 处未同步` : ''].filter(Boolean).join('，');
-      button.textContent = text;
-      button.classList.toggle('hidden', !text);
-      button.setAttribute('aria-label', `${text}；打开连接与同步`);
-      button.dataset.syncTarget = issues[0]?.[0] || active.find(([, sync]) => sync.connection_state === 'connected')?.[0] || '';
+      const issues = getVisibleSyncIssues({ includeRefreshing: false });
+      const localReadFailed = typeof workspaceTodoReadErrors !== 'undefined' && workspaceTodoReadErrors.size > 0;
+      const combinedIssues = issues.slice();
+      if (localReadFailed) {
+        combinedIssues.push({
+          platform: '',
+          credibility: 'transient_error',
+          severity: 'warning',
+          priority: SYNC_CREDIBILITY_PRIORITY.transient_error,
+          message: '个人待办未同步',
+          order: -1,
+        });
+        combinedIssues.sort((a, b) => (a.priority - b.priority) || (a.order - b.order));
+      }
+      let text = '';
+      if (!refreshing) {
+        if (combinedIssues.length > 0) {
+          text = combinedIssues.length > 1
+            ? `${combinedIssues[0].message} 等 ${combinedIssues.length} 项`
+            : combinedIssues[0].message;
+        } else if (workspaceRefreshFailed) {
+          text = '部分待办未同步';
+        }
+      }
+      if (button) {
+        button.textContent = text;
+        button.classList.toggle('hidden', !text);
+        button.dataset.syncSeverity = combinedIssues[0]?.severity || (workspaceRefreshFailed ? 'warning' : '');
+        button.setAttribute('aria-label', text ? `${text}；打开连接与同步` : '查看平台同步状态');
+        button.dataset.syncTarget = combinedIssues[0]?.platform || issues[0]?.platform || active.find(([, sync]) => sync.connection_state === 'connected')?.[0] || '';
+      }
+      if (typeof refreshOverviewPendingStatusHint === 'function') {
+        refreshOverviewPendingStatusHint();
+      }
+      if (!_syncStatusRefreshingEmpty && document.querySelector('#todo-list .empty-state') && typeof renderUnifiedList === 'function') {
+        _syncStatusRefreshingEmpty = true;
+        try {
+          renderUnifiedList({ immediate: true });
+        } finally {
+          _syncStatusRefreshingEmpty = false;
+        }
+      }
       if (connectionsRefreshActive) {
         const connectionButton = document.getElementById('connections-refresh-button');
         if (connectionButton) {
@@ -340,8 +803,8 @@
             applyFeedbackSemantic(status, 'info');
           } else if (text) {
             status.textContent = text;
-            applyFeedbackSemantic(status, 'warning');
-          } else if (workspaceRefreshFailed) {
+            applyFeedbackSemantic(status, issues[0]?.severity === 'danger' ? 'danger' : 'warning');
+          } else if (workspaceRefreshFailed || localReadFailed) {
             status.textContent = '部分平台刷新失败，请稍后重试。';
             applyFeedbackSemantic(status, 'danger');
           } else {
@@ -376,16 +839,9 @@
         return;
       }
 
-      if (result.sync?.connection_state === 'needs_reauth') {
-        setCardStatus('canvas', '需重新登录', 'attention');
-      } else if (!result.ok) {
-        setCardStatus('canvas', '同步失败', 'attention');
-      } else if (result.sync?.refreshing) {
-        setCardStatus('canvas', '同步中…', 'info');
-      } else {
-        setCardStatus('canvas', '已连接', 'connected');
-      }
+      applyPlatformCardStatusFromSync('canvas', platformSyncs.canvas || result.sync, { fallbackConnected: true, resultOk: result.ok });
 
+      if (keepPlatformTodosOnFailure(result, deferRender)) return;
       if (result.data && (result.data.length > 0 || !result.sync?.refreshing || !canvasItems.length)) {
         canvasItems = result.data || [];
         canvasItems.forEach(item => {
@@ -414,7 +870,7 @@
         if (force) params.set('refresh', '1');
         if (cacheOnly) params.set('cache_only', '1');
         const resp = await fetch(`/api/canvas/todos${params.size ? '?' + params : ''}`);
-        const result = await resp.json();
+        const result = await readPlatformTodoResponse(resp);
         if (version !== canvasLoadVersion) return;
         recordPlatformSync('canvas', result);
         applyCanvasTodos(result, { skipSyncRecord: true });
@@ -445,16 +901,9 @@
         return;
       }
 
-      if (result.sync?.connection_state === 'needs_reauth') {
-        setCardStatus('haoke', '需重新登录', 'attention');
-      } else if (!result.ok) {
-        setCardStatus('haoke', '同步失败', 'attention');
-      } else if (result.sync?.refreshing) {
-        setCardStatus('haoke', '同步中…', 'info');
-      } else {
-        setCardStatus('haoke', '已连接', 'connected');
-      }
+      applyPlatformCardStatusFromSync('haoke', platformSyncs.haoke || result.sync, { fallbackConnected: true, resultOk: result.ok });
 
+      if (keepPlatformTodosOnFailure(result, deferRender)) return;
       haokeItems = result.data || [];
       haokeItems.forEach(item => {
         if (item.subtasks) {
@@ -481,7 +930,7 @@
         if (force) params.set('refresh', '1');
         if (cacheOnly) params.set('cache_only', '1');
         const resp = await fetch(`/api/haoke/todos${params.size ? '?' + params : ''}`);
-        const result = await resp.json();
+        const result = await readPlatformTodoResponse(resp);
         if (version !== haokeLoadVersion) return;
         recordPlatformSync('haoke', result);
         applyHaokeTodos(result, { skipSyncRecord: true });
@@ -542,16 +991,9 @@
         return;
       }
 
-      if (result.sync?.connection_state === 'needs_reauth') {
-        setCardStatus('zhixuemeng', '需重新登录', 'attention');
-      } else if (!result.ok) {
-        setCardStatus('zhixuemeng', '同步失败', 'attention');
-      } else if (result.sync?.refreshing) {
-        setCardStatus('zhixuemeng', '同步中…', 'info');
-      } else {
-        setCardStatus('zhixuemeng', '已连接', 'connected');
-      }
+      applyPlatformCardStatusFromSync('zhixuemeng', platformSyncs.zhixuemeng || result.sync, { fallbackConnected: true, resultOk: result.ok });
 
+      if (keepPlatformTodosOnFailure(result, deferRender)) return;
       zhixuemengItems = result.data || [];
       zhixuemengItems.forEach(item => {
         if (item.subtasks) {
@@ -568,15 +1010,19 @@
       if (!deferRender) renderUnifiedList();
     }
 
+    let zhixuemengLoadVersion = 0;
     async function fetchZhixuemengTodos(refresh = false, cacheOnly = false) {
       clearTimeout(zhixuemengPollTimer);
+      const version = ++zhixuemengLoadVersion;
       const finish = beginPlatformRequest('zhixuemeng');
       try {
         const resp = await fetch('/api/zhixuemeng/todos' + (refresh ? '?refresh=1' : cacheOnly ? '?cache_only=1' : ''));
-        const result = await resp.json();
+        const result = await readPlatformTodoResponse(resp);
+        if (version !== zhixuemengLoadVersion) return;
         recordPlatformSync('zhixuemeng', result);
         applyZhixuemengTodos(result, { skipSyncRecord: true });
       } catch (e) {
+        if (version !== zhixuemengLoadVersion) return;
         setCardStatus('zhixuemeng', '同步失败', 'attention');
         recordPlatformFailure('zhixuemeng');
       } finally {
@@ -630,16 +1076,9 @@
         return;
       }
 
-      if (result.sync?.connection_state === 'needs_reauth') {
-        setCardStatus('ketangpai', '需重新登录', 'attention');
-      } else if (!result.ok) {
-        setCardStatus('ketangpai', '同步失败', 'attention');
-      } else if (result.sync?.refreshing) {
-        setCardStatus('ketangpai', '同步中…', 'info');
-      } else {
-        setCardStatus('ketangpai', '已连接', 'connected');
-      }
+      applyPlatformCardStatusFromSync('ketangpai', platformSyncs.ketangpai || result.sync, { fallbackConnected: true, resultOk: result.ok });
 
+      if (keepPlatformTodosOnFailure(result, deferRender)) return;
       ketangpaiItems = result.data || [];
       ketangpaiItems.forEach(item => {
         if (item.subtasks) {
@@ -656,16 +1095,20 @@
       if (!deferRender) renderUnifiedList();
     }
 
+    let ketangpaiLoadVersion = 0;
     async function fetchKetangpaiTodos(courseId = '', refresh = false, cacheOnly = false) {
       clearTimeout(ketangpaiPollTimer);
+      const version = ++ketangpaiLoadVersion;
       const finish = beginPlatformRequest('ketangpai');
       try {
         const url = courseId ? `/api/ketangpai/todos?course_id=${encodeURIComponent(courseId)}` : '/api/ketangpai/todos';
         const query = refresh ? 'refresh=1' : cacheOnly ? 'cache_only=1' : '';
         const resp = await fetch(url + (query ? (url.includes('?') ? '&' : '?') + query : ''));
-        const result = await resp.json();
+        const result = await readPlatformTodoResponse(resp);
+        if (version !== ketangpaiLoadVersion) return;
         applyKetangpaiTodos(result, courseId);
       } catch (e) {
+        if (version !== ketangpaiLoadVersion) return;
         setCardStatus('ketangpai', '同步失败', 'attention');
         recordPlatformFailure('ketangpai');
       } finally {
@@ -729,9 +1172,10 @@
         const params = new URLSearchParams();
         if (courseId) params.set('course_id', courseId);
         params.set('cache_only', '1');
-        const cached = await (await fetch(`/api/tongjioj/todos?${params}`)).json();
+        const cached = await readPlatformTodoResponse(await fetch(`/api/tongjioj/todos?${params}`));
         if (version !== tongjiojLoadVersion) return;
-        const refresh = !cached.need_setup && cached.ok && (force || tongjiojPending?.force || cached.stale);
+        const autoRefresh = cached.stale && cached.sync?.connection_state !== 'needs_reauth';
+        const refresh = !cached.need_setup && cached.ok && (force || tongjiojPending?.force || autoRefresh);
         if (cached.sync) cached.sync.refreshing ||= !!refresh;
         applyTongjiojTodos(cached);
         if (!refresh) {
@@ -741,7 +1185,7 @@
 
         params.delete('cache_only');
         params.set('refresh', '1');
-        const result = await (await fetch(`/api/tongjioj/todos?${params}`)).json();
+        const result = await readPlatformTodoResponse(await fetch(`/api/tongjioj/todos?${params}`));
         if (version !== tongjiojLoadVersion) return;
         applyTongjiojTodos(result);
         scheduleTongjiojPoll(courseId, version, result);
@@ -761,7 +1205,7 @@
         try {
           const params = new URLSearchParams({cache_only: '1'});
           if (courseId) params.set('course_id', courseId);
-          const next = await (await fetch(`/api/tongjioj/todos?${params}`)).json();
+          const next = await readPlatformTodoResponse(await fetch(`/api/tongjioj/todos?${params}`));
           if (version !== tongjiojLoadVersion) return;
           applyTongjiojTodos(next);
           scheduleTongjiojPoll(courseId, version, next);
@@ -785,7 +1229,7 @@
           const params = new URLSearchParams();
           if (courseId) params.set('course_id', courseId);
           params.set('refresh', '1');
-          const result = await (await fetch(`/api/tongjioj/todos?${params}`)).json();
+          const result = await readPlatformTodoResponse(await fetch(`/api/tongjioj/todos?${params}`));
           if (version !== tongjiojLoadVersion) return;
           applyTongjiojTodos(result);
           scheduleTongjiojPoll(courseId, version, result);
@@ -822,15 +1266,10 @@
           return;
         }
 
-        if (result.sync?.connection_state === 'needs_reauth') {
-          setCardStatus('tongjioj', '需重新登录', 'attention');
-        } else if (!result.ok || result.error || (!result.sync.refreshing && result.sync.error_message)) {
-          setCardStatus('tongjioj', '同步失败', 'attention');
-        } else if (result.sync?.refreshing) {
-          setCardStatus('tongjioj', '同步中…', 'info');
-        } else {
-          setCardStatus('tongjioj', '已连接', 'connected');
-        }
+        applyPlatformCardStatusFromSync('tongjioj', platformSyncs.tongjioj || result.sync, {
+          fallbackConnected: result.sync?.connection_state !== 'disconnected',
+          resultOk: Boolean(result.ok && !result.error),
+        });
 
         if (result.ok) tongjiojItems = result.data || [];
         tongjiojItems.forEach(item => {
@@ -890,18 +1329,21 @@
       if (!skipSyncRecord) recordPlatformSync('zhihuishu', result);
 
       if (result.need_setup && result.sync?.connection_state !== 'disconnected') {
-        const needsRelogin = Boolean((result.data && result.data.length) || result.sync?.connection_state === 'needs_reauth');
-        setCardStatus('zhihuishu', needsRelogin ? '需重新登录' : '未连接', needsRelogin ? 'attention' : 'neutral');
-      } else if (!result.ok) {
-        setCardStatus('zhihuishu', '同步失败', 'attention');
-      } else if (result.stale) {
-        setCardStatus('zhihuishu', '需重新登录', 'attention');
-      } else if (result.sync?.refreshing) {
-        setCardStatus('zhihuishu', '同步中…', 'info');
+        const needsRelogin = Boolean(
+          result.sync?.reauth_required
+          || result.sync?.connection_state === 'needs_reauth'
+          || (!result.sync && result.data && result.data.length)
+        );
+        if (result.sync?.ui_badge) {
+          applyPlatformCardStatusFromSync('zhihuishu', platformSyncs.zhihuishu || result.sync, { fallbackConnected: false, resultOk: result.ok });
+        } else {
+          setCardStatus('zhihuishu', needsRelogin ? '需重新登录' : '未连接', needsRelogin ? 'danger' : 'neutral');
+        }
       } else {
-        setCardStatus('zhihuishu', '已连接', 'connected');
+        applyPlatformCardStatusFromSync('zhihuishu', platformSyncs.zhihuishu || result.sync, { fallbackConnected: true, resultOk: result.ok });
       }
 
+      if (keepPlatformTodosOnFailure(result, deferRender)) return;
       zhihuishuItems = result.data || [];
       zhihuishuItems.forEach(item => {
         if (item.subtasks) {
@@ -918,14 +1360,18 @@
       if (!deferRender) renderUnifiedList();
     }
 
+    let zhihuishuLoadVersion = 0;
     async function fetchZhihuishuTodos() {
+      const version = ++zhihuishuLoadVersion;
       const finish = beginPlatformRequest('zhihuishu');
       try {
         const resp = await fetch('/api/zhihuishu/todos');
-        const result = await resp.json();
+        const result = await readPlatformTodoResponse(resp);
+        if (version !== zhihuishuLoadVersion) return;
         recordPlatformSync('zhihuishu', result);
         applyZhihuishuTodos(result, { skipSyncRecord: true });
       } catch (e) {
+        if (version !== zhihuishuLoadVersion) return;
         setCardStatus('zhihuishu', '同步失败', 'attention');
         recordPlatformFailure('zhihuishu');
       } finally {
@@ -1013,6 +1459,8 @@
         section.classList.toggle('hidden', section.id !== `detail-${platform}`);
       });
 
+      renderPlatformSyncDetail(platform);
+
       if (platform !== 'zhihuishu') stopZhsSessionPollInline();
 
       // Load status/data for this platform
@@ -1038,12 +1486,7 @@
             ? '已配置订阅链接，粘贴新链接可替换（.ics）...'
             : '粘贴日历馈送 URL（.ics）...';
         }
-        if (connected) {
-          const isRefreshing = Boolean(platformSyncs.canvas?.refreshing);
-          setCardStatus('canvas', isRefreshing ? '同步中…' : '已连接', isRefreshing ? 'info' : 'connected');
-        } else {
-          setCardStatus('canvas', '未连接', 'neutral');
-        }
+        mergeConfigSync('canvas', result.sync, { fallbackConnected: connected });
         updateConnectionDataActions('canvas', { connected });
       } catch (e) {
         setCardStatus('canvas', '同步失败', 'attention');
@@ -1114,12 +1557,7 @@
             ? `已连接账号：${result.username}`
             : '已保存登录凭据，重新输入学号和密码即可更新。';
         }
-        if (connected) {
-          const isRefreshing = Boolean(platformSyncs.haoke?.refreshing);
-          setCardStatus('haoke', isRefreshing ? '同步中…' : '已连接', isRefreshing ? 'info' : 'connected');
-        } else {
-          setCardStatus('haoke', '未连接', 'neutral');
-        }
+        mergeConfigSync('haoke', result.sync, { fallbackConnected: connected });
         updateConnectionDataActions('haoke', { connected });
       } catch (e) {
         setCardStatus('haoke', '同步失败', 'attention');
@@ -1227,7 +1665,7 @@
         const resp = await fetch('/api/zhixuemeng/config');
         const result = await resp.json();
         if (result.ok && result.has_token) {
-          setCardStatus('zhixuemeng', '已连接', 'connected');
+          mergeConfigSync('zhixuemeng', result.sync, { fallbackConnected: true });
           hideZhixuemengErrorInline();
           setupDiv.classList.add('hidden');
           loggedInDiv.classList.remove('hidden');
@@ -1237,7 +1675,7 @@
           }
           updateConnectionDataActions('zhixuemeng', { connected: true });
         } else {
-          setCardStatus('zhixuemeng', '未连接', 'neutral');
+          mergeConfigSync('zhixuemeng', result.sync, { fallbackConnected: false });
           setupDiv.classList.remove('hidden');
           loggedInDiv.classList.add('hidden');
           const activeTab = document.querySelector('#zxm-auth-tabs-inline .ktp-auth-tab.is-active')
@@ -1526,14 +1964,23 @@
         const sessionCode = String(status.session || '');
         const sessionText = zhsSessionLabelsInline[sessionCode] || (sessionCode ? '需重新登录' : '未连接');
         const isZhsConnected = sessionCode === 'active' || sessionCode === 'ok';
-        const cardCls = isZhsConnected
-          ? 'connected'
-          : (sessionCode === 'need_relogin' || sessionCode === 'needs_reauth')
-            ? 'attention'
-            : sessionCode === 'checking'
-              ? 'info'
-              : 'neutral';
-        setCardStatus('zhihuishu', sessionText, cardCls);
+        if (data.sync && typeof data.sync === 'object') {
+          mergeConfigSync('zhihuishu', data.sync, { fallbackConnected: isZhsConnected });
+        } else {
+          const cardCls = isZhsConnected
+            ? 'connected'
+            : (sessionCode === 'need_relogin' || sessionCode === 'needs_reauth')
+              ? 'danger'
+              : sessionCode === 'checking'
+                ? 'info'
+                : 'neutral';
+          if (isZhsConnected && platformSyncs.zhihuishu && platformSyncs.zhihuishu.connection_state !== 'unconfigured') {
+            applyPlatformCardStatusFromSync('zhihuishu', platformSyncs.zhihuishu, { fallbackConnected: true });
+          } else {
+            setCardStatus('zhihuishu', sessionText, cardCls);
+          }
+          renderPlatformSyncDetail('zhihuishu');
+        }
 
         document.getElementById('zhs-session-inline').textContent = sessionText;
         document.getElementById('zhs-worker-inline').textContent = zhsWorkerLabelsInline[status.worker] || '等待首次同步';
@@ -1672,7 +2119,7 @@
         }
         const result = await resp.json();
         if (result.ok && result.has_token) {
-          setCardStatus('ketangpai', '已连接', 'connected');
+          mergeConfigSync('ketangpai', result.sync, { fallbackConnected: true });
           if (setupDiv) setupDiv.classList.add('hidden');
           if (loggedInDiv) loggedInDiv.classList.remove('hidden');
           if (result.courses) {
@@ -1681,7 +2128,7 @@
           }
           updateConnectionDataActions('ketangpai', { connected: true });
         } else {
-          setCardStatus('ketangpai', '未连接', 'neutral');
+          mergeConfigSync('ketangpai', result.sync, { fallbackConnected: false });
           if (setupDiv) setupDiv.classList.remove('hidden');
           if (loggedInDiv) loggedInDiv.classList.add('hidden');
           const activeTab = document.querySelector('#ktp-auth-tabs-inline .ktp-auth-tab.is-active')
@@ -2005,7 +2452,7 @@
         }
         const result = await resp.json();
         if (result.ok && result.has_token) {
-          setCardStatus('tongjioj', '已连接', 'connected');
+          mergeConfigSync('tongjioj', result.sync, { fallbackConnected: true });
           hideTongjiojErrorInline();
           if (secondAuthBox) secondAuthBox.classList.add('hidden');
           if (setupDiv) setupDiv.classList.add('hidden');
@@ -2016,7 +2463,7 @@
           }
           updateConnectionDataActions('tongjioj', { connected: true });
         } else {
-          setCardStatus('tongjioj', '未连接', 'neutral');
+          mergeConfigSync('tongjioj', result.sync, { fallbackConnected: false });
           if (setupDiv) setupDiv.classList.remove('hidden');
           if (loggedInDiv) loggedInDiv.classList.add('hidden');
           const activeTab = document.querySelector('#tjoj-auth-tabs-inline .ktp-auth-tab.is-active')

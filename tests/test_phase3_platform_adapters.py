@@ -452,8 +452,9 @@ def test_zhihuishu_run_user_cycle_navigates_onlinestuh5_once(monkeypatch):
     assert gotos == [zhihuishu_browser.KEEPALIVE_URL]
 
 
-def test_zhihuishu_worker_uses_fast_path_api_and_falls_back_on_none(tmp_path, monkeypatch):
-    monkeypatch.setattr(zhihuishu_store, "DATA_DIR", tmp_path)
+def test_zhihuishu_worker_uses_fast_path_api_and_falls_back_on_none(isolated_data, monkeypatch):
+    import auth
+    assert auth.register("alice", "password1")[0]
     zhihuishu_store.save_status("alice", {"session": "active", "last_fetch_at": 0})
 
     browser_called = []
@@ -995,3 +996,211 @@ def test_unified_30d_retention_respects_local_state_across_platforms(isolated_da
     oj_by_id = {it["id"]: it for it in oj_res["items"]}
     assert set(oj_by_id) == {"tjoj_keep", "tjoj_999"}
     assert oj_by_id["tjoj_keep"]["retained_after_upstream_drop"] is True
+
+
+# =====================================================================
+# 9. R3 Adapter Alignment: SchemaAnomalyError & structured IncompleteSyncError
+# =====================================================================
+
+
+def test_all_six_adapters_propagate_schema_anomaly_and_structured_incomplete_sync(monkeypatch):
+    import asyncio
+    import canvas_auth
+    from credential_vault import CredentialRecord, IncompleteSyncError, SchemaAnomalyError
+    from platforms.adapters import (
+        CanvasAdapter,
+        HaokeAdapter,
+        KetangpaiAdapter,
+        TongjiOJAdapter,
+        ZhihuishuAdapter,
+        ZhixuemengAdapter,
+    )
+
+    login_html = "<!DOCTYPE html><html><head><title>统一身份认证登录</title></head><body><form><input type='password'></form></body></html>"
+
+    # 1. CanvasAdapter: HTTP 200 HTML login / invalid iCal -> SchemaAnomalyError
+    monkeypatch.setattr(canvas_auth, "validate_feed_url", lambda url: (True, None))
+
+    class _FakeCanvasHttp:
+        def __init__(self, text: str, ct: str = "text/html"):
+            self._text = text
+            self._ct = ct
+
+        async def get(self, url: str, **_kw):
+            return type("Resp", (), {"status_code": 200, "text": self._text, "headers": {"Content-Type": self._ct}})()
+
+    canvas_cred = CredentialRecord("acc-1", "canvas", secret_payload={"calendar_feed_url": "https://canvas.example/feed.ics"})
+    with pytest.raises(SchemaAnomalyError) as canvas_exc:
+        asyncio.run(CanvasAdapter().fetch_items(canvas_cred, http_client=_FakeCanvasHttp(login_html)))
+    assert canvas_exc.value.anomaly_code == "http_200_html_login"
+
+    with pytest.raises(SchemaAnomalyError) as canvas_bad:
+        asyncio.run(CanvasAdapter().fetch_items(canvas_cred, http_client=_FakeCanvasHttp("not-ical", "text/calendar")))
+    assert canvas_bad.value.anomaly_code == "invalid_ical_envelope"
+
+    # 2. HaokeAdapter: _IncompleteCourses -> structured IncompleteSyncError; SchemaAnomalyError propagated
+    monkeypatch.setattr(
+        haoke_client,
+        "_fetch_all_todos",
+        lambda tok: (_ for _ in ()).throw(
+            haoke_client._IncompleteCourses(
+                [{"id": 1, "title": "高数作业", "course": "高数", "course_id": "c1"}],
+                verified_ids={"c1"},
+                verified_names={"高数"},
+                failed_courses=["物理"],
+                expected_scope_count=2,
+                confirmed_scopes=[{"id": "c1", "name": "高数"}],
+                unconfirmed_scopes=[{"id": "c2", "name": "物理", "reason": "超时", "error_code": "timeout"}],
+            )
+        ),
+    )
+    with pytest.raises(IncompleteSyncError) as hk_inc:
+        asyncio.run(HaokeAdapter().fetch_items(CredentialRecord("acc-1", "haoke", session_payload={"token": "t"})))
+    assert hk_inc.value.failed_courses == ["物理"]
+    assert hk_inc.value.confirmed_scopes == [{"id": "c1", "name": "高数"}]
+    assert hk_inc.value.unconfirmed_scopes[0]["id"] == "c2"
+    assert [it["id"] for it in hk_inc.value.partial_items] == ["1"]
+    assert hk_inc.value.expected_scope_count == 2
+
+    monkeypatch.setattr(
+        haoke_client,
+        "_fetch_all_todos",
+        lambda tok: (_ for _ in ()).throw(SchemaAnomalyError("HTML 登录页", code="http_200_html_login")),
+    )
+    with pytest.raises(SchemaAnomalyError) as hk_schema:
+        asyncio.run(HaokeAdapter().fetch_items(CredentialRecord("acc-1", "haoke", session_payload={"token": "t"})))
+    assert hk_schema.value.anomaly_code == "http_200_html_login"
+
+    # 3. ZhixuemengAdapter: HTML login -> SchemaAnomalyError; partial course -> structured IncompleteSyncError
+    zxm_tok = _fake_jwt("zxm_u1")
+    monkeypatch.setattr(
+        "platforms.adapters.requests.get",
+        lambda *a, **kw: type("R", (), {"status_code": 200, "text": login_html, "headers": {"Content-Type": "text/html"}})(),
+    )
+    with pytest.raises(SchemaAnomalyError) as zxm_schema:
+        asyncio.run(ZhixuemengAdapter().fetch_items(CredentialRecord("acc-1", "zhixuemeng", session_payload={"token": zxm_tok})))
+    assert zxm_schema.value.anomaly_code == "http_200_html_login"
+
+    monkeypatch.setattr(
+        "platforms.adapters.requests.get",
+        lambda *a, **kw: type(
+            "R",
+            (),
+            {
+                "status_code": 200,
+                "json": lambda self: {
+                    "success": True,
+                    "result": {"records": [{"courseCode": "C1", "courseName": "高数"}, {"courseCode": "C2", "courseName": "线代"}]},
+                },
+            },
+        )(),
+    )
+    monkeypatch.setattr(
+        zhixuemeng_client,
+        "_scan_course",
+        lambda tok, cc, session=None, raise_on_error=False: (
+            [{"id": "zxm_1", "title": "作业1", "course": "高数", "course_id": "C1"}]
+            if cc == "C1"
+            else (_ for _ in ()).throw(zhixuemeng_client._ZxmCourseError("分页超时", error_code="pagination_failed"))
+        ),
+    )
+    with pytest.raises(IncompleteSyncError) as zxm_inc:
+        asyncio.run(ZhixuemengAdapter().fetch_items(CredentialRecord("acc-1", "zhixuemeng", session_payload={"token": zxm_tok})))
+    assert zxm_inc.value.confirmed_scopes == [{"id": "C1", "name": "高数"}]
+    assert zxm_inc.value.unconfirmed_scopes[0]["id"] == "C2"
+    assert zxm_inc.value.unconfirmed_scopes[0]["error_code"] == "pagination_failed"
+    assert [it["id"] for it in zxm_inc.value.partial_items] == ["zxm_1"]
+
+    # 4. KetangpaiAdapter: schema_anomaly directory -> SchemaAnomalyError; partial course -> structured IncompleteSyncError
+    monkeypatch.setattr(
+        ketangpai_client,
+        "fetch_courses",
+        lambda _u, session=None, token=None: {"ok": False, "schema_anomaly": True, "code": "http_200_html_login", "error": "登录页"},
+    )
+    with pytest.raises(SchemaAnomalyError) as ktp_schema:
+        asyncio.run(KetangpaiAdapter().fetch_items(CredentialRecord("acc-1", "ketangpai", session_payload={"token": "t"})))
+    assert ktp_schema.value.anomaly_code == "http_200_html_login"
+
+    # 5. ZhihuishuAdapter: schema_anomaly & structured partial_success propagation
+    monkeypatch.setattr(
+        zhihuishu_browser,
+        "fetch_assignments_via_api",
+        lambda cookies, meta: zhihuishu_browser.AssignmentFetchResult(
+            [],
+            ok=False,
+            sync_state="schema_anomaly",
+            anomaly_code="http_200_html_login",
+            anomaly_message="返回登录页",
+        ),
+    )
+    zhs_cred = CredentialRecord(
+        "acc-1",
+        "zhihuishu",
+        session_payload={"cookies": [{"name": "CASLOGC", "value": "v"}], "course_meta": [{"course": "化学", "recruitAndCourseId": "1", "classId": "2"}]},
+    )
+    with pytest.raises(SchemaAnomalyError) as zhs_schema:
+        asyncio.run(ZhihuishuAdapter().fetch_items(zhs_cred))
+    assert zhs_schema.value.anomaly_code == "http_200_html_login"
+
+    monkeypatch.setattr(
+        zhihuishu_browser,
+        "fetch_assignments_via_api",
+        lambda cookies, meta: zhihuishu_browser.AssignmentFetchResult(
+            [{"id": "zhs_1", "title": "化学1", "course": "化学", "course_id": "1/2"}],
+            ok=True,
+            partial=True,
+            succeeded_courses=["化学"],
+            failed_courses=["物理"],
+            confirmed_scopes=[{"id": "1/2", "name": "化学"}],
+            unconfirmed_scopes=[{"id": "3/4", "name": "物理", "reason": "超时", "error_code": "timeout"}],
+            directory_confirmed=True,
+            expected_scope_count=2,
+        ),
+    )
+    with pytest.raises(IncompleteSyncError) as zhs_inc:
+        asyncio.run(ZhihuishuAdapter().fetch_items(zhs_cred))
+    assert zhs_inc.value.confirmed_scopes == [{"id": "1/2", "name": "化学"}]
+    assert zhs_inc.value.unconfirmed_scopes[0]["id"] == "3/4"
+    assert [it["id"] for it in zhs_inc.value.partial_items] == ["zhs_1"]
+
+    # 6. TongjiOJAdapter: strictly read-only /index.php/assignments; unrecognized HTML -> SchemaAnomalyError; partial course -> IncompleteSyncError
+    seen_urls: list[str] = []
+
+    def _make_oj_session(html: str):
+        class _FakeOjSess:
+            cookies = {}
+
+            def get(self, url: str, **_kw):
+                seen_urls.append(url)
+                return type("Resp", (), {"status_code": 200, "url": tongji_oj_client.OJ_ASSIGNMENTS_URL, "text": html})()
+
+            def close(self):
+                pass
+
+        return _FakeOjSess()
+
+    oj_cred = CredentialRecord("acc-1", "tongjioj", session_payload={"cookies": {"shjsession": "abc"}})
+    monkeypatch.setattr(tongji_oj_client, "_restore_oj_cookies", lambda s, c: None)
+    monkeypatch.setattr(tongji_oj_client, "_is_oj_authenticated_response", lambda r: True)
+
+    monkeypatch.setattr(tongji_oj_client, "_oj_session", lambda: _make_oj_session("<html><body>Maintenance</body></html>"))
+    with pytest.raises(SchemaAnomalyError):
+        asyncio.run(TongjiOJAdapter().fetch_items(oj_cred))
+
+    partial_oj_html = """
+    <html><body>
+    <h2 data-id="45"><a>45: 算法</a></h2><div id="course45">加载失败</div>
+    <h2 data-id="46"><a>46: 编译</a></h2><div id="course46"><table>
+      <tr><td>词法分析</td><td>Default</td>
+      <td><a href="/index.php/assignments/problems_list/601">2 problems</a></td>
+      <td>0 submissions</td><td>0%</td><td></td><td>2099-12-01 10:30:00</td><td>Open</td></tr>
+    </table></div>
+    </body></html>
+    """
+    monkeypatch.setattr(tongji_oj_client, "_oj_session", lambda: _make_oj_session(partial_oj_html))
+    with pytest.raises(IncompleteSyncError) as oj_inc:
+        asyncio.run(TongjiOJAdapter().fetch_items(oj_cred))
+    assert oj_inc.value.confirmed_scopes == [{"id": "46", "name": "编译"}]
+    assert oj_inc.value.unconfirmed_scopes[0]["id"] == "45"
+    assert [it["id"] for it in oj_inc.value.partial_items] == ["tjoj_601"]
+    assert all(u == tongji_oj_client.OJ_ASSIGNMENTS_URL for u in seen_urls)

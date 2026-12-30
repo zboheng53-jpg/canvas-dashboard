@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 import hashlib
 import json
@@ -17,19 +18,19 @@ import platform_http
 import platform_sync
 import project_store
 import recurring_todo_store
+import sync_credibility
 import tag_store
 import tongji_oj_client
+import workspace_agenda
 import zhihuishu_store
-from action_contract import is_deferred
 from external_subtasks import _key as _subtask_key
 from platform_state import build_platform_todos_response
 from services.academic import _check_today_holiday, get_term_info
+from services import academic
 from services.workspace import (
-    _custom_action_ref,
     _enrich_recurring_series,
-    _project_todo_fields,
-    _project_todo_items,
-    _purge_expired_completed_custom_todos,
+    _legacy_schedule_today,
+    build_custom_todos_view,
     _workspace_agenda,
 )
 from storage import read_json_file
@@ -115,6 +116,7 @@ def _compute_bootstrap_etag(
     today_iso: str,
     campus: str,
     dashboard_app,
+    view: str = "full",
 ) -> str:
     u_dir = user_dir(username)
     file_entries: list[str] = []
@@ -130,6 +132,12 @@ def _compute_bootstrap_etag(
                 file_entries.append(f"{entry.name}:{st.st_mtime_ns}:{st.st_size}:{st.st_ino}")
     except FileNotFoundError:
         pass
+    for path in (academic._TERM_CONFIG_FILE, academic._HOLIDAY_CACHE_FILE):
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            continue
+        file_entries.append(f"{path}:{st.st_mtime_ns}:{st.st_size}:{st.st_ino}")
     file_entries.sort()
 
     cached_weather = dashboard_app._weather_cache.get(campus, {})
@@ -146,7 +154,7 @@ def _compute_bootstrap_etag(
         f"{http_sync.is_refreshing(username, 'ketangpai')}:"
         f"{_tjoj_is_refreshing(username)}"
     )
-    raw = "|".join([username, today_iso, campus, weather_sig, refresh_sig, *file_entries])
+    raw = "|".join([username, today_iso, campus, view, weather_sig, refresh_sig, str(int(time.time() // 60)), *file_entries])
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
     return f'W/"{digest}"'
 
@@ -176,36 +184,6 @@ def _effective_connection_state(sync_platforms: dict, platform: str, has_creds: 
     return "connected" if has_creds else recorded
 
 
-def _build_sync_summary(
-    sync_platforms: dict,
-    platform: str,
-    *,
-    connection_state: str | None = None,
-    has_cache: bool = False,
-    refreshing: bool = False,
-) -> dict:
-    status = dict(sync_platforms[platform])
-    if status["connection_state"] == "unconfigured" and connection_state in platform_sync.CONNECTION_STATES:
-        status["connection_state"] = connection_state
-        status["data_state"] = "cached" if has_cache else status["data_state"]
-    if status["connection_state"] == "disconnected":
-        status["data_state"] = "cached" if has_cache else "unavailable"
-    elif has_cache and status["data_state"] == "unavailable":
-        status["data_state"] = "cached"
-    return {
-        key: status[key]
-        for key in (
-            "connection_state",
-            "data_state",
-            "last_attempt_at",
-            "last_success_at",
-            "consecutive_failures",
-            "error_code",
-            "error_message",
-        )
-    } | {"refreshing": bool(refreshing)}
-
-
 def _build_weather(campus: str, dashboard_app) -> dict:
     cached = dashboard_app._weather_cache.get(campus, {})
     now_ts = time.time()
@@ -225,76 +203,6 @@ def _build_weather(campus: str, dashboard_app) -> dict:
     return result
 
 
-def _build_custom_todos(
-    username: str,
-    *,
-    now_cst: datetime,
-    today_iso: str,
-    retention_days: int,
-    tags_by_id: dict,
-    tracks_by_id: dict,
-) -> dict:
-    today = now_cst.date()
-    todos = [
-        _project_todo_fields(
-            username,
-            t,
-            tags_by_id=tags_by_id,
-            tracks_by_id=tracks_by_id,
-            today_iso=today_iso,
-        )
-        for t in _purge_expired_completed_custom_todos(username, retention_days, now=now_cst)
-    ]
-
-    for r_item in recurring_todo_store.get_homepage_items(
-        username,
-        today=today,
-        include_completed=True,
-        completed_retention_days=retention_days,
-        exclude_archived=True,
-    ):
-        tag = tags_by_id.get(r_item.get("tag_id")) if isinstance(r_item.get("tag_id"), int) else None
-        t_state = r_item.get("tracking_state") or "active"
-        snooze_until = r_item.get("snooze_until")
-        todos.append({
-            "id": r_item["id"],
-            "raw_id": r_item["id"],
-            "text": r_item["title"],
-            "details": r_item.get("details", ""),
-            "due_date": r_item["due_date"],
-            "done": r_item["done"],
-            "skipped": r_item.get("skipped", False),
-            "is_recurring": True,
-            "series_id": r_item["series_id"],
-            "original_due_date": r_item["original_due_date"],
-            "interval_weeks": r_item["interval_weeks"],
-            "repeat_label": r_item["repeat_label"],
-            "labels": [f"↻ {r_item['repeat_label']}"],
-            "tag_id": tag["id"] if tag else None,
-            "tag_name": tag["name"] if tag else None,
-            "tag_color": tag["color"] if tag else None,
-            "tracking_state": t_state,
-            "snooze_until": snooze_until,
-            "last_reviewed_at": r_item.get("last_reviewed_at"),
-            "is_deferred": is_deferred(t_state, snooze_until, today_iso=today_iso),
-            "active": True,
-            "source": "custom",
-            "created_at": r_item.get("series_created_at"),
-            "ref": r_item["action_ref"],
-        })
-
-    todos.sort(key=lambda t: (
-        1 if t["done"] else 0,
-        0 if t.get("due_date") else 1,
-        t.get("due_date") or "9999-99-99",
-    ))
-    return {
-        "ok": True,
-        "data": [{**t, "ref": t.get("ref") or _custom_action_ref(t)} for t in todos],
-        "today": today_iso,
-    }
-
-
 def _build_platforms(
     username: str,
     *,
@@ -303,9 +211,10 @@ def _build_platforms(
     sync_platforms: dict,
     subtask_records: dict,
     dashboard_app,
-) -> dict:
+) -> tuple[dict, dict]:
     u_dir = user_dir(username)
     platforms: dict[str, dict] = {}
+    sync_overrides: dict[str, dict] = {}
 
     # 1. Canvas (cache-only read)
     canvas_cache_path = u_dir / _CACHE_FILENAMES["canvas"]
@@ -331,6 +240,7 @@ def _build_platforms(
     c_res = build_platform_todos_response(
         c_res,
         c_state,
+        source="canvas",
         expire_hidden=lambda expired_ids: dashboard_app.delete_canvas_expired_hidden(username, expired_ids),
         now=now_cst,
         completed_retention_days=retention_days,
@@ -339,13 +249,11 @@ def _build_platforms(
     c_refreshing = dashboard_app.is_canvas_refreshing(username)
     c_res["refreshing"] = c_refreshing
     c_conn = _effective_connection_state(sync_platforms, "canvas", canvas_has_feed)
-    c_res["sync"] = _build_sync_summary(
-        sync_platforms,
-        "canvas",
-        connection_state=c_conn,
-        has_cache=canvas_cache_path.exists(),
-        refreshing=c_refreshing,
-    )
+    sync_overrides["canvas"] = {
+        "connection_state": c_conn,
+        "has_cache": c_res["has_cache"] if "has_cache" in c_res else canvas_cache_path.exists(),
+        "refreshing": c_refreshing,
+    }
     platforms["canvas"] = c_res
 
     # 2. Haoke (cache-only read)
@@ -353,12 +261,13 @@ def _build_platforms(
     haoke_has_creds = dashboard_app.has_haoke_credentials(username)
     h_res = None
     if haoke_has_creds:
-        cached = dashboard_app.get_haoke_cached_todos(username)
+        cached = dashboard_app.get_haoke_cached_todos(username, sync_status=sync_platforms["haoke"])
         if cached is not None:
             h_res = dict(cached)
     if h_res is None:
         if not haoke_has_creds and haoke_cache_path.exists():
-            h_res = dict(dashboard_app.get_haoke_cached_todos(username) or {"ok": True, "data": []})
+            cached = dashboard_app.get_haoke_cached_todos(username, sync_status=sync_platforms["haoke"])
+            h_res = dict(cached or {"ok": True, "data": []})
             h_res.update(disconnected=True, need_setup=True, refreshing=False)
         elif haoke_has_creds:
             h_res = {
@@ -381,19 +290,18 @@ def _build_platforms(
     h_res = build_platform_todos_response(
         h_res,
         h_state,
+        source="haoke",
         expire_hidden=lambda expired_ids: dashboard_app.delete_haoke_expired_hidden(username, expired_ids),
         now=now_cst,
         completed_retention_days=retention_days,
     )
     h_res = _attach_subtasks_from_records(subtask_records, "haoke", h_res)
     h_conn = _effective_connection_state(sync_platforms, "haoke", haoke_has_creds)
-    h_res["sync"] = _build_sync_summary(
-        sync_platforms,
-        "haoke",
-        connection_state=h_conn,
-        has_cache=haoke_cache_path.exists(),
-        refreshing=h_refreshing,
-    )
+    sync_overrides["haoke"] = {
+        "connection_state": h_conn,
+        "has_cache": h_res["has_cache"] if "has_cache" in h_res else haoke_cache_path.exists(),
+        "refreshing": h_refreshing,
+    }
     platforms["haoke"] = h_res
 
     # 3. Zhixuemeng (cache-only read)
@@ -404,6 +312,7 @@ def _build_platforms(
     z_res = build_platform_todos_response(
         z_res,
         z_state,
+        source="zhixuemeng",
         items_key="items",
         expire_hidden=lambda expired_ids: dashboard_app.delete_zxm_expired_hidden(username, expired_ids),
         now=now_cst,
@@ -412,13 +321,11 @@ def _build_platforms(
     z_res = _attach_subtasks_from_records(subtask_records, "zhixuemeng", z_res)
     z_has_tok = dashboard_app.has_zxm_token(username)
     z_conn = _effective_connection_state(sync_platforms, "zhixuemeng", z_has_tok)
-    z_res["sync"] = _build_sync_summary(
-        sync_platforms,
-        "zhixuemeng",
-        connection_state=z_conn,
-        has_cache=zxm_cache_path.exists(),
-        refreshing=http_sync.is_refreshing(username, "zhixuemeng"),
-    )
+    sync_overrides["zhixuemeng"] = {
+        "connection_state": z_conn,
+        "has_cache": zxm_cache_path.exists(),
+        "refreshing": http_sync.is_refreshing(username, "zhixuemeng"),
+    }
     platforms["zhixuemeng"] = z_res
 
     # 4. Zhihuishu (cache-only read)
@@ -453,22 +360,19 @@ def _build_platforms(
         zhs_res = build_platform_todos_response(
             zhs_res,
             zhs_state,
+            source="zhihuishu",
             now=now_cst,
             completed_retention_days=retention_days,
         )
         zhs_res = _attach_subtasks_from_records(subtask_records, "zhihuishu", zhs_res)
-        zhs_conn = (
-            "connected"
-            if zhs_status.get("session") == "active"
-            else sync_platforms["zhihuishu"]["connection_state"]
+        zhs_conn = {"active": "connected", "need_relogin": "needs_reauth"}.get(
+            zhs_status.get("session"), sync_platforms["zhihuishu"]["connection_state"],
         )
-    zhs_res["sync"] = _build_sync_summary(
-        sync_platforms,
-        "zhihuishu",
-        connection_state=zhs_conn,
-        has_cache=zhs_cache_path.exists(),
-        refreshing=False,
-    )
+    sync_overrides["zhihuishu"] = {
+        "connection_state": zhs_conn,
+        "has_cache": zhs_cache_path.exists(),
+        "refreshing": False,
+    }
     platforms["zhihuishu"] = zhs_res
 
     # 5. Ketangpai (cache-only read)
@@ -478,6 +382,7 @@ def _build_platforms(
     k_res = build_platform_todos_response(
         k_res,
         k_state,
+        source="ketangpai",
         items_key="items",
         expire_hidden=lambda expired_ids: dashboard_app.delete_ktp_expired_hidden(username, expired_ids),
         now=now_cst,
@@ -486,22 +391,21 @@ def _build_platforms(
     k_res = _attach_subtasks_from_records(subtask_records, "ketangpai", k_res)
     k_has_tok = dashboard_app.has_ktp_token(username)
     k_conn = _effective_connection_state(sync_platforms, "ketangpai", k_has_tok)
-    k_res["sync"] = _build_sync_summary(
-        sync_platforms,
-        "ketangpai",
-        connection_state=k_conn,
-        has_cache=ktp_cache_path.exists(),
-        refreshing=http_sync.is_refreshing(username, "ketangpai"),
-    )
+    sync_overrides["ketangpai"] = {
+        "connection_state": k_conn,
+        "has_cache": ktp_cache_path.exists(),
+        "refreshing": http_sync.is_refreshing(username, "ketangpai"),
+    }
     platforms["ketangpai"] = k_res
 
     # 6. Tongji OJ (cache-only read)
     tjoj_cache_path = u_dir / _CACHE_FILENAMES["tongjioj"]
-    t_res = tongji_oj_client.get_cached_assignments(username)
+    t_res = tongji_oj_client.get_cached_assignments(username, sync_status=sync_platforms["tongjioj"])
     t_state = dashboard_app.load_tjoj_state(username)
     t_res = build_platform_todos_response(
         t_res,
         t_state,
+        source="tongjioj",
         items_key="items",
         expire_hidden=lambda expired_ids: dashboard_app.delete_tjoj_expired_hidden(username, expired_ids),
         now=now_cst,
@@ -510,16 +414,30 @@ def _build_platforms(
     t_res = _attach_subtasks_from_records(subtask_records, "tongjioj", t_res)
     t_has_creds = dashboard_app.has_tjoj_credentials(username)
     t_conn = _effective_connection_state(sync_platforms, "tongjioj", t_has_creds)
-    t_res["sync"] = _build_sync_summary(
-        sync_platforms,
-        "tongjioj",
-        connection_state=t_conn,
-        has_cache=tjoj_cache_path.exists(),
-        refreshing=t_res.get("refreshing", False),
-    )
+    sync_overrides["tongjioj"] = {
+        "connection_state": t_conn,
+        "has_cache": tjoj_cache_path.exists(),
+        "refreshing": bool(t_res.get("refreshing", False)),
+    }
     platforms["tongjioj"] = t_res
 
-    return platforms
+    credibility = sync_credibility.evaluate_all(sync_platforms, now=now_cst, overrides=sync_overrides)
+    for source in platform_sync.PLATFORMS:
+        platforms[source]["sync"] = credibility["platforms"][source]
+
+    return platforms, credibility
+
+
+def _overview_tracks(overview: dict) -> dict:
+    tracks = []
+    track_fields = ("id", "name", "due_date", "status", "completed_count", "pending_count", "total_count")
+    step_fields = ("id", "title", "due_date", "highlighted", "canonical_ref")
+    for track in overview["active_tracks"]:
+        tracks.append({
+            **{key: track[key] for key in track_fields},
+            "next_tasks": [{key: step[key] for key in step_fields} for step in track["next_tasks"][:2]],
+        })
+    return {"active_tracks": tracks, "active_track_count": len(tracks)}
 
 
 @bp.route("/api/bootstrap")
@@ -530,6 +448,7 @@ def api_bootstrap():
     campus = request.args.get("campus", "siping")
     if campus not in dashboard_app.WEATHER_CAMPUSES:
         return api_error("weather_campus_invalid", "校区无效", 400)
+    compact = request.args.get("view") == "overview"
 
     now_cst = dashboard_app.datetime.now(CST)
     today = now_cst.date()
@@ -538,7 +457,10 @@ def api_bootstrap():
     # Non-blocking weather cache read (triggers background refresh if stale)
     weather = _build_weather(campus, dashboard_app)
 
-    etag = _compute_bootstrap_etag(username, today_iso, campus, dashboard_app)
+    import tx_wal
+    wal_recovered = tx_wal.ensure_recovered(username, suppress_ledger_error=True)
+
+    etag = _compute_bootstrap_etag(username, today_iso, campus, dashboard_app, "overview" if compact else "full")
     if _if_none_match_hit(request.headers.get("If-None-Match"), etag):
         return "", 304, {"ETag": etag}
 
@@ -559,115 +481,110 @@ def api_bootstrap():
             headers={"ETag": etag},
         )
 
-    # Shared single reads for the whole bootstrap response
-    preferences = dashboard_preferences.load(username)
-    retention_days = int(
-        preferences.get(
-            "completed_retention_days",
-            dashboard_preferences.DEFAULT_COMPLETED_RETENTION_DAYS,
+    read_guard = nullcontext() if wal_recovered else tx_wal.skip_wal_recovery(user_dir(username))
+    with read_guard:
+        # Shared single reads for the whole bootstrap response
+        preferences = dashboard_preferences.load(username)
+        retention_days = int(
+            preferences.get(
+                "completed_retention_days",
+                dashboard_preferences.DEFAULT_COMPLETED_RETENTION_DAYS,
+            )
         )
-    )
-    tags = tag_store.load_tags(username)
-    tags_by_id = {t["id"]: t for t in tags}
-    project_state = project_store.load_state(username)
-    tracks_by_id = {t["id"]: t for t in project_state["projects"]}
-    sync_platforms = platform_sync.load(username)["platforms"]
-    subtask_records = read_json_file(user_dir(username) / "external_subtasks.json", {})
+        tags = tag_store.load_tags(username)
+        tags_by_id = {t["id"]: t for t in tags}
+        project_state = project_store.load_state(username)
+        tracks_by_id = {t["id"]: t for t in project_state["projects"]}
+        stored_todos = read_json_file(user_dir(username) / "custom_todos.json", [])
+        recurring_store = recurring_todo_store.load_store(username)
+        track_views = project_store.build_track_views(project_state, stored_todos, tags_by_id)
+        sync_platforms = platform_sync.load(username)["platforms"]
+        subtask_records = read_json_file(user_dir(username) / "external_subtasks.json", {})
 
-    # Term
-    term_label, week_num, semester_start = get_term_info(now_cst)
-    is_holiday, holiday_name = _check_today_holiday(now_cst)
-    term = {
-        "ok": True,
-        "term": term_label,
-        "week": week_num,
-        "is_holiday": is_holiday,
-        "holiday_name": holiday_name,
-        "semester_start": semester_start,
-    }
+        # Term
+        term_label, week_num, semester_start = get_term_info(now_cst)
+        is_holiday, holiday_name = _check_today_holiday(now_cst)
+        term = {
+            "ok": True,
+            "term": term_label,
+            "week": week_num,
+            "is_holiday": is_holiday,
+            "holiday_name": holiday_name,
+            "semester_start": semester_start,
+        }
 
-    # Custom & Recurring Todos
-    custom_todos = _build_custom_todos(
-        username,
-        now_cst=now_cst,
-        today_iso=today_iso,
-        retention_days=retention_days,
-        tags_by_id=tags_by_id,
-        tracks_by_id=tracks_by_id,
-    )
-    recurring_store = recurring_todo_store.load_store(username)
-    recurring_todos = [
-        _enrich_recurring_series(s, tags_by_id)
-        for s in recurring_store.get("series", [])
-        if not s.get("deleted_at")
-    ]
+        # Custom & Recurring Todos
+        custom_todos = build_custom_todos_view(
+            username,
+            now_cst=now_cst,
+            today_iso=today_iso,
+            retention_days=retention_days,
+            tags_by_id=tags_by_id,
+            tracks_by_id=tracks_by_id,
+            stored_todos=stored_todos,
+            recurring_store=recurring_store,
+        )
 
-    # Projects (overview + associated todos + tracks)
-    project_overview = project_store.overview(username, today=today)
-    project_todos = _project_todo_items(
-        username,
-        include_completed=True,
-        completed_retention_days=retention_days,
-        exclude_archived=True,
-    )
-    project_todos.sort(key=lambda item: (item.get("due_date") or "9999-12-31", item["project_id"], item["id"]))
-    projects = {
-        "overview": project_overview,
-        "todos": project_todos,
-        "tracks": project_store.load_tracks(username),
-        "last_viewed_project_id": project_state["last_viewed_project_id"],
-    }
+        # Projects (overview + associated todos + tracks)
+        project_overview = project_store.overview(username, today=today, tracks=track_views)
+        project_todos = project_store.todo_items(
+            username,
+            today=today,
+            include_completed=True,
+            completed_retention_days=retention_days,
+            exclude_archived=True,
+            tracks=track_views,
+        )
+        project_todos.sort(key=lambda item: (item.get("due_date") or "9999-12-31", item["project_id"], item["id"]))
+        projects = {
+            "overview": _overview_tracks(project_overview) if compact else project_overview,
+            "todos": project_todos,
+        }
 
-    # Schedule / Forward Agenda (single computation shared for schedule_today + 14-day agenda)
-    raw_agenda = _workspace_agenda(username, today, today + timedelta(days=13))
-    agenda = {"ok": True, **raw_agenda, "sync_status": sync_platforms}
-    today_entry = raw_agenda["days"][0]
-    day_timed = list(today_entry["timed"])
-    day_deadlines = []
-    for item in today_entry["deadlines"]:
-        if item.get("deadline_time") and item["deadline_time"] != "00:00":
-            day_timed.append({**item, "start_time": item["deadline_time"], "end_time": item["deadline_time"]})
+        # The overview displays time blocks for today and tomorrow only.
+        if compact:
+            raw_agenda = workspace_agenda.build(username, today, today + timedelta(days=1), semester_start, [])
         else:
-            day_deadlines.append(item)
-    day_timed.sort(key=lambda item: (item["start_time"], item["title"]))
-    schedule_today = {
-        **today_entry,
-        "timed": day_timed,
-        "deadlines": day_deadlines,
-        "term": raw_agenda["term"],
-        "updated_at": raw_agenda["updated_at"],
-    }
+            raw_agenda = _workspace_agenda(username, today, today + timedelta(days=13))
+        agenda = {"ok": True, **raw_agenda}
+        extra = {}
+        if not compact:
+            projects.update(tracks=track_views, last_viewed_project_id=project_state["last_viewed_project_id"])
+            agenda["sync_status"] = sync_platforms
+            extra = {
+                "recurring_todos": [_enrich_recurring_series(s, tags_by_id) for s in recurring_store["series"] if not s.get("deleted_at")],
+                "schedule_today": _legacy_schedule_today(raw_agenda),
+            }
 
-    # 6 Platforms
-    platforms = _build_platforms(
-        username,
-        now_cst=now_cst,
-        retention_days=retention_days,
-        sync_platforms=sync_platforms,
-        subtask_records=subtask_records,
-        dashboard_app=dashboard_app,
-    )
-    reauth_platforms = [
-        p
-        for p in platform_sync.PLATFORMS
-        if platforms[p].get("sync", {}).get("connection_state") == "needs_reauth"
-    ]
+        # 6 Platforms + unified sync credibility (pure pass over the single platform_sync.load read)
+        platforms, credibility = _build_platforms(
+            username,
+            now_cst=now_cst,
+            retention_days=retention_days,
+            sync_platforms=sync_platforms,
+            subtask_records=subtask_records,
+            dashboard_app=dashboard_app,
+        )
+        if compact:
+            for result in platforms.values():
+                result.pop("items", None)  # The browser uses the resolved rows in data.
+        reauth_platforms = list(credibility["reauth_platforms"])
 
-    rest_payload = {
-        "ok": True,
-        "today_shanghai": today_iso,
-        "term": term,
-        "weather": weather,
-        "preferences": preferences,
-        "tags": tags,
-        "custom_todos": custom_todos,
-        "recurring_todos": recurring_todos,
-        "projects": projects,
-        "schedule_today": schedule_today,
-        "agenda": agenda,
-        "platforms": platforms,
-        "reauth_platforms": reauth_platforms,
-    }
+        rest_payload = {
+            "ok": True,
+            "today_shanghai": today_iso,
+            "term": term,
+            "weather": weather,
+            "preferences": preferences,
+            "tags": tags,
+            "custom_todos": custom_todos,
+            "projects": projects,
+            "agenda": agenda,
+            "platforms": platforms,
+            "reauth_platforms": reauth_platforms,
+            "sync_credibility": credibility,
+            **extra,
+        }
     rest_bytes = json.dumps(rest_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")[1:]
     _cache_put(cache_key, rest_bytes)
     return Response(

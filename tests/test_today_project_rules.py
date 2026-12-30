@@ -12,6 +12,7 @@ from routes import agent_v2 as agent_v2_routes
 from routes import planning as planning_routes
 from services import workspace as workspace_service
 from test_action_workspace import create_project, workspace
+from test_agent_v2 import issue, tool
 
 
 pytestmark = [pytest.mark.now("2026-10-28T12:00:00+08:00"), pytest.mark.usefixtures("project_clock")]
@@ -61,7 +62,7 @@ def _schedule(project, task, target="2026-10-28", hour="10:00", **fields):
     })
 
 
-def test_project_todo_admission_uses_dates_and_stars_and_matches_agent(workspace):
+def test_project_todo_admission_and_agent_list_keep_their_visibility_rules(workspace):
     client, headers = workspace
     project = create_project(client, headers)
     starred = _task(project, "今日聚焦", highlighted=True)
@@ -72,8 +73,16 @@ def test_project_todo_admission_uses_dates_and_stars_and_matches_agent(workspace
     _schedule(project, hidden)
     expected = {_ref(project, t) for t in (starred, due, recent, overdue)}
     assert {item["ref"] for item in _items(client)} == expected
-    agent_items = workspace_service._aggregate_agent_todos("alice", source="project")
-    assert {item["ref"] for item in agent_items} == expected
+    client.put("/api/agent/settings-v2", headers=headers, json={"include_personal": True})
+    token = issue(client, headers)["token"]
+    active_refs = {client.get(f"/api/actions/{ref}").get_json()["action"]["canonical_ref"]
+                   for ref in expected | {_ref(project, hidden)}}
+    agent_items = tool(client, token, "list_tasks", {"source": "custom"}).get_json()["tasks"]
+    assert {item["id"] for item in agent_items} == active_refs
+
+    assert client.post(f"/api/projects/{project['id']}/archive", headers=headers).status_code == 200
+    assert _items(client) == []
+    assert tool(client, token, "list_tasks", {"source": "custom"}).get_json()["tasks"] == []
 
 
 @pytest.mark.parametrize("future_kind", ["one_off", "recurring", "far_future"])

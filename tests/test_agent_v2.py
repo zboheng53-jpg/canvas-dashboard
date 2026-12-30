@@ -129,6 +129,7 @@ def test_overview_keeps_undated_tasks_and_realistic_staleness(workspace):
          "due_ts": (datetime.now(platform_sync.CST) + timedelta(days=2)).isoformat()},
     ])
     # Zhihuishu synced 16 hours ago should be aging (not stale!)
+    write_json_file(path.parent / "zhihuishu_cache.json", {"items": []})
     platform_sync.record_result("alice", "zhihuishu", ok=True, has_cache=True)
     sixteen_hours_ago = (datetime.now(platform_sync.CST) - timedelta(hours=16)).isoformat()
     platform_sync.update("alice", "zhihuishu", lambda v: {**v, "last_success_at": sixteen_hours_ago})
@@ -139,6 +140,44 @@ def test_overview_keeps_undated_tasks_and_realistic_staleness(workspace):
     assert "无截止阅读任务" in undated_titles
     assert ov["platforms"]["zhihuishu"]["freshness"] == "aging"
     assert "zhihuishu" not in ov["degraded_sources"]
+
+
+def test_agent_reads_subtasks_and_canvas_aliases_once_per_overview(workspace, monkeypatch):
+    from collections import Counter
+    import external_subtasks
+
+    client, headers = workspace
+    token = issue(client, headers)["token"]
+    folder = user_paths.user_dir("alice")
+    write_json_file(folder / "canvas_cache.json", [
+        {"id": f"canvas:legacy:{i}", "title": f"任务{i}", "course": "测试", "due_ts": None}
+        for i in range(4)
+    ])
+    write_json_file(folder / "canvas_id_migration.json", {"aliases": {
+        "canvas:legacy:0": "old", "old": "canvas:assignment:9",
+        "canvas:legacy:1": "canvas:assignment:9",
+    }})
+    path = folder / "external_subtasks.json"
+    write_json_file(path, {
+        "canvas:canvas:assignment:9": {"subtasks": [{"text": "映射"}]},
+        "canvas:canvas:legacy:1": {"subtasks": [{"text": "直接"}, {"text": "优先"}]},
+    })
+    reads = Counter()
+
+    def counted(path, default):
+        reads[path.name] += 1
+        return read_json_file(path, default)
+
+    monkeypatch.setattr(canvas_auth, "read_json_file", counted)
+    monkeypatch.setattr(external_subtasks, "read_json_file", counted)
+    for expected in ([1, 2, 0, 0], [0, 0, 0, 0]):
+        reads.clear()
+        rows = tool(client, token, "get_overview").get_json()["tasks_summary"]["undated"]
+        assert {row["title"]: row["subtask_count"] for row in rows} == {
+            f"任务{i}": count for i, count in enumerate(expected)
+        }
+        assert reads["external_subtasks.json"] == reads["canvas_id_migration.json"] == 1
+        write_json_file(path, {})
 
 
 def test_preferences_personal_visibility_and_per_token_collaboration(workspace):

@@ -114,12 +114,40 @@ SOURCE_CATEGORIES = {
 }
 
 
+def _calendar_credibility_desc(credibility: dict | None, category: str = "all") -> str | None:
+    if not isinstance(credibility, dict) or category not in ("all", "assignments"):
+        return None
+    evaluation = credibility.get("evaluation") if isinstance(credibility.get("evaluation"), dict) else credibility
+    if not isinstance(evaluation, dict):
+        return None
+    ineligible = list(credibility.get("ineligible_sources") or [])
+    issues = list(evaluation.get("issues") or [])
+    if evaluation.get("has_unconfirmed") or ineligible:
+        parts = [str(issue["message"]) for issue in issues if isinstance(issue, dict) and issue.get("message")]
+        covered = {issue.get("platform") for issue in issues if isinstance(issue, dict)}
+        if ineligible:
+            import sync_credibility
+
+            for src in ineligible:
+                if src not in covered:
+                    label = sync_credibility.PLATFORM_LABELS.get(src, src)
+                    parts.append(f"{label}暂未纳入日历")
+        if parts:
+            return "部分平台尚未确认：" + "；".join(dict.fromkeys(parts))
+    if evaluation.get("configured_sources"):
+        return "所有已连接平台均已完整同步"
+    return "Canvas Dashboard 日历订阅"
+
+
 def build_calendar(
     username: str,
     items: list[dict],
     now: datetime,
     cal_name: str | None = None,
     cal_color: str | None = None,
+    *,
+    credibility: dict | None = None,
+    category: str = "all",
 ) -> str:
     del username
     now_utc = now.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -135,6 +163,9 @@ def build_calendar(
     resolved_calname = cal_name or "Canvas Dashboard"
     lines.append(f"X-WR-CALNAME:{_escape_ics(resolved_calname)}")
     lines.append(f"NAME:{_escape_ics(resolved_calname)}")
+    cal_desc = _calendar_credibility_desc(credibility, category=category)
+    if cal_desc:
+        lines.append(f"X-WR-CALDESC:{_escape_ics(cal_desc)}")
     if cal_color:
         lines.append(f"X-APPLE-CALENDAR-COLOR:{cal_color}")
 
@@ -221,6 +252,10 @@ def build_calendar(
                 "日历显示为截止前一分钟，提醒设在截止前一小时。"
             )
             description = f"{deadline_note}\n{description}" if description else deadline_note
+        sync_warning = item.get("_sync_warning")
+        if sync_warning:
+            warning_line = f"同步提醒：{sync_warning}"
+            description = f"{description}\n{warning_line}" if description else warning_line
         if description:
             event_lines.append(f"DESCRIPTION:{_escape_ics(description)}")
         if deadline_at is not None:

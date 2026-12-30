@@ -304,7 +304,9 @@
 
       (courses.courses || []).forEach((course, courseIndex) => {
         (course.sessions || []).forEach((session, sessionIndex) => {
-          if (session.weekday !== dayIdx) return;
+          if (session.weekday !== dayIdx && !(
+            session.weekday == null && session.date_start && session.date_end
+          )) return;
           let valid = true;
           if (session.date_start && session.date_end) {
             valid = session.date_start <= dateISO && dateISO <= session.date_end;
@@ -313,8 +315,10 @@
           } else if (semesterStart && !weekNum) {
             valid = false;
           }
-          if (session.parity === 'odd' && (!weekNum || weekNum % 2 === 0)) valid = false;
-          if (session.parity === 'even' && (!weekNum || weekNum % 2 !== 0)) valid = false;
+          if (!session.date_start || !session.date_end) {
+            if (session.parity === 'odd' && (!weekNum || weekNum % 2 === 0)) valid = false;
+            if (session.parity === 'even' && (!weekNum || weekNum % 2 !== 0)) valid = false;
+          }
           if (!valid) return;
           events.push({
             uid: `course-${courseIndex}-${sessionIndex}`,

@@ -1,7 +1,75 @@
 /* Dashboard: features/calendar.js; loaded in index.html order. */
 let calendarSubscriptionActive = false;
 let calendarSubscriptionLoaded = false;
+let calendarStatusRequest = null;
 let calendarSubscriptionCreatedAt = '';
+let calendarSyncCredibility = null;
+
+function renderCalendarCredibilityNotice(cred) {
+  const el = document.getElementById('calendar-credibility-notice');
+  if (!el) return;
+  const source = cred && typeof cred === 'object'
+    ? cred
+    : (calendarSyncCredibility || (typeof latestSyncCredibility !== 'undefined' ? latestSyncCredibility : null));
+  if (cred && typeof cred === 'object') {
+    calendarSyncCredibility = cred;
+  }
+  const issues = Array.isArray(source?.issues) ? source.issues : [];
+  const excluded = Array.isArray(source?.excluded_sources)
+    ? source.excluded_sources
+    : (Array.isArray(source?.ineligible_sources) ? source.ineligible_sources : []);
+  const hasUnconfirmed = Boolean(source?.has_unconfirmed || issues.length > 0 || excluded.length > 0);
+  if (!hasUnconfirmed) {
+    el.classList.add('hidden');
+    el.replaceChildren();
+    return;
+  }
+
+  const primary = source?.primary_issue || issues[0] || null;
+  const platformLabelsMap = typeof platformLabels !== 'undefined'
+    ? platformLabels
+    : { canvas: 'Canvas', haoke: '好课', zhixuemeng: '智学盟', zhihuishu: '智慧树', ketangpai: '课堂派', tongjioj: '同济OJ' };
+
+  let headline = '部分来源尚未确认，日历订阅可能缺少最新变动';
+  if (primary?.message) {
+    const suffix = issues.length > 1 ? ` 等 ${issues.length} 项` : '';
+    headline = `${primary.message}${suffix}`;
+  } else if (excluded.length > 0) {
+    const names = excluded.map((p) => platformLabelsMap[p] || p).slice(0, 3).join('、');
+    headline = `${names} 尚未完成首次同步，暂未纳入日历订阅`;
+  }
+
+  const detail = excluded.length > 0 && primary?.message
+    ? `未完成确认的来源暂不完整更新到日历，可前往「连接与同步」查看详情。`
+    : '日历订阅仅反映已同步的缓存数据，建议先在「连接与同步」检查状态。';
+  const targetPlatform = primary?.platform || excluded[0] || '';
+
+  el.replaceChildren();
+  el.classList.remove('hidden');
+  el.classList.toggle('is-danger', primary?.severity === 'danger');
+
+  const copyWrap = document.createElement('div');
+  copyWrap.className = 'calendar-credibility-notice__copy';
+  const strong = document.createElement('strong');
+  strong.textContent = headline;
+  const desc = document.createElement('span');
+  desc.textContent = detail;
+  copyWrap.append(strong, desc);
+
+  const actionBtn = document.createElement('button');
+  actionBtn.type = 'button';
+  actionBtn.className = 'ui-button ui-button--secondary ui-button--sm calendar-credibility-notice__action';
+  actionBtn.textContent = '查看连接与同步';
+  actionBtn.addEventListener('click', () => {
+    if (typeof switchDashboardView === 'function') switchDashboardView('connections');
+    if (targetPlatform && typeof selectConnectionPlatform === 'function') {
+      selectConnectionPlatform(targetPlatform);
+    }
+  });
+
+  el.append(copyWrap, actionBtn);
+}
+window.renderCalendarCredibilityNotice = renderCalendarCredibilityNotice;
 
 function formatCalendarCreatedDate(value) {
   if (!value) return '';
@@ -84,13 +152,20 @@ async function loadCalendarSubscription({ force = false } = {}) {
       createdAt: calendarSubscriptionCreatedAt,
       url: urlInput.value,
     });
+    renderCalendarCredibilityNotice();
     return;
   }
   try {
-    const data = await dashboardApi.requestJson('/api/apple-calendar/subscription');
+    calendarStatusRequest ??= dashboardApi.requestJson('/api/apple-calendar/subscription');
+    const data = await calendarStatusRequest;
     calendarSubscriptionLoaded = true;
     const isActive = Boolean(data.active);
     calendarSubscriptionCreatedAt = isActive ? (data.created_at || calendarSubscriptionCreatedAt) : '';
+    if (data.sync_credibility) {
+      renderCalendarCredibilityNotice(data.sync_credibility);
+    } else {
+      renderCalendarCredibilityNotice();
+    }
     syncCalendarSubscriptionUi({
       active: isActive,
       createdAt: calendarSubscriptionCreatedAt,
@@ -104,6 +179,8 @@ async function loadCalendarSubscription({ force = false } = {}) {
     }
   } catch (_) {
     // Keep current UI state on transient errors
+  } finally {
+    calendarStatusRequest = null;
   }
 }
 
@@ -111,20 +188,25 @@ async function createCalendarSubscription() {
   const createButton = document.getElementById('calendar-subscription-create');
   const urlInput = document.getElementById('calendar-subscription-url');
   if (!createButton || !urlInput) return;
-
-  if (calendarSubscriptionActive && window.uiConfirm) {
-    const confirmed = await window.uiConfirm({
-      title: '重新生成订阅链接',
-      message: '重新生成将使旧的订阅链接与分类日历地址立即失效，已在手机或桌面日历添加的订阅需替换为新地址。确定继续吗？',
-      confirmLabel: '重新生成链接',
-      cancelLabel: '保留当前',
-      tone: 'danger',
-    });
-    if (!confirmed) return;
-  }
-
   let succeeded = false;
   const runCreate = async () => {
+    if (!calendarSubscriptionLoaded) {
+      await loadCalendarSubscription();
+      if (!calendarSubscriptionLoaded) {
+        setCalendarSubscriptionStatus('暂时无法确认订阅状态，请稍后重试。', 'danger');
+        return;
+      }
+    }
+    if (calendarSubscriptionActive && window.uiConfirm) {
+      const confirmed = await window.uiConfirm({
+        title: '重新生成订阅链接',
+        message: '重新生成将使旧的订阅链接与分类日历地址立即失效，已在手机或桌面日历添加的订阅需替换为新地址。确定继续吗？',
+        confirmLabel: '重新生成链接',
+        cancelLabel: '保留当前',
+        tone: 'danger',
+      });
+      if (!confirmed) return;
+    }
     setCalendarSubscriptionStatus('正在生成私有订阅链接…', 'info');
     try {
       const data = await dashboardApi.requestJson('/api/apple-calendar/subscription', { method: 'POST' });
@@ -134,6 +216,9 @@ async function createCalendarSubscription() {
       syncCalendarSubscriptionUi({ active: true, createdAt: calendarSubscriptionCreatedAt, url: fullUrl });
       document.getElementById('calendar-subscription-empty')?.classList.add('hidden');
       renderCalendarFeeds(data.feeds || []);
+      if (data.sync_credibility) {
+        renderCalendarCredibilityNotice(data.sync_credibility);
+      }
       setCalendarSubscriptionStatus('链接已生成；可直接在 Apple 日历中打开，也可复制到 Google 等日历或按分类独立订阅。', 'success');
       succeeded = true;
     } catch (error) {
@@ -303,17 +388,4 @@ async function revokeCalendarSubscription() {
   viewEl.querySelectorAll('.calendar-details').forEach((detailsEl) => {
     window.uiMotion?.enhanceDisclosure?.(detailsEl);
   });
-
-  if (typeof MutationObserver === 'function') {
-    const observer = new MutationObserver(() => {
-      if (!viewEl.classList.contains('hidden')) {
-        void loadCalendarSubscription();
-      }
-    });
-    observer.observe(viewEl, { attributes: true, attributeFilter: ['class'] });
-  }
-
-  if (!calendarSubscriptionLoaded) {
-    void loadCalendarSubscription();
-  }
 })();

@@ -186,7 +186,8 @@ def test_complete_login_stops_container_and_refreshes_cache(client_with_user, mo
         "stop_session",
         lambda username, token: stopped.append((username, token)) or True,
     )
-    def refresh(username, force_fetch=False):
+    def refresh(username, force_fetch=False, verify_browser=False):
+        assert verify_browser
         refreshed.append((username, force_fetch))
         zhihuishu_store.save_cache(username, [{"id": "zhs_1", "title": "作业"}], fetched_at=1234.0)
         zhihuishu_store.save_status(username, {

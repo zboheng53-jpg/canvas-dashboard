@@ -33,7 +33,7 @@ def _is_excluded(relative: PurePosixPath) -> bool:
         or ".account_locks" in parts
         or ".profile_locks" in parts
         or "tongji_login_profile" in parts
-        or name.endswith("_cache.json")
+        or name.endswith(("_cache.json", "_cache.json.pending"))
         or name in {
             "holiday_cache.json",
             "term_cache.json",
@@ -60,6 +60,8 @@ def _included_files(data_dir: Path) -> list[Path]:
             continue
         if path.is_symlink():
             raise ValueError(f"Symlinks are not allowed in backups: {relative}")
+        if path.name == ".tx_wal.json":
+            raise ValueError(f"Cannot back up a pending transaction: {relative}")
         if path.is_file():
             files.append(path)
     return sorted(files, key=lambda path: path.relative_to(data_dir).as_posix())

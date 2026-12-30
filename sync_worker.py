@@ -35,6 +35,7 @@ from credential_vault import (
     CredentialVault,
     IncompleteSyncError,
     ReauthRequiredError,
+    SchemaAnomalyError,
     UpstreamTransientError,
 )
 from platforms.base import (
@@ -42,6 +43,7 @@ from platforms.base import (
     PlatformAdapter,
     merge_platform_items_with_retention,
 )
+import sync_credibility
 from time_semantics import now_shanghai, now_utc_iso
 
 try:
@@ -94,6 +96,7 @@ class SyncJobResult:
     error_code: str | None = None
     error_message: str | None = None
     duration_ms: float = 0.0
+    sync_state: str | None = None
 
 
 @dataclass
@@ -298,6 +301,107 @@ class AsyncSyncWorker:
             }
         return states
 
+    def _load_existing_items(self, account_id: str, platform: str, conn: Any) -> list[dict[str, Any]]:
+        existing_rows = conn.execute(
+            "SELECT * FROM platform_items WHERE account_id = ? AND platform = ?",
+            (account_id, platform),
+        ).fetchall()
+        existing_items: list[dict[str, Any]] = []
+        for r in existing_rows:
+            raw = json.loads(r["raw_json"]) if r["raw_json"] else {}
+            existing_items.append({
+                **raw,
+                "id": r["item_id"],
+                "platform": r["platform"],
+                "title": r["title"],
+                "course": r["course"],
+                "item_type": r["item_type"],
+                "remote_status": r["remote_status"],
+                "due_ts": r["due_ts"],
+                "due_effective_ts": r["due_effective_ts"],
+                "due_str": r["due_str"],
+                "url": r["url"],
+                "description": r["description"],
+                "first_seen_at": r["first_seen_at"],
+                "last_seen_at": r["last_seen_at"],
+                "missing_streak": r["missing_streak"],
+            })
+        return existing_items
+
+    def _replace_items_in_tx(
+        self,
+        conn: Any,
+        account_id: str,
+        platform: str,
+        existing_items: list[dict[str, Any]],
+        merged: list[dict[str, Any]],
+        now_utc: str,
+    ) -> None:
+        merged_ids = {str(it["id"]) for it in merged}
+        existing_ids = {str(it["id"]) for it in existing_items}
+        for pid in existing_ids - merged_ids:
+            conn.execute(
+                "DELETE FROM platform_items WHERE account_id = ? AND platform = ? AND item_id = ?",
+                (account_id, platform, pid),
+            )
+        for it in merged:
+            item_id = str(it["id"])
+            due_ts = it.get("due_ts") or it.get("due_date")
+            due_eff = it.get("due_effective_ts") or due_ts
+            conn.execute(
+                """
+                INSERT INTO platform_items
+                    (account_id, platform, item_id, title, course, item_type,
+                     remote_status, due_ts, due_effective_ts, due_str, url, description,
+                     first_seen_at, last_seen_at, missing_streak, raw_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id, platform, item_id) DO UPDATE SET
+                    title = excluded.title,
+                    course = excluded.course,
+                    item_type = excluded.item_type,
+                    remote_status = excluded.remote_status,
+                    due_ts = excluded.due_ts,
+                    due_effective_ts = excluded.due_effective_ts,
+                    due_str = excluded.due_str,
+                    url = excluded.url,
+                    description = excluded.description,
+                    last_seen_at = excluded.last_seen_at,
+                    missing_streak = excluded.missing_streak,
+                    raw_json = excluded.raw_json
+                """,
+                (
+                    account_id,
+                    platform,
+                    item_id,
+                    str(it.get("title") or ""),
+                    str(it.get("course") or ""),
+                    str(it.get("item_type") or "assignment"),
+                    str(it.get("remote_status") or "unknown"),
+                    str(due_ts) if due_ts is not None else None,
+                    str(due_eff) if due_eff is not None else None,
+                    str(it.get("due_str")) if it.get("due_str") is not None else None,
+                    it.get("url") or None,
+                    it.get("description") or None,
+                    str(it.get("first_seen_at") or now_utc),
+                    str(it.get("last_seen_at") or now_utc),
+                    int(it.get("missing_streak") or 0),
+                    json.dumps(it, ensure_ascii=False, separators=(",", ":")),
+                ),
+            )
+
+    @staticmethod
+    def _parse_extra_json(row: Any) -> dict[str, Any]:
+        if row is None:
+            return {}
+        raw = row["extra_json"]
+        if not raw:
+            return {}
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+
     def _atomic_writeback(
         self,
         *,
@@ -308,8 +412,84 @@ class AsyncSyncWorker:
         expected_connection_revision: int,
         retention_days: int,
         now_dt: datetime,
+    ) -> tuple[bool, int, str]:
+        """Verify guard tuple and atomically persist merged items + complete sync credibility state."""
+        now_utc = now_utc_iso(now_dt)
+        with db.transaction(self._data_dir, immediate=True) as conn:
+            status, sess_ver, conn_rev = self._read_guard_tuple(account_id, platform, conn=conn)
+            if (
+                status != "active"
+                or sess_ver != expected_session_version
+                or conn_rev != expected_connection_revision
+            ):
+                return False, 0, ""
+
+            existing_items = self._load_existing_items(account_id, platform, conn)
+            local_states = self._load_local_states_map(account_id, platform, conn)
+            merged, report = merge_platform_items_with_retention(
+                existing_items,
+                incoming_items,
+                local_states,
+                now_dt,
+                retention_days=retention_days,
+                return_report=True,
+            )
+            self._replace_items_in_tx(conn, account_id, platform, existing_items, merged, now_utc)
+
+            sync_state = "complete_empty" if len(merged) == 0 else "complete_success"
+            cur_status = conn.execute(
+                "SELECT * FROM platform_sync_status WHERE account_id = ? AND platform = ?",
+                (account_id, platform),
+            ).fetchone()
+            connected_at = cur_status["connected_at"] if cur_status else now_utc
+            cal_eligible = int(cur_status["calendar_eligible"]) if cur_status else 1
+            extra = self._parse_extra_json(cur_status)
+            extra.update({
+                "sync_state": sync_state,
+                "last_complete_sync_at": now_utc,
+                "scope_kind": sync_credibility.PLATFORM_SCOPE_KINDS.get(platform, "course"),
+                "directory_confirmed": True,
+                "confirmed_scopes": extra.get("confirmed_scopes", []),
+                "unconfirmed_scopes": [],
+                "failed_courses": [],
+                "item_counts": sync_credibility._normalize_item_counts(report.to_dict()),
+                "anomaly_code": None,
+                "anomaly_message": None,
+            })
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO platform_sync_status
+                    (account_id, platform, connection_state, data_state, connected_at,
+                     disconnected_at, last_attempt_at, last_success_at,
+                     consecutive_failures, error_code, error_message, calendar_eligible,
+                     fetched_at, extra_json)
+                VALUES (?, ?, 'connected', 'fresh', ?, NULL, ?, ?, 0, NULL, NULL, ?, ?, ?)
+                """,
+                (
+                    account_id,
+                    platform,
+                    connected_at or now_utc,
+                    now_utc,
+                    now_utc,
+                    cal_eligible,
+                    time.time(),
+                    json.dumps(extra, ensure_ascii=False, separators=(",", ":")),
+                ),
+            )
+            return True, len(merged), sync_state
+
+    def _atomic_partial_writeback(
+        self,
+        *,
+        account_id: str,
+        platform: str,
+        exc: IncompleteSyncError,
+        expected_session_version: int,
+        expected_connection_revision: int,
+        retention_days: int,
+        now_dt: datetime,
     ) -> tuple[bool, int]:
-        """Verify guard tuple and atomically persist merged items + sync status."""
+        """Persist confirmed subset on partial_success while strictly preserving unconfirmed courses."""
         now_utc = now_utc_iso(now_dt)
         with db.transaction(self._data_dir, immediate=True) as conn:
             status, sess_ver, conn_rev = self._read_guard_tuple(account_id, platform, conn=conn)
@@ -320,100 +500,77 @@ class AsyncSyncWorker:
             ):
                 return False, 0
 
-            existing_rows = conn.execute(
-                "SELECT * FROM platform_items WHERE account_id = ? AND platform = ?",
-                (account_id, platform),
-            ).fetchall()
-            existing_items: list[dict[str, Any]] = []
-            for r in existing_rows:
-                raw = json.loads(r["raw_json"]) if r["raw_json"] else {}
-                existing_items.append({
-                    **raw,
-                    "id": r["item_id"],
-                    "platform": r["platform"],
-                    "title": r["title"],
-                    "course": r["course"],
-                    "item_type": r["item_type"],
-                    "remote_status": r["remote_status"],
-                    "due_ts": r["due_ts"],
-                    "due_effective_ts": r["due_effective_ts"],
-                    "due_str": r["due_str"],
-                    "url": r["url"],
-                    "description": r["description"],
-                    "first_seen_at": r["first_seen_at"],
-                    "last_seen_at": r["last_seen_at"],
-                    "missing_streak": r["missing_streak"],
-                })
+            existing_items = self._load_existing_items(account_id, platform, conn)
+            confirmed_scopes = list(exc.confirmed_scopes or [])
+            unconfirmed_scopes = list(exc.unconfirmed_scopes or [])
+            item_counts: dict[str, int] = {
+                "total": len(existing_items),
+                "added": 0,
+                "retained": 0,
+                "preserved_unconfirmed": len(existing_items),
+            }
+            merged_count = len(existing_items)
 
-            local_states = self._load_local_states_map(account_id, platform, conn)
-            merged = merge_platform_items_with_retention(
-                existing_items,
-                incoming_items,
-                local_states,
-                now_dt,
-                retention_days=retention_days,
-            )
-
-            merged_ids = {str(it["id"]) for it in merged}
-            existing_ids = {str(it["id"]) for it in existing_items}
-            pruned_ids = existing_ids - merged_ids
-            for pid in pruned_ids:
-                conn.execute(
-                    "DELETE FROM platform_items WHERE account_id = ? AND platform = ? AND item_id = ?",
-                    (account_id, platform, pid),
+            # Only merge & update platform_items when at least one scope was confirmed;
+            # otherwise leave existing cached items strictly untouched.
+            if confirmed_scopes:
+                confirmed_ids = {str(s["id"]) for s in confirmed_scopes if isinstance(s, dict) and s.get("id")}
+                confirmed_names = {str(s["name"]) for s in confirmed_scopes if isinstance(s, dict) and s.get("name")}
+                unconfirmed_ids = {str(s["id"]) for s in unconfirmed_scopes if isinstance(s, dict) and s.get("id")}
+                unconfirmed_names = (
+                    {str(s["name"]) for s in unconfirmed_scopes if isinstance(s, dict) and s.get("name")}
+                    | {str(c) for c in (exc.failed_courses or []) if c}
                 )
+                confirmed_ids -= unconfirmed_ids
+                confirmed_names -= unconfirmed_names
 
-            for it in merged:
-                item_id = str(it["id"])
-                due_ts = it.get("due_ts") or it.get("due_date")
-                due_eff = it.get("due_effective_ts") or due_ts
-                conn.execute(
-                    """
-                    INSERT INTO platform_items
-                        (account_id, platform, item_id, title, course, item_type,
-                         remote_status, due_ts, due_effective_ts, due_str, url, description,
-                         first_seen_at, last_seen_at, missing_streak, raw_json)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(account_id, platform, item_id) DO UPDATE SET
-                        title = excluded.title,
-                        course = excluded.course,
-                        item_type = excluded.item_type,
-                        remote_status = excluded.remote_status,
-                        due_ts = excluded.due_ts,
-                        due_effective_ts = excluded.due_effective_ts,
-                        due_str = excluded.due_str,
-                        url = excluded.url,
-                        description = excluded.description,
-                        last_seen_at = excluded.last_seen_at,
-                        missing_streak = excluded.missing_streak,
-                        raw_json = excluded.raw_json
-                    """,
-                    (
-                        account_id,
-                        platform,
-                        item_id,
-                        str(it.get("title") or ""),
-                        str(it.get("course") or ""),
-                        str(it.get("item_type") or "assignment"),
-                        str(it.get("remote_status") or "unknown"),
-                        str(due_ts) if due_ts is not None else None,
-                        str(due_eff) if due_eff is not None else None,
-                        str(it.get("due_str")) if it.get("due_str") is not None else None,
-                        it.get("url") or None,
-                        it.get("description") or None,
-                        str(it.get("first_seen_at") or now_utc),
-                        str(it.get("last_seen_at") or now_utc),
-                        int(it.get("missing_streak") or 0),
-                        json.dumps(it, ensure_ascii=False, separators=(",", ":")),
-                    ),
+                def _is_unconfirmed(item: dict[str, Any]) -> bool:
+                    cid = item.get("course_id")
+                    cname = item.get("course")
+                    if cid and str(cid) in unconfirmed_ids:
+                        return True
+                    if cname and str(cname) in unconfirmed_names:
+                        return True
+                    if cid and str(cid) in confirmed_ids:
+                        return False
+                    if cname and str(cname) in confirmed_names:
+                        return False
+                    return True
+
+                local_states = self._load_local_states_map(account_id, platform, conn)
+                merged, report = merge_platform_items_with_retention(
+                    existing_items,
+                    list(exc.partial_items or []),
+                    local_states,
+                    now_dt,
+                    retention_days=retention_days,
+                    preserve_unseen=_is_unconfirmed,
+                    return_report=True,
                 )
+                self._replace_items_in_tx(conn, account_id, platform, existing_items, merged, now_utc)
+                item_counts = sync_credibility._normalize_item_counts(report.to_dict())
+                merged_count = len(merged)
 
             cur_status = conn.execute(
                 "SELECT * FROM platform_sync_status WHERE account_id = ? AND platform = ?",
                 (account_id, platform),
             ).fetchone()
-            connected_at = cur_status["connected_at"] if cur_status else now_utc
-            cal_eligible = int(cur_status["calendar_eligible"]) if cur_status else 0
+            extra = self._parse_extra_json(cur_status)
+            has_cache = bool(merged_count > 0 or (cur_status and cur_status["last_success_at"]) or confirmed_scopes)
+            dir_confirmed = exc.directory_confirmed
+            expected_count = None if dir_confirmed is False else exc.expected_scope_count
+            extra.update({
+                "sync_state": "partial_success",
+                "scope_kind": sync_credibility.PLATFORM_SCOPE_KINDS.get(platform, "course"),
+                "directory_confirmed": dir_confirmed,
+                "expected_scope_count": expected_count,
+                "confirmed_scopes": confirmed_scopes,
+                "unconfirmed_scopes": unconfirmed_scopes,
+                "failed_courses": list(exc.failed_courses or []),
+                "item_counts": item_counts,
+                "anomaly_code": exc.anomaly_code,
+                "anomaly_message": str(exc)[:240] if exc.anomaly_code else None,
+            })
             conn.execute(
                 """
                 INSERT OR REPLACE INTO platform_sync_status
@@ -421,19 +578,108 @@ class AsyncSyncWorker:
                      disconnected_at, last_attempt_at, last_success_at,
                      consecutive_failures, error_code, error_message, calendar_eligible,
                      fetched_at, extra_json)
-                VALUES (?, ?, 'connected', 'fresh', ?, NULL, ?, ?, 0, NULL, NULL, ?, ?, '{}')
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     account_id,
                     platform,
-                    connected_at or now_utc,
+                    cur_status["connection_state"] if cur_status else "connected",
+                    "partial" if has_cache else "unavailable",
+                    cur_status["connected_at"] if cur_status else now_utc,
+                    cur_status["disconnected_at"] if cur_status else None,
                     now_utc,
-                    now_utc,
-                    cal_eligible,
-                    time.time(),
+                    cur_status["last_success_at"] if cur_status else None,
+                    int(cur_status["consecutive_failures"]) + 1 if cur_status else 1,
+                    exc.code or "sync_incomplete",
+                    str(exc)[:240],
+                    int(cur_status["calendar_eligible"]) if cur_status else 0,
+                    cur_status["fetched_at"] if cur_status else None,
+                    json.dumps(extra, ensure_ascii=False, separators=(",", ":")),
                 ),
             )
-            return True, len(merged)
+            return True, merged_count
+
+    def _record_credibility_failure(
+        self,
+        account_id: str,
+        platform: str,
+        *,
+        sync_state: str,
+        error_code: str,
+        error_message: str,
+        expected_session_version: int | None = None,
+        expected_connection_revision: int | None = None,
+        anomaly_code: str | None = None,
+        anomaly_message: str | None = None,
+        directory_confirmed: bool | None = None,
+        connection_state_override: str | None = None,
+    ) -> bool:
+        """Record schema_anomaly / transient_failure / auth_expired while strictly protecting cache."""
+        now_utc = now_utc_iso()
+        with db.transaction(self._data_dir, immediate=True) as conn:
+            if expected_session_version is not None and expected_connection_revision is not None:
+                status, sess_ver, conn_rev = self._read_guard_tuple(account_id, platform, conn=conn)
+                if (
+                    status != "active"
+                    or sess_ver != expected_session_version
+                    or conn_rev != expected_connection_revision
+                ):
+                    return False
+
+            cur_status = conn.execute(
+                "SELECT * FROM platform_sync_status WHERE account_id = ? AND platform = ?",
+                (account_id, platform),
+            ).fetchone()
+            item_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM platform_items WHERE account_id = ? AND platform = ?",
+                (account_id, platform),
+            ).fetchone()
+            has_cache = bool(
+                (item_row and int(item_row["cnt"]) > 0)
+                or (cur_status and cur_status["last_success_at"])
+            )
+            extra = self._parse_extra_json(cur_status)
+            extra.update({
+                "sync_state": sync_state,
+                "scope_kind": sync_credibility.PLATFORM_SCOPE_KINDS.get(platform, "course"),
+                "anomaly_code": anomaly_code if sync_state == "schema_anomaly" else None,
+                "anomaly_message": anomaly_message[:240] if (sync_state == "schema_anomaly" and anomaly_message) else None,
+            })
+            if directory_confirmed is not None:
+                extra["directory_confirmed"] = directory_confirmed
+                if directory_confirmed is False:
+                    extra["expected_scope_count"] = None
+
+            conn_state = connection_state_override or (
+                cur_status["connection_state"] if cur_status else "connected"
+            )
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO platform_sync_status
+                    (account_id, platform, connection_state, data_state, connected_at,
+                     disconnected_at, last_attempt_at, last_success_at,
+                     consecutive_failures, error_code, error_message, calendar_eligible,
+                     fetched_at, extra_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    account_id,
+                    platform,
+                    conn_state,
+                    "cached" if has_cache else "unavailable",
+                    cur_status["connected_at"] if cur_status else now_utc,
+                    cur_status["disconnected_at"] if cur_status else None,
+                    now_utc,
+                    cur_status["last_success_at"] if cur_status else None,
+                    int(cur_status["consecutive_failures"]) + 1 if cur_status else 1,
+                    error_code,
+                    error_message[:240],
+                    int(cur_status["calendar_eligible"]) if cur_status else 0,
+                    cur_status["fetched_at"] if cur_status else None,
+                    json.dumps(extra, ensure_ascii=False, separators=(",", ":")),
+                ),
+            )
+            return True
 
     def _record_transient_failure(
         self,
@@ -443,16 +689,12 @@ class AsyncSyncWorker:
         error_code: str,
         error_message: str,
     ) -> None:
-        cur = self._platform_repo.get_sync_status(account_id, platform)
-        self._platform_repo.upsert_sync_status(
+        self._record_credibility_failure(
             account_id,
             platform,
-            {
-                "last_attempt_at": now_utc_iso(),
-                "consecutive_failures": int(cur.get("consecutive_failures") or 0) + 1,
-                "error_code": error_code,
-                "error_message": error_message,
-            },
+            sync_state="transient_failure",
+            error_code=error_code,
+            error_message=error_message,
         )
 
     # ------------------------------------------------------------------
@@ -535,6 +777,14 @@ class AsyncSyncWorker:
                         renew_fn=renew_fn,
                     )
                 except ReauthRequiredError as exc:
+                    self._record_credibility_failure(
+                        account_id,
+                        platform,
+                        sync_state="auth_expired",
+                        error_code=exc.code or "needs_reauth",
+                        error_message=str(exc),
+                        connection_state_override="needs_reauth",
+                    )
                     self._job_repo.complete(job_id, status="failed", error=exc.code, retry_delay=None)
                     self.stats.failed += 1
                     self.stats.reauth_transitions += 1
@@ -546,11 +796,72 @@ class AsyncSyncWorker:
                         error_code=exc.code,
                         error_message=str(exc),
                         duration_ms=(time.perf_counter() - started) * 1000.0,
+                        sync_state="auth_expired",
+                    )
+                except SchemaAnomalyError as exc:
+                    wrote = self._record_credibility_failure(
+                        account_id,
+                        platform,
+                        sync_state="schema_anomaly",
+                        error_code=exc.anomaly_code,
+                        error_message=str(exc),
+                        expected_session_version=expected_sess,
+                        expected_connection_revision=expected_rev,
+                        anomaly_code=exc.anomaly_code,
+                        anomaly_message=str(exc),
+                    )
+                    duration_ms = (time.perf_counter() - started) * 1000.0
+                    if not wrote:
+                        self._job_repo.complete(job_id, status="cancelled", error="writeback_guard_mismatch")
+                        self.stats.cancelled += 1
+                        self.stats.guard_aborts += 1
+                        return SyncJobResult(
+                            job_id,
+                            account_id,
+                            platform,
+                            "cancelled",
+                            error_code="writeback_guard_mismatch",
+                            duration_ms=duration_ms,
+                        )
+                    delay = min(
+                        DEFAULT_RETRY_MAX_SECONDS,
+                        self.retry_base_seconds * (2 ** max(0, int(job.get("attempts", 1)) - 1)),
+                    )
+                    self._job_repo.complete(job_id, status="failed", error=exc.anomaly_code, retry_delay=delay)
+                    self.stats.failed += 1
+                    return SyncJobResult(
+                        job_id,
+                        account_id,
+                        platform,
+                        "failed",
+                        error_code=exc.anomaly_code,
+                        error_message=str(exc),
+                        duration_ms=duration_ms,
+                        sync_state="schema_anomaly",
                     )
                 except IncompleteSyncError as exc:
-                    self._record_transient_failure(
-                        account_id, platform, error_code=exc.code, error_message=str(exc)
+                    wrote, partial_count = self._atomic_partial_writeback(
+                        account_id=account_id,
+                        platform=platform,
+                        exc=exc,
+                        expected_session_version=expected_sess,
+                        expected_connection_revision=expected_rev,
+                        retention_days=adapter.capabilities.retention_days,
+                        now_dt=now_dt,
                     )
+                    duration_ms = (time.perf_counter() - started) * 1000.0
+                    if not wrote:
+                        self._job_repo.complete(job_id, status="cancelled", error="writeback_guard_mismatch")
+                        self.stats.cancelled += 1
+                        self.stats.guard_aborts += 1
+                        return SyncJobResult(
+                            job_id,
+                            account_id,
+                            platform,
+                            "cancelled",
+                            error_code="writeback_guard_mismatch",
+                            duration_ms=duration_ms,
+                        )
                     delay = min(DEFAULT_RETRY_MAX_SECONDS, self.retry_base_seconds * (2 ** max(0, int(job.get("attempts", 1)) - 1)))
                     self._job_repo.complete(job_id, status="failed", error=exc.code, retry_delay=delay)
                     self.stats.failed += 1
@@ -559,13 +870,21 @@ class AsyncSyncWorker:
                         account_id,
                         platform,
                         "failed",
+                        item_count=partial_count,
                         error_code=exc.code,
                         error_message=str(exc),
-                        duration_ms=(time.perf_counter() - started) * 1000.0,
+                        duration_ms=duration_ms,
+                        sync_state="partial_success",
                     )
                 except UpstreamTransientError as exc:
-                    self._record_transient_failure(
-                        account_id, platform, error_code=exc.code, error_message=str(exc)
+                    self._record_credibility_failure(
+                        account_id,
+                        platform,
+                        sync_state="transient_failure",
+                        error_code=exc.code,
+                        error_message=str(exc),
+                        expected_session_version=expected_sess,
+                        expected_connection_revision=expected_rev,
                     )
                     delay = (
                         float(exc.retry_after)
@@ -582,6 +901,7 @@ class AsyncSyncWorker:
                         error_code=exc.code,
                         error_message=str(exc),
                         duration_ms=(time.perf_counter() - started) * 1000.0,
+                        sync_state="transient_failure",
                     )
                 except Exception as exc:
                     logger.warning(
@@ -589,11 +909,14 @@ class AsyncSyncWorker:
                         platform,
                         type(exc).__name__,
                     )
-                    self._record_transient_failure(
+                    self._record_credibility_failure(
                         account_id,
                         platform,
+                        sync_state="transient_failure",
                         error_code=type(exc).__name__,
                         error_message="同步失败，稍后重试",
+                        expected_session_version=expected_sess,
+                        expected_connection_revision=expected_rev,
                     )
                     delay = min(DEFAULT_RETRY_MAX_SECONDS, self.retry_base_seconds * (2 ** max(0, int(job.get("attempts", 1)) - 1)))
                     self._job_repo.complete(job_id, status="failed", error=type(exc).__name__, retry_delay=delay)
@@ -605,10 +928,11 @@ class AsyncSyncWorker:
                         "failed",
                         error_code=type(exc).__name__,
                         duration_ms=(time.perf_counter() - started) * 1000.0,
+                        sync_state="transient_failure",
                     )
 
                 # Atomic writeback with (account_id, session_version, connection_revision) guard
-                wrote, count = self._atomic_writeback(
+                wrote, count, completed_state = self._atomic_writeback(
                     account_id=account_id,
                     platform=platform,
                     incoming_items=incoming,
@@ -642,6 +966,7 @@ class AsyncSyncWorker:
                     "succeeded",
                     item_count=count,
                     duration_ms=duration_ms,
+                    sync_state=completed_state,
                 )
             finally:
                 self.stats.in_flight -= 1

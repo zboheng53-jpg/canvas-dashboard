@@ -907,8 +907,8 @@ def _is_already_migrated(db_path: Path) -> bool:
         if not row:
             return False
         mig = conn.execute(
-            "SELECT 1 FROM schema_migrations WHERE name IN (?, ?)",
-            (MIGRATION_NAME_SCHEMA, MIGRATION_NAME_JSON_IMPORT),
+            "SELECT 1 FROM schema_migrations WHERE name = ?",
+            (MIGRATION_NAME_JSON_IMPORT,),
         ).fetchone()
         return mig is not None
     except sqlite3.Error:
@@ -1097,6 +1097,8 @@ def _migrate_single_user(
         expected_type=(dict, list),
     )
     project_list = projects_raw if isinstance(projects_raw, list) else (projects_raw.get("projects") or [])
+    if any(isinstance(project, dict) and (project.get("tasks") or project.get("goals")) for project in project_list):
+        raise MigrationVerificationError("嵌套项目步骤须先在隔离副本完成主线格式升级，再导入 SQLite")
     valid_track_ids: set[int] = set()
     for idx, proj in enumerate(project_list):
         if not isinstance(proj, dict) or proj.get("deleted_at"):
@@ -1461,6 +1463,7 @@ def _migrate_single_user(
         if state_path.exists():
             raw_state = _read_json_strict(state_path, {}, expected_type=dict)
             completed_set = {str(x) for x in (raw_state.get("completed") or [])}
+            reopened_set = {str(x) for x in (raw_state.get("reopened") or [])}
             hidden_set = {str(x) for x in (raw_state.get("hidden") or [])}
             highlighted_set = {str(x) for x in (raw_state.get("highlighted") or [])}
             deleted_set = {str(x) for x in (raw_state.get("deleted") or [])}
@@ -1474,6 +1477,7 @@ def _migrate_single_user(
 
             all_state_ids: set[str] = (
                 completed_set
+                | reopened_set
                 | hidden_set
                 | highlighted_set
                 | deleted_set
@@ -1490,7 +1494,7 @@ def _migrate_single_user(
                 tr = tracking_map.get(item_id) if isinstance(tracking_map.get(item_id), dict) else {}
                 t_state = tr.get("tracking_state") if tr.get("tracking_state") in ("active", "snoozed", "someday") else "active"
                 snap = completed_items_map.get(item_id)
-                local_comp = "completed" if item_id in completed_set else "none"
+                local_comp = "completed" if item_id in completed_set else ("reopened" if item_id in reopened_set else "none")
                 conn.execute(
                     """
                     INSERT INTO platform_item_states
@@ -1661,6 +1665,9 @@ def _migrate_single_user(
             )
             expected["ledger_events"] += 1
 
+        embedded_snapshots = ledger_raw.get("snapshots")
+        snapshots = dict(embedded_snapshots) if isinstance(embedded_snapshots, dict) else {}
+        snapshots.update(_read_json_strict(user_dir / "agent_snapshots.json", {}, expected_type=dict))
         conn.execute(
             """
             INSERT OR REPLACE INTO ledger_meta
@@ -1675,7 +1682,7 @@ def _migrate_single_user(
                 _safe_int(ledger_raw.get("preferences_version"), 0),
                 _json_dumps(ledger_raw.get("health") if isinstance(ledger_raw.get("health"), dict) else {}),
                 _json_dumps(ledger_raw.get("stamps") if isinstance(ledger_raw.get("stamps"), dict) else {}),
-                _json_dumps(ledger_raw.get("snapshots") if isinstance(ledger_raw.get("snapshots"), dict) else {}),
+                _json_dumps(snapshots),
                 now_utc,
             ),
         )
@@ -1717,6 +1724,19 @@ def migrate_json_to_sqlite(
                 archive_marker_path=marker if marker.exists() else None,
                 elapsed_ms=(time.perf_counter() - t0) * 1000.0,
             )
+
+        if db_path.exists():
+            existing = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)
+            try:
+                tables = existing.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('schema_migrations', 'sqlite_sequence')"
+                ).fetchall()
+                for (table,) in tables:
+                    quoted = '"' + table.replace('"', '""') + '"'
+                    if existing.execute(f"SELECT 1 FROM {quoted} LIMIT 1").fetchone():
+                        raise MigrationVerificationError("SQLite 已存在业务数据，导入不会覆盖该数据库")
+            finally:
+                existing.close()
 
         # Ensure no stale connections hold handles to target/migrating files
         close_all_connections(base_dir)
@@ -1831,10 +1851,11 @@ def migrate_json_to_sqlite(
                     now_utc,
                 )
 
-            conn.execute(
-                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
-                (2, MIGRATION_NAME_JSON_IMPORT, now_utc),
-            )
+            if has_any_legacy:
+                conn.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+                    (2, MIGRATION_NAME_JSON_IMPORT, now_utc),
+                )
             conn.execute("COMMIT")
 
             # Verification Gate 1: 9 entity category counts

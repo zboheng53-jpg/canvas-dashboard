@@ -130,7 +130,7 @@ def _inspect_legacy_json_counts(data_dir: Path) -> tuple[bool, dict[str, int]]:
             if state_path.exists():
                 raw_state = db._read_json_strict(state_path, {}, expected_type=dict)
                 all_state_ids: set[str] = set()
-                for list_key in ("completed", "hidden", "highlighted", "deleted", "expired_deleted", "completed_archived"):
+                for list_key in ("completed", "reopened", "hidden", "highlighted", "deleted", "expired_deleted", "completed_archived"):
                     all_state_ids.update(str(x) for x in (raw_state.get(list_key) or []))
                 for map_key in ("completed_at", "notes", "overrides", "completed_items", "tracking"):
                     mapping = raw_state.get(map_key)

@@ -6,6 +6,7 @@ Login flow:
   3. POST /api/auth/userNoLogin -> token in response body and haoke-token cookie
   4. Use token as Authorization: Bearer for subsequent API calls
 """
+from collections.abc import Mapping
 import json
 import logging
 import auth
@@ -22,9 +23,13 @@ from cryptography.fernet import Fernet
 
 import settings
 import platform_sync
-from platform_state import PlatformStateStore, filter_retention_candidates, state_to_retention_map
+import sync_credibility
+from credential_vault import SchemaAnomalyError
+from platform_state import PlatformStateStore, state_to_retention_map
 from platforms.base import merge_platform_items_with_retention
 from storage import load_or_create_bytes, locked_json_update, read_json_file, write_json_file
+from sync_credibility import SyncOutcome, SyncScope
+from time_semantics import now_shanghai
 from user_paths import user_dir, DATA_DIR
 
 logger = logging.getLogger(__name__)
@@ -55,12 +60,16 @@ TASK_TYPE_TO_ITEM_TYPE = {
 }
 
 RETENTION_DAYS = 30
+HAOKE_PAGE_SIZE = 200
+HAOKE_MAX_PAGES = 10
 KEY_FILE = DATA_DIR / ".encryption_key"
 
 # In-memory token cache, keyed by username
 _token_cache: dict[str, dict] = {}
 HAOKE_CACHE_TTL_SECONDS = 30 * 60
 _refresh_lock = threading.Lock()
+_scan_meta_local = threading.local()
+_pending_bg_local = threading.local()
 _AUTH_ERROR_CODES = {401, 403, 10001, 10002, 20001, 20002, 40001, "401", "403", "10001", "10002"}
 _AUTH_ERROR_KEYWORDS = ("token", "登录", "过期", "失效", "未授权", "unauthorized", "expired", "认证失败")
 
@@ -71,6 +80,105 @@ class HaokeAuthError(Exception):
 
 class HaokeApiError(Exception):
     """Raised when Haoke API returns a non-auth error or fails over network."""
+
+
+class _HaokeCourseSchemaError(SchemaAnomalyError):
+    """Per-course structural schema error (escalates to full schema_anomaly if no course succeeds)."""
+
+
+class _IncompleteCourses(HaokeApiError):
+    def __init__(
+        self,
+        items,
+        verified_ids,
+        verified_names,
+        failed_courses,
+        *,
+        expected_scope_count: int | None = None,
+        confirmed_scopes: list[dict] | None = None,
+        unconfirmed_scopes: list[dict] | None = None,
+    ):
+        super().__init__("好课部分课程同步失败")
+        self.items = items
+        self.verified_ids = verified_ids
+        self.verified_names = verified_names
+        self.failed_courses = failed_courses
+        self.expected_scope_count = expected_scope_count
+        self.confirmed_scopes = list(confirmed_scopes or [])
+        self.unconfirmed_scopes = list(unconfirmed_scopes or [])
+
+    def preserve_unseen(self, item):
+        if item.get("course_id"):
+            return item["course_id"] not in self.verified_ids
+        return item.get("course") not in self.verified_names
+
+
+def _parse_json_response(response, *, context: str) -> dict:
+    """Validate an HTTP 200 response as JSON via sync_credibility, raising SchemaAnomalyError on anomalies."""
+    raw_text = getattr(response, "text", None)
+    raw_content = getattr(response, "content", None)
+    raw_headers = getattr(response, "headers", None)
+    content_type = raw_headers.get("Content-Type") if isinstance(raw_headers, Mapping) else None
+    body = (
+        raw_text
+        if isinstance(raw_text, (str, bytes))
+        else (raw_content if isinstance(raw_content, (str, bytes)) else None)
+    )
+    if body is not None:
+        anomaly = sync_credibility.classify_http_200_anomaly(
+            body,
+            expected_kind="json",
+            content_type=content_type,
+        )
+        if anomaly is not None:
+            raise SchemaAnomalyError(
+                anomaly.message,
+                code=anomaly.anomaly_code,
+                anomaly_code=anomaly.anomaly_code,
+                detail=f"{context}: {anomaly.detail or anomaly.anomaly_code}",
+            )
+        decoded = body.decode("utf-8", errors="replace") if isinstance(body, bytes) else body
+        data = json.loads(decoded.lstrip("\ufeff"))
+    else:
+        try:
+            data = response.json()
+        except Exception as exc:
+            raise SchemaAnomalyError(
+                "好课接口返回非 JSON 响应，已保留上次数据",
+                code="invalid_json_payload",
+                anomaly_code="invalid_json_payload",
+                detail=f"{context}: {exc}",
+            ) from exc
+    if not isinstance(data, dict):
+        raise SchemaAnomalyError(
+            "好课接口数据结构异常，已保留上次数据",
+            code="unexpected_json_root",
+            anomaly_code="unexpected_json_root",
+            detail=f"{context}: root is {type(data).__name__}",
+        )
+    return data
+
+
+def _safe_int(*values) -> int | None:
+    for val in values:
+        if val is None or isinstance(val, bool):
+            continue
+        try:
+            num = int(val)
+            if num >= 0:
+                return num
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _truthy_flag(*values) -> bool:
+    for val in values:
+        if isinstance(val, bool) and val:
+            return True
+        if isinstance(val, str) and val.strip().lower() in ("true", "1", "yes"):
+            return True
+    return False
 
 
 def _is_auth_error(code=None, message: str = "", http_status: int | None = None) -> bool:
@@ -134,8 +242,7 @@ def save_credentials(username: str, haoke_username: str, password: str):
         return config
     with auth.account_operation(username):
         locked_json_update(config_file, {}, update)
-    # Invalidate token cache
-    _token_cache.pop(username, None)
+        _token_cache.pop(username, None)
 
 
 def clear_credentials(username: str):
@@ -148,7 +255,7 @@ def clear_credentials(username: str):
         return config
     with auth.account_operation(username):
         locked_json_update(config_file, {}, update)
-    _token_cache.pop(username, None)
+        _token_cache.pop(username, None)
 
 
 def _get_credentials(username: str):
@@ -175,76 +282,70 @@ def _connection_revision(username):
 
 
 def _login(haoke_username: str, password: str) -> str | None:
-    """Login to haoke platform and return token."""
-    session = requests.Session()
-    session.headers.update({
-        "__tenant__": "tongji",
-        "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-    })
-
-    # Step 1: Get AES key from server
-    logger.info("Requesting AES key from haoke...")
-    rid = str(uuid.uuid4())
+    """Return a token, or None for rejected credentials. Raise on temporary/schema failure."""
     try:
-        r = session.post(
-            f"{BASE_URL}/api/auth/getRsaKey",
-            json={"encType": "aes", "requestId": rid},
-            timeout=15,
-        )
-        rsa_data = r.json()
-        if rsa_data.get("code") != 200:
-            logger.error(f"getRsaKey failed: {rsa_data.get('message')}")
-            return None
-        key_id = rsa_data["data"]["keyId"]
-        aes_key_b64 = rsa_data["data"]["key"]
-    except Exception as e:
-        logger.error(f"getRsaKey error: {e}")
-        return None
-
-    # Step 2: Encrypt password with server AES key
-    encrypted_pwd = _encrypt_password_aes(password, aes_key_b64)
-
-    # Step 3: Login
-    logger.info("Logging in to haoke...")
-    rid = str(uuid.uuid4())
-    try:
-        r = session.post(
-            f"{BASE_URL}/api/auth/userNoLogin",
-            json={
-                "autoLogin": False,
-                "tenantId": TENANT_ID,
-                "userNo": haoke_username,
-                "userPassword": encrypted_pwd,
-                "keyId": key_id,
-                "deviceType": "pc",
-                "encType": "aes",
-                "requestId": rid,
-            },
-            timeout=15,
-        )
-        login_data = r.json()
-        if login_data.get("code") != 200:
-            msg = login_data.get("message", "登录失败")
-            logger.error(f"Login failed: {msg}")
-            return None
-
-        # Extract token from response
-        token = login_data.get("data", {}).get("token")
-        if not token:
-            # Try from cookie
-            token = session.cookies.get("haoke-token")
-
-        if token:
-            logger.info("Login successful, token obtained")
+        with requests.Session() as session:
+            session.headers.update({
+                "__tenant__": "tongji",
+                "Content-Type": "application/json",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            })
+            response = session.post(
+                f"{BASE_URL}/api/auth/getRsaKey",
+                json={"encType": "aes", "requestId": str(uuid.uuid4())}, timeout=15,
+            )
+            if response.status_code != 200:
+                raise HaokeApiError(f"好课登录服务暂不可用 (HTTP {response.status_code})")
+            key = _parse_json_response(response, context="getRsaKey")
+            if key.get("code") != 200:
+                raise HaokeApiError("好课登录密钥获取失败")
+            key_data = key.get("data")
+            if not isinstance(key_data, dict) or not key_data.get("key") or not key_data.get("keyId"):
+                raise SchemaAnomalyError(
+                    "好课登录密钥响应结构异常，已保留上次数据",
+                    code="schema_missing_login_key",
+                    anomaly_code="schema_missing_login_key",
+                )
+            encrypted = _encrypt_password_aes(password, key_data["key"])
+            response = session.post(
+                f"{BASE_URL}/api/auth/userNoLogin",
+                json={
+                    "autoLogin": False,
+                    "tenantId": TENANT_ID,
+                    "userNo": haoke_username,
+                    "userPassword": encrypted,
+                    "keyId": key_data["keyId"],
+                    "deviceType": "pc",
+                    "encType": "aes",
+                    "requestId": str(uuid.uuid4()),
+                },
+                timeout=15,
+            )
+            if response.status_code in (401, 403):
+                return None
+            if response.status_code != 200:
+                raise HaokeApiError(f"好课登录服务暂不可用 (HTTP {response.status_code})")
+            result = _parse_json_response(response, context="userNoLogin")
+            if result.get("code") != 200:
+                message = str(result.get("message") or "")
+                if _is_auth_error(code=result.get("code")) or any(
+                    word in message for word in ("密码", "账号不存在", "用户不存在", "用户名")
+                ):
+                    return None
+                raise HaokeApiError("好课登录服务返回异常")
+            data_obj = result.get("data")
+            token = (data_obj.get("token") if isinstance(data_obj, dict) else None) or session.cookies.get("haoke-token")
+            if not token:
+                raise SchemaAnomalyError(
+                    "好课登录响应缺少会话字段，已保留上次数据",
+                    code="schema_missing_token",
+                    anomaly_code="schema_missing_token",
+                )
             return token
-        else:
-            logger.error("Login succeeded but no token found")
-            return None
-
-    except Exception as e:
-        logger.error(f"Login error: {e}")
-        return None
+    except (SchemaAnomalyError, HaokeApiError):
+        raise
+    except (requests.RequestException, TypeError, AttributeError, ValueError, KeyError) as exc:
+        raise HaokeApiError("好课登录服务返回异常") from exc
 
 
 def _get_token(username: str) -> str | None:
@@ -265,9 +366,10 @@ def _get_token(username: str) -> str | None:
 
     token = _login(haoke_username, password)
     if token:
-        with auth.account_operation(username):
-            if auth.session_identity(username) == identity and _connection_revision(username) == revision:
-                _token_cache[username] = {"token": token, "expires_at": datetime.now(CST) + timedelta(hours=2), 'identity': identity, 'revision': revision}
+        with auth.account_write(username):
+            if auth.session_identity(username) != identity or _connection_revision(username) != revision:
+                raise auth.AccountIdentityChanged("好课连接已变更")
+            _token_cache[username] = {"token": token, "expires_at": datetime.now(CST) + timedelta(hours=2), 'identity': identity, 'revision': revision}
         return token
 
     return None
@@ -283,7 +385,9 @@ def _merge_retained_items(
     local_states: dict | None = None,
     now: datetime | None = None,
     retention_days: int = RETENTION_DAYS,
-) -> list[dict]:
+    preserve_unseen=None,
+    return_report: bool = False,
+):
     """Retain previously cached unfinished items within retention_days via shared helper."""
     original_ids = {}
     for group in (old_items or (), fresh_items or ()):
@@ -291,12 +395,14 @@ def _merge_retained_items(
             if isinstance(item, dict) and item.get("id") is not None:
                 original_ids[str(item["id"])] = item["id"]
 
-    merged = merge_platform_items_with_retention(
-        filter_retention_candidates(old_items, fresh_items),
+    merged, report = merge_platform_items_with_retention(
+        old_items,
         fresh_items or [],
         local_states,
-        now,
+        now if now is not None else now_shanghai(),
         retention_days=retention_days,
+        preserve_unseen=preserve_unseen,
+        return_report=True,
     )
     for item in merged:
         raw_id = item.get("id")
@@ -304,65 +410,421 @@ def _merge_retained_items(
             item["id"] = original_ids[raw_id]
 
     merged.sort(key=lambda x: (0 if x.get("due_ts") else 1, x.get("due_ts") or ""))
+    if return_report:
+        return merged, report
     return merged
 
 
-def fetch_haoke_todos(username: str, publish=True) -> dict:
+def _resolve_haoke_attempt(attempt_seq: int | None, attempt_started_at: str | None) -> tuple[int, str]:
+    import http_sync
+
+    if attempt_seq is not None:
+        if attempt_started_at is not None:
+            return int(attempt_seq), attempt_started_at
+        _, fallback_started = platform_sync.begin_sync_attempt()
+        return int(attempt_seq), fallback_started
+    active = http_sync.current_sync_attempt()
+    if active is not None:
+        return int(active[0]), active[1]
+    return platform_sync.begin_sync_attempt()
+
+
+def _scopes_from_items(items: list[dict]) -> list[dict]:
+    seen: dict[str, dict] = {}
+    for item in items or ():
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("course_id") or item.get("course") or "").strip()
+        cname = str(item.get("course") or cid).strip()
+        if cid and cid not in seen:
+            seen[cid] = SyncScope(id=cid, name=cname or cid, status="confirmed").to_dict()
+    return list(seen.values())
+
+
+def fetch_haoke_todos(
+    username: str,
+    publish: bool = True,
+    *,
+    attempt_seq: int | None = None,
+    attempt_started_at: str | None = None,
+) -> dict:
     """Fetch todo items from haoke platform.
 
-    Returns: {ok, data, cached, need_setup, error}
+    Returns: {ok, data, cached, need_setup, error, ...}
     """
+    import http_sync
+
+    if not publish:
+        _pending_bg_local.value = None
+
     if not has_credentials(username):
         return {"ok": False, "error": "请先设置好课平台账号密码", "data": [], "need_setup": True}
 
-    token = _get_token(username)
-    if not token:
-        return {
-            "ok": False,
-            "error": "好课平台登录失败，请检查账号密码",
-            "data": [],
-            "code": "needs_reauth",
-            "needs_reauth": True,
-        }
+    u_dir = user_dir(username)
+    cache_file = u_dir / "haoke_cache.json"
+    initial_identity = http_sync.get_account_identity(username)
+    initial_revision = _connection_revision(username)
+    seq, started_at = _resolve_haoke_attempt(attempt_seq, attempt_started_at)
+    auth_ident = auth.session_identity(username)
+    expected_identity = initial_identity if (initial_identity is not None and initial_identity == auth_ident) else None
 
-    cache_file = user_dir(username) / "haoke_cache.json"
-    old_items = read_json_file(cache_file, []) if cache_file.exists() else []
+    def _revision_check() -> bool:
+        if initial_identity is not None and http_sync.get_account_identity(username) != initial_identity:
+            return False
+        return has_credentials(username) and _connection_revision(username) == initial_revision
+
+    def _finalize(outcome: SyncOutcome, write_cache_fn=None) -> dict | None:
+        if publish:
+            return platform_sync.commit_sync_writeback(
+                username,
+                "haoke",
+                attempt_seq=seq,
+                attempt_started_at=started_at,
+                outcome=outcome,
+                write_cache_fn=write_cache_fn,
+                expected_identity=expected_identity,
+                revision_check=_revision_check,
+                base_dir=u_dir,
+            )
+        _pending_bg_local.value = (outcome, write_cache_fn)
+        return None
 
     try:
+        token = _get_token(username)
+    except SchemaAnomalyError as exc:
+        err_msg = str(exc) or "好课登录接口返回结构异常，已保留上次数据"
+        outcome = SyncOutcome(
+            platform="haoke",
+            sync_state="schema_anomaly",
+            has_cache=cache_file.exists(),
+            scope_kind="course",
+            directory_confirmed=False,
+            expected_scope_count=None,
+            error_code=exc.anomaly_code,
+            error_message=err_msg,
+            anomaly_code=exc.anomaly_code,
+            anomaly_message=err_msg,
+        )
+        _finalize(outcome)
+        fallback = _fallback_cache(username)
+        fallback.update(
+            code=exc.anomaly_code,
+            sync_state="schema_anomaly",
+            schema_anomaly=True,
+            error=err_msg,
+        )
+        return fallback
+    except HaokeApiError:
+        err_msg = "好课登录服务暂不可用，已保留上次数据"
+        outcome = SyncOutcome(
+            platform="haoke",
+            sync_state="transient_failure",
+            has_cache=cache_file.exists(),
+            scope_kind="course",
+            directory_confirmed=False,
+            expected_scope_count=None,
+            error_code="upstream_unavailable",
+            error_message=err_msg,
+        )
+        _finalize(outcome)
+        return _fallback_cache(username)
+
+    if not token:
+        err_msg = "好课平台登录失败，请检查账号密码"
+        outcome = SyncOutcome(
+            platform="haoke",
+            sync_state="auth_expired",
+            has_cache=cache_file.exists(),
+            scope_kind="course",
+            directory_confirmed=False,
+            expected_scope_count=None,
+            error_code="needs_reauth",
+            error_message=err_msg,
+            needs_reauth=True,
+        )
+        _finalize(outcome)
+        fallback = _fallback_cache(username)
+        fallback.update(
+            ok=False,
+            code="needs_reauth",
+            needs_reauth=True,
+            sync_state="auth_expired",
+            error=err_msg,
+        )
+        return fallback
+
+    old_items = read_json_file(cache_file, []) if cache_file.exists() else []
+    if not isinstance(old_items, list):
+        old_items = []
+
+    try:
+        _scan_meta_local.value = None
         try:
             items = _fetch_all_todos(token)
         except HaokeAuthError:
             logger.info("Haoke token rejected, retrying once after re-login")
-            _token_cache.pop(username, None)
+            with auth.account_write(username):
+                if _token_cache.get(username, {}).get("token") == token:
+                    _token_cache.pop(username, None)
             new_token = _get_token(username)
             if not new_token:
+                err_msg = "好课登录态已失效，自动重登失败，请重新配置账号密码"
+                outcome = SyncOutcome(
+                    platform="haoke",
+                    sync_state="auth_expired",
+                    has_cache=cache_file.exists(),
+                    scope_kind="course",
+                    directory_confirmed=False,
+                    expected_scope_count=None,
+                    error_code="needs_reauth",
+                    error_message=err_msg,
+                    needs_reauth=True,
+                )
+                _finalize(outcome)
                 fallback = _fallback_cache(username)
                 fallback.update(
                     code="needs_reauth",
                     needs_reauth=True,
-                    error="好课登录态已失效，自动重登失败，请重新配置账号密码",
+                    sync_state="auth_expired",
+                    error=err_msg,
                 )
                 return fallback
+            _scan_meta_local.value = None
             items = _fetch_all_todos(new_token)
 
-        local_states = state_to_retention_map(load_state(username))
-        merged = _merge_retained_items(items, old_items, local_states=local_states)
-        # Cache on success
-        if publish:
+        scan_meta = getattr(_scan_meta_local, "value", None)
+        if isinstance(scan_meta, dict) and _fetch_all_todos is _ORIG_FETCH_ALL_TODOS:
+            confirmed_scopes = list(scan_meta.get("confirmed_scopes") or [])
+            expected_scope_count = scan_meta.get("expected_scope_count")
+            directory_confirmed = bool(scan_meta.get("directory_confirmed", True))
+        else:
+            confirmed_scopes = _scopes_from_items(items)
+            expected_scope_count = len(confirmed_scopes)
+            directory_confirmed = True
+
+        sync_state = "complete_success" if items else "complete_empty"
+        outcome = SyncOutcome(
+            platform="haoke",
+            sync_state=sync_state,
+            has_cache=True,
+            scope_kind="course",
+            directory_confirmed=directory_confirmed,
+            expected_scope_count=expected_scope_count,
+            confirmed_scopes=confirmed_scopes,
+        )
+        merged_holder: dict = {}
+
+        def _write_complete_cache():
+            cur_old = read_json_file(cache_file, []) if cache_file.exists() else []
+            if not isinstance(cur_old, list):
+                cur_old = []
+            local_states = state_to_retention_map(load_state(username))
+            merged, report = _merge_retained_items(
+                items, cur_old, local_states=local_states, return_report=True,
+            )
             write_json_file(cache_file, merged)
-        return {"ok": True, "data": merged, "cached": False}
+            outcome.item_counts = report.to_dict()
+            merged_holder["merged"] = merged
+            return merged
+
+        if publish:
+            commit_res = _finalize(outcome, write_cache_fn=_write_complete_cache)
+            if not commit_res["committed"]:
+                return {
+                    "ok": False,
+                    "committed": False,
+                    "reason": commit_res["reason"],
+                    "data": [],
+                    "cached": True,
+                }
+            return {
+                "ok": True,
+                "data": merged_holder["merged"],
+                "cached": False,
+                "sync_state": outcome.sync_state,
+            }
+
+        local_states = state_to_retention_map(load_state(username))
+        preview_merged, preview_report = _merge_retained_items(
+            items, old_items, local_states=local_states, return_report=True,
+        )
+        outcome.item_counts = preview_report.to_dict()
+        _finalize(outcome, write_cache_fn=_write_complete_cache)
+        return {
+            "ok": True,
+            "data": preview_merged,
+            "cached": False,
+            "sync_state": outcome.sync_state,
+        }
+
+    except _IncompleteCourses as exc:
+        failed_names = [str(c) for c in (exc.failed_courses or []) if c]
+        err_msg = (
+            f"好课部分课程同步失败（{'、'.join(failed_names[:5])}），已保留上次数据"
+            if failed_names
+            else "好课部分课程同步失败，已保留上次数据"
+        )
+        if not exc.verified_ids:
+            outcome = SyncOutcome(
+                platform="haoke",
+                sync_state="transient_failure",
+                has_cache=cache_file.exists(),
+                scope_kind="course",
+                directory_confirmed=True,
+                expected_scope_count=exc.expected_scope_count,
+                confirmed_scopes=[],
+                unconfirmed_scopes=exc.unconfirmed_scopes or failed_names,
+                error_code="sync_incomplete",
+                error_message=err_msg,
+            )
+            _finalize(outcome)
+            return _fallback_cache(username) | {
+                "sync_complete": False,
+                "failed_courses": failed_names,
+                "sync_state": "transient_failure",
+                "error": err_msg,
+            }
+
+        outcome = SyncOutcome(
+            platform="haoke",
+            sync_state="partial_success",
+            has_cache=True,
+            scope_kind="course",
+            directory_confirmed=True,
+            expected_scope_count=exc.expected_scope_count,
+            confirmed_scopes=exc.confirmed_scopes,
+            unconfirmed_scopes=exc.unconfirmed_scopes or failed_names,
+            error_code="sync_incomplete",
+            error_message=err_msg,
+        )
+        merged_holder = {}
+        partial_items = list(exc.items)
+        preserve_fn = exc.preserve_unseen
+
+        def _write_partial_cache():
+            cur_old = read_json_file(cache_file, []) if cache_file.exists() else []
+            if not isinstance(cur_old, list):
+                cur_old = []
+            merged, report = _merge_retained_items(
+                partial_items,
+                cur_old,
+                local_states=state_to_retention_map(load_state(username)),
+                preserve_unseen=preserve_fn,
+                return_report=True,
+            )
+            write_json_file(cache_file, merged)
+            outcome.item_counts = report.to_dict()
+            merged_holder["merged"] = merged
+            return merged
+
+        if publish:
+            commit_res = _finalize(outcome, write_cache_fn=_write_partial_cache)
+            if not commit_res["committed"]:
+                return {
+                    "ok": False,
+                    "committed": False,
+                    "reason": commit_res["reason"],
+                    "data": [],
+                    "cached": True,
+                }
+            return {
+                "ok": True,
+                "data": merged_holder["merged"],
+                "cached": False,
+                "sync_complete": False,
+                "partial": True,
+                "failed_courses": failed_names,
+                "sync_state": "partial_success",
+                "error": err_msg,
+            }
+
+        preview_merged, preview_report = _merge_retained_items(
+            exc.items,
+            old_items,
+            local_states=state_to_retention_map(load_state(username)),
+            preserve_unseen=exc.preserve_unseen,
+            return_report=True,
+        )
+        outcome.item_counts = preview_report.to_dict()
+        _finalize(outcome, write_cache_fn=_write_partial_cache)
+        return {
+            "ok": True,
+            "data": preview_merged,
+            "cached": False,
+            "sync_complete": False,
+            "partial": True,
+            "failed_courses": failed_names,
+            "sync_state": "partial_success",
+            "error": err_msg,
+        }
+    except SchemaAnomalyError as exc:
+        logger.warning("Haoke schema anomaly (%s)", exc.anomaly_code)
+        err_msg = str(exc) or "好课数据结构异常，已保留上次数据"
+        outcome = SyncOutcome(
+            platform="haoke",
+            sync_state="schema_anomaly",
+            has_cache=cache_file.exists(),
+            scope_kind="course",
+            directory_confirmed=False,
+            expected_scope_count=None,
+            error_code=exc.anomaly_code,
+            error_message=err_msg,
+            anomaly_code=exc.anomaly_code,
+            anomaly_message=err_msg,
+        )
+        _finalize(outcome)
+        fallback = _fallback_cache(username)
+        fallback.update(
+            code=exc.anomaly_code,
+            sync_state="schema_anomaly",
+            schema_anomaly=True,
+            error=err_msg,
+        )
+        return fallback
     except HaokeAuthError:
         logger.warning("Haoke auth failed after retry")
+        err_msg = "好课登录态已失效，请重新配置账号密码"
+        outcome = SyncOutcome(
+            platform="haoke",
+            sync_state="auth_expired",
+            has_cache=cache_file.exists(),
+            scope_kind="course",
+            directory_confirmed=False,
+            expected_scope_count=None,
+            error_code="needs_reauth",
+            error_message=err_msg,
+            needs_reauth=True,
+        )
+        _finalize(outcome)
         fallback = _fallback_cache(username)
         fallback.update(
             code="needs_reauth",
             needs_reauth=True,
-            error="好课登录态已失效，请重新配置账号密码",
+            sync_state="auth_expired",
+            error=err_msg,
         )
         return fallback
-    except Exception as e:
-        logger.warning("Haoke todo fetch failed (%s)", type(e).__name__)
+    except auth.AccountIdentityChanged:
+        raise
+    except Exception as exc:
+        logger.warning("Haoke todo fetch failed (%s)", type(exc).__name__)
+        err_msg = "好课刷新失败，已保留上次数据"
+        err_code = "upstream_timeout" if isinstance(exc, requests.Timeout) else "sync_failed"
+        outcome = SyncOutcome(
+            platform="haoke",
+            sync_state="transient_failure",
+            has_cache=cache_file.exists(),
+            scope_kind="course",
+            directory_confirmed=False,
+            expected_scope_count=None,
+            error_code=err_code,
+            error_message=err_msg,
+        )
+        _finalize(outcome)
         return _fallback_cache(username)
+
+
+_ORIG_FETCH_HAOKE_TODOS = fetch_haoke_todos
 
 
 def _fetch_my_courses(token: str, session: requests.Session | None = None) -> list[dict]:
@@ -402,145 +864,293 @@ def _fetch_my_courses(token: str, session: requests.Session | None = None) -> li
     if http_status and http_status >= 400:
         raise HaokeApiError(f"listMyClass HTTP error: {http_status}")
 
-    try:
-        data = r.json()
-    except Exception as e:
-        raise HaokeApiError(f"listMyClass invalid JSON: {e}") from e
-
-    if not isinstance(data, dict):
-        raise HaokeApiError("listMyClass returned non-dict response")
+    data = _parse_json_response(r, context="listMyClass")
 
     code = data.get("code")
     msg = data.get("message") or data.get("msg") or ""
     if code == 200:
         payload = data.get("data")
         if not isinstance(payload, dict) or not isinstance(payload.get("teachClassResponseList"), list):
-            raise HaokeApiError("listMyClass missing teachClassResponseList")
+            raise SchemaAnomalyError(
+                "好课课程列表结构异常，已保留上次数据",
+                code="schema_missing_teach_class_list",
+                anomaly_code="schema_missing_teach_class_list",
+            )
         courses = payload["teachClassResponseList"]
-        logger.info(f"Fetched {len(courses)} courses from haoke")
+        if courses:
+            anomaly = sync_credibility.validate_non_empty_records_schema(
+                courses,
+                [("classId", "instanceId")],
+                entity_name="courses",
+            )
+            if anomaly is not None:
+                raise SchemaAnomalyError(
+                    anomaly.message,
+                    code=anomaly.anomaly_code,
+                    anomaly_code=anomaly.anomaly_code,
+                    detail=anomaly.detail,
+                )
+        logger.info("Fetched %s courses from haoke", len(courses))
         return courses
 
     if _is_auth_error(code=code, message=msg, http_status=http_status):
         raise HaokeAuthError(f"listMyClass auth failed: code={code} message={msg}")
 
-    logger.warning(f"listMyClass failed: code={code}")
+    logger.warning("listMyClass failed: code=%s", code)
     raise HaokeApiError(f"listMyClass failed: code={code} message={msg}")
 
 
+def _task_rows_with_meta(response, endpoint: str) -> tuple[list[dict], dict]:
+    if response.status_code in (401, 403):
+        raise HaokeAuthError(f"{endpoint} HTTP {response.status_code}")
+    if response.status_code != 200:
+        raise HaokeApiError(f"{endpoint} HTTP {response.status_code}")
+    data = _parse_json_response(response, context=endpoint)
+    if data.get("code") != 200:
+        if _is_auth_error(code=data.get("code"), message=data.get("message", "")):
+            raise HaokeAuthError(f"{endpoint} auth rejected")
+        raise HaokeApiError(f"{endpoint} request failed")
+    payload = data.get("data")
+    if not isinstance(payload, dict):
+        raise _HaokeCourseSchemaError(
+            f"好课 {endpoint} 数据结构缺失，已保留上次数据",
+            code="schema_missing_task_data",
+            anomaly_code="schema_missing_task_data",
+        )
+    if endpoint == "listUnitTask":
+        rows = [
+            task for chapter in _required_rows(payload, "chapterList")
+            for lecture in _required_rows(chapter, "lectureList")
+            for task in _required_rows(lecture, "taskList")
+        ]
+    else:
+        rows = _required_rows(payload, "rowList")
+
+    if rows:
+        anomaly = sync_credibility.validate_non_empty_records_schema(
+            rows,
+            [("taskId",)],
+            entity_name=f"{endpoint}.rowList",
+        )
+        if anomaly is not None:
+            raise SchemaAnomalyError(
+                anomaly.message,
+                code=anomaly.anomaly_code,
+                anomaly_code=anomaly.anomaly_code,
+                detail=anomaly.detail,
+            )
+        if any(not isinstance(row, dict) or not row.get("taskId") for row in rows):
+            raise SchemaAnomalyError(
+                "好课任务列表存在缺失 taskId 的记录，已保留上次数据",
+                code="schema_missing_required_fields",
+                anomaly_code="schema_missing_required_fields",
+                detail=f"{endpoint}: task missing taskId",
+            )
+    return rows, payload
+
+
+def _task_rows(response, endpoint):
+    rows, _ = _task_rows_with_meta(response, endpoint)
+    return rows
+
+
+def _required_rows(payload, key):
+    if not isinstance(payload, dict):
+        raise _HaokeCourseSchemaError(
+            f"好课数据结构异常（缺少 {key}），已保留上次数据",
+            code=f"schema_missing_{key}",
+            anomaly_code=f"schema_missing_{key}",
+        )
+    rows = payload.get(key)
+    if not isinstance(rows, list):
+        raise _HaokeCourseSchemaError(
+            f"好课数据结构异常（缺少 {key}），已保留上次数据",
+            code=f"schema_missing_{key}",
+            anomaly_code=f"schema_missing_{key}",
+        )
+    return rows
+
+
+def _fetch_endpoint_rows(session: requests.Session, endpoint: str, body: dict) -> list[dict]:
+    """Fetch all pages for a single course endpoint up to HAOKE_MAX_PAGES."""
+    if endpoint == "listUnitTask":
+        response = session.post(
+            f"{BASE_URL}/api/learn/task/{endpoint}",
+            json={**body, "requestId": str(uuid.uuid4())},
+            timeout=20,
+        )
+        rows, _ = _task_rows_with_meta(response, endpoint)
+        return rows
+
+    page_no = 1
+    page_size = int((body.get("page") or {}).get("pageSize") or HAOKE_PAGE_SIZE)
+    collected: list[dict] = []
+    while True:
+        req_body = {
+            **body,
+            "page": {"pageNo": page_no, "pageSize": page_size},
+            "requestId": str(uuid.uuid4()),
+        }
+        response = session.post(
+            f"{BASE_URL}/api/learn/task/{endpoint}",
+            json=req_body,
+            timeout=20,
+        )
+        rows, payload = _task_rows_with_meta(response, endpoint)
+        collected.extend(rows)
+
+        page_meta = payload.get("page") if isinstance(payload.get("page"), dict) else {}
+        has_next = _truthy_flag(
+            payload.get("hasNext"),
+            payload.get("hasMore"),
+            page_meta.get("hasNext"),
+            page_meta.get("hasMore"),
+        )
+        total_pages = _safe_int(
+            payload.get("pages"),
+            payload.get("totalPages"),
+            payload.get("totalPage"),
+            page_meta.get("pages"),
+            page_meta.get("totalPages"),
+        )
+        total_items = _safe_int(
+            payload.get("total"),
+            payload.get("totalCount"),
+            payload.get("totalElements"),
+            page_meta.get("total"),
+            page_meta.get("totalCount"),
+        )
+        need_more = (
+            has_next
+            or (total_pages is not None and page_no < total_pages)
+            or (total_items is not None and len(collected) < total_items and len(rows) > 0)
+            or (total_pages is None and total_items is None and not has_next and len(rows) >= page_size)
+        )
+        if not need_more:
+            return collected
+        if page_no >= HAOKE_MAX_PAGES:
+            raise HaokeApiError(f"{endpoint} exceeded max pagination depth ({HAOKE_MAX_PAGES})")
+        page_no += 1
+
+
 def _fetch_all_todos(token: str) -> list[dict]:
-    """Fetch todos from all relevant haoke API endpoints, scoped to each course."""
-    headers = {
-        "__tenant__": "tongji",
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {token}",
-        "User-Agent": "Mozilla/5.0",
-    }
-    session = requests.Session()
-    session.headers.update(headers)
-
-    try:
-        # First, get the user's courses (reusing the same Session; fail-closed on error)
+    """Scan each enrolled course and distinguish failed scans from empty ones."""
+    with requests.Session() as session:
+        session.headers.update({
+            "__tenant__": "tongji",
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+            "User-Agent": "Mozilla/5.0",
+        })
         courses = _fetch_my_courses(token, session=session)
-        if not courses:
-            return []
-
-        all_items = []
-        seen_task_ids = set()
-
+        items = {}
+        verified_ids, verified_names, failed_names = set(), set(), set()
+        failed_courses = []
+        confirmed_scopes: list[dict] = []
+        unconfirmed_scopes: list[dict] = []
+        first_course_schema_exc: SchemaAnomalyError | None = None
+        all_failed_were_schema = True
+        now = datetime.now(CST)
         for course in courses:
             class_id = course.get("classId")
             instance_id = course.get("instanceId")
-            course_name = course.get("instanceName") or course.get("className") or ""
-
-            # 1. listTask with classId (flat task list)
+            name = course.get("instanceName") or course.get("className") or ""
+            course_id = str(class_id or instance_id or "")
+            sources = []
             if class_id:
-                try:
-                    body = {"page": {"pageNo": 1, "pageSize": 200}, "classId": class_id, "requestId": str(uuid.uuid4())}
-                    r = session.post(f"{BASE_URL}/api/learn/task/listTask", json=body, timeout=20)
-                    if r.status_code in (401, 403):
-                        raise HaokeAuthError(f"listTask HTTP {r.status_code}")
-                    if r.status_code == 200:
-                        data = r.json()
-                        if data.get("code") == 200:
-                            row_list = data.get("data", {}).get("rowList", [])
-                            for task in row_list:
-                                tid = task.get("taskId")
-                                if tid and tid not in seen_task_ids:
-                                    seen_task_ids.add(tid)
-                                    norm = _normalize_task(task, course_name)
-                                    if norm:
-                                        all_items.append(norm)
-                            logger.info(f"Fetched {len(row_list)} tasks via listTask for course {course_name}")
-                        elif _is_auth_error(code=data.get("code"), message=data.get("message", "")):
-                            raise HaokeAuthError(f"listTask auth error: code={data.get('code')}")
-                        else:
-                            logger.warning(f"listTask for classId={class_id}: code={data.get('code')}")
-                except HaokeAuthError:
-                    raise
-                except Exception as e:
-                    logger.warning(f"listTask failed for classId={class_id}: {e}")
-
-            # 2. listEasyTask with classId
-            if class_id:
-                try:
-                    body = {"page": {"pageNo": 1, "pageSize": 200}, "classId": class_id, "requestId": str(uuid.uuid4())}
-                    r = session.post(f"{BASE_URL}/api/learn/task/listEasyTask", json=body, timeout=20)
-                    if r.status_code in (401, 403):
-                        raise HaokeAuthError(f"listEasyTask HTTP {r.status_code}")
-                    if r.status_code == 200:
-                        data = r.json()
-                        if data.get("code") == 200:
-                            row_list = data.get("data", {}).get("rowList", [])
-                            for task in row_list:
-                                tid = task.get("taskId")
-                                if tid and tid not in seen_task_ids:
-                                    seen_task_ids.add(tid)
-                                    norm = _normalize_task(task, course_name)
-                                    if norm:
-                                        all_items.append(norm)
-                            logger.info(f"Fetched {len(row_list)} tasks via listEasyTask for course {course_name}")
-                        elif _is_auth_error(code=data.get("code"), message=data.get("message", "")):
-                            raise HaokeAuthError(f"listEasyTask auth error: code={data.get('code')}")
-                        else:
-                            logger.warning(f"listEasyTask for classId={class_id}: code={data.get('code')}")
-                except HaokeAuthError:
-                    raise
-                except Exception as e:
-                    logger.warning(f"listEasyTask failed for classId={class_id}: {e}")
-
-            # 3. listUnitTask with instanceId (chapter-organized tasks)
+                body = {"classId": class_id, "page": {"pageNo": 1, "pageSize": HAOKE_PAGE_SIZE}}
+                sources.extend((("listTask", body), ("listEasyTask", body)))
             if instance_id:
+                sources.append(("listUnitTask", {"instanceId": instance_id}))
+
+            complete = bool(sources)
+            course_items = {}
+            course_err_code = "missing_course_ids" if not sources else None
+            course_err_reason = "课程缺少有效标识" if not sources else None
+            course_had_schema = False
+            for endpoint, body in sources:
                 try:
-                    body = {"instanceId": instance_id, "requestId": str(uuid.uuid4())}
-                    r = session.post(f"{BASE_URL}/api/learn/task/listUnitTask", json=body, timeout=20)
-                    if r.status_code in (401, 403):
-                        raise HaokeAuthError(f"listUnitTask HTTP {r.status_code}")
-                    if r.status_code == 200:
-                        data = r.json()
-                        if data.get("code") == 200:
-                            chapter_list = data.get("data", {}).get("chapterList", [])
-                            for chapter in chapter_list:
-                                for lecture in chapter.get("lectureList", []):
-                                    for task in lecture.get("taskList", []):
-                                        tid = task.get("taskId")
-                                        if tid and tid not in seen_task_ids:
-                                            seen_task_ids.add(tid)
-                                            norm = _normalize_task(task, course_name)
-                                            if norm:
-                                                all_items.append(norm)
-                            logger.info(f"Fetched unit tasks for course {course_name} across {len(chapter_list)} chapters")
-                        elif _is_auth_error(code=data.get("code"), message=data.get("message", "")):
-                            raise HaokeAuthError(f"listUnitTask auth error: code={data.get('code')}")
+                    for task in _fetch_endpoint_rows(session, endpoint, body):
+                        raw_id = task.get("taskId")
+                        if not raw_id:
+                            raise SchemaAnomalyError(
+                                "好课任务记录缺少 taskId 字段，已保留上次数据",
+                                code="schema_missing_required_fields",
+                                anomaly_code="schema_missing_required_fields",
+                            )
+                        if raw_id in items or raw_id in course_items:
+                            continue
+                        item = _normalize_task(task, name, now=now)
+                        if item is not None:
+                            course_items[raw_id] = {**item, "course_id": course_id}
                 except HaokeAuthError:
                     raise
-                except Exception as e:
-                    logger.warning(f"listUnitTask failed for instanceId={instance_id}: {e}")
+                except _HaokeCourseSchemaError as exc:
+                    complete = False
+                    course_had_schema = True
+                    if first_course_schema_exc is None:
+                        first_course_schema_exc = exc
+                    course_err_code = exc.anomaly_code
+                    course_err_reason = str(exc)
+                    logger.warning("Haoke course schema anomaly: endpoint=%s code=%s", endpoint, exc.anomaly_code)
+                except SchemaAnomalyError:
+                    raise
+                except (HaokeApiError, requests.RequestException, AttributeError, KeyError, TypeError, ValueError) as exc:
+                    complete = False
+                    all_failed_were_schema = False
+                    course_err_code = (
+                        "upstream_timeout"
+                        if isinstance(exc, requests.Timeout)
+                        else ("pagination_limit_exceeded" if "pagination" in str(exc).lower() else "course_fetch_failed")
+                    )
+                    course_err_reason = str(exc) or f"{endpoint} 请求失败"
+                    logger.warning("Haoke course endpoint failed: endpoint=%s error_type=%s", endpoint, type(exc).__name__)
+            if complete:
+                items.update(course_items)
+                verified_ids.add(course_id)
+                if name:
+                    verified_names.add(name)
+                confirmed_scopes.append(
+                    SyncScope(id=course_id or name, name=name or course_id, status="confirmed").to_dict()
+                )
+            else:
+                if not course_had_schema:
+                    all_failed_were_schema = False
+                failed_names.add(name)
+                display_name = name or course_id or "未知课程"
+                failed_courses.append(display_name)
+                unconfirmed_scopes.append(
+                    SyncScope(
+                        id=course_id or display_name,
+                        name=display_name,
+                        status="unconfirmed",
+                        reason=course_err_reason,
+                        error_code=course_err_code,
+                    ).to_dict()
+                )
 
-        # Deduplicate and sort
-        all_items.sort(key=lambda x: (0 if x["due_ts"] else 1, x["due_ts"] or ""))
-        return all_items
-    finally:
-        session.close()
+    rows = sorted(items.values(), key=lambda item: (not item["due_ts"], item["due_ts"] or ""))
+    if failed_courses:
+        if not verified_ids and all_failed_were_schema and first_course_schema_exc is not None:
+            raise first_course_schema_exc
+        raise _IncompleteCourses(
+            rows,
+            verified_ids,
+            verified_names - failed_names,
+            failed_courses,
+            expected_scope_count=len(courses),
+            confirmed_scopes=confirmed_scopes,
+            unconfirmed_scopes=unconfirmed_scopes,
+        )
+    _scan_meta_local.value = {
+        "directory_confirmed": True,
+        "expected_scope_count": len(courses),
+        "confirmed_scopes": confirmed_scopes,
+    }
+    return rows
+
+
+_ORIG_FETCH_ALL_TODOS = _fetch_all_todos
 
 
 def _infer_item_type(raw_type, type_name: str) -> str:
@@ -736,16 +1346,16 @@ def _cache_file(username: str):
     return user_dir(username) / "haoke_cache.json"
 
 
-def get_cached_todos(username: str, now: float | None = None) -> dict | None:
+def get_cached_todos(username: str, now: float | None = None, *, sync_status: dict | None = None) -> dict | None:
     """Load cached haoke todos with freshness metadata, if cache exists."""
     with _refresh_lock:
-        result = _get_cached_todos(username, now)
+        result = _get_cached_todos(username, now, sync_status=sync_status)
         if result is not None:
             result["refreshing"] = is_refreshing(username)
         return result
 
 
-def _get_cached_todos(username: str, now: float | None = None) -> dict | None:
+def _get_cached_todos(username: str, now: float | None = None, *, sync_status: dict | None = None) -> dict | None:
     cache_file = _cache_file(username)
     if not cache_file.exists():
         return None
@@ -753,46 +1363,155 @@ def _get_cached_todos(username: str, now: float | None = None) -> dict | None:
     fetched_at = cache_file.stat().st_mtime
     if now is None:
         now = time.time()
+    stale = now - fetched_at > HAOKE_CACHE_TTL_SECONDS
+    if not stale:
+        if sync_status is None:
+            sync_status = platform_sync.get(username, "haoke")
+        if sync_status.get("sync_state") == "partial_success" or sync_status.get("data_state") == "partial":
+            stale = True
     return {
         "ok": True,
         "data": items,
         "cached": True,
         "fetched_at": fetched_at,
-        "stale": now - fetched_at > HAOKE_CACHE_TTL_SECONDS,
+        "stale": stale,
     }
 
 
-def _run_background_refresh(username: str, initial_identity=None, revision=None):
+def _outcome_from_fetch_dict(username: str, result: dict, cache_exists: bool) -> tuple[SyncOutcome, object]:
+    """Convert a plain dict (e.g. from monkeypatched fetch_haoke_todos) into (SyncOutcome, write_cache_fn)."""
+    needs_reauth = bool(result.get("needs_reauth") or result.get("code") == "needs_reauth")
+    incomplete = result.get("sync_complete") is False or bool(result.get("partial"))
+    is_complete = platform_sync.is_complete_result(result)
+    failed_courses = [str(c) for c in (result.get("failed_courses") or []) if c]
+    raw_state = result.get("sync_state")
+
+    if needs_reauth:
+        sync_state = "auth_expired"
+    elif raw_state in sync_credibility.SYNC_STATE_SET:
+        sync_state = str(raw_state)
+    elif result.get("schema_anomaly") or sync_credibility._is_schema_error_code(result.get("code")):
+        sync_state = "schema_anomaly"
+    elif incomplete and not result.get("cached"):
+        sync_state = "partial_success"
+    elif is_complete:
+        sync_state = "complete_success" if result.get("data") else "complete_empty"
+    else:
+        sync_state = "transient_failure"
+
+    if result.get("error"):
+        err_msg = result["error"]
+    elif sync_state in sync_credibility.COMPLETE_SYNC_STATES:
+        err_msg = None
+    elif incomplete and failed_courses:
+        err_msg = f"好课部分课程同步失败（{'、'.join(failed_courses[:5])}），已保留上次数据"
+    elif incomplete:
+        err_msg = "好课部分课程同步失败，已保留上次数据"
+    else:
+        err_msg = "好课刷新失败，已保留上次数据"
+
+    err_code = (
+        "needs_reauth"
+        if sync_state == "auth_expired"
+        else ("sync_incomplete" if incomplete else result.get("code"))
+    )
+    can_write = (
+        sync_state in platform_sync.CACHE_WRITABLE_SYNC_STATES
+        and bool(result.get("ok"))
+        and not result.get("cached")
+        and not needs_reauth
+        and isinstance(result.get("data"), list)
+    )
+    items_to_save = list(result["data"]) if can_write else None
+    outcome = SyncOutcome(
+        platform="haoke",
+        sync_state=sync_state,
+        has_cache=True if can_write else cache_exists,
+        scope_kind="course",
+        directory_confirmed=True if (sync_state in platform_sync.CACHE_WRITABLE_SYNC_STATES or failed_courses) else False,
+        expected_scope_count=None if not (sync_state in platform_sync.CACHE_WRITABLE_SYNC_STATES or failed_courses) else len(_scopes_from_items(items_to_save or [])) + len(failed_courses),
+        confirmed_scopes=_scopes_from_items(items_to_save or []) if can_write else [],
+        unconfirmed_scopes=failed_courses,
+        item_counts={"total": len(items_to_save or [])} if can_write else {},
+        error_code=err_code,
+        error_message=err_msg,
+        anomaly_code=err_code if sync_state == "schema_anomaly" else None,
+        anomaly_message=err_msg if sync_state == "schema_anomaly" else None,
+        needs_reauth=needs_reauth,
+    )
+    write_fn = (lambda: write_json_file(_cache_file(username), items_to_save)) if can_write else None
+    return outcome, write_fn
+
+
+def _run_background_refresh(
+    username: str,
+    initial_identity=None,
+    revision=None,
+    *,
+    attempt_seq=None,
+    attempt_started_at=None,
+):
     import http_sync
+
     initial_identity = initial_identity or http_sync.get_account_identity(username)
     revision = _connection_revision(username) if revision is None else revision
     if initial_identity is None or not has_credentials(username):
         return
+    seq, started_at = _resolve_haoke_attempt(attempt_seq, attempt_started_at)
+    u_dir = user_dir(username)
+    cache_file = u_dir / "haoke_cache.json"
+
+    _pending_bg_local.value = None
     result = fetch_haoke_todos(username, publish=False)
-    with auth.account_operation(username):
-        if http_sync.get_account_identity(username) != initial_identity or not has_credentials(username) or _connection_revision(username) != revision:
-            return
-        needs_reauth = bool(result.get("needs_reauth") or result.get("code") == "needs_reauth")
-        if result.get("ok") and not result.get("cached") and not needs_reauth:
-            write_json_file(_cache_file(username), result["data"])
-        platform_sync.record_result(
-            username, "haoke",
-            ok=bool(result.get("ok")) and not bool(result.get("cached")) and not needs_reauth,
-            has_cache=_cache_file(username).exists(),
-            cached=bool(result.get("cached")),
-            error_code="needs_reauth" if needs_reauth else result.get("code"),
-            error_message=result.get("error") or ("好课刷新失败，已保留上次数据" if not result.get("ok") or result.get("cached") else None),
-            needs_reauth=needs_reauth,
-        )
+    pending = getattr(_pending_bg_local, "value", None)
+    _pending_bg_local.value = None
+
+    if isinstance(pending, tuple) and len(pending) == 2 and fetch_haoke_todos is _ORIG_FETCH_HAOKE_TODOS:
+        outcome, write_cache_fn = pending
+    else:
+        outcome, write_cache_fn = _outcome_from_fetch_dict(username, result or {}, cache_file.exists())
+
+    auth_ident = auth.session_identity(username)
+    expected_identity = initial_identity if (initial_identity is not None and initial_identity == auth_ident) else None
+
+    def _revision_check() -> bool:
+        if initial_identity is not None and http_sync.get_account_identity(username) != initial_identity:
+            return False
+        return has_credentials(username) and _connection_revision(username) == revision
+
+    commit_res = platform_sync.commit_sync_writeback(
+        username,
+        "haoke",
+        attempt_seq=seq,
+        attempt_started_at=started_at,
+        outcome=outcome,
+        write_cache_fn=write_cache_fn,
+        expected_identity=expected_identity,
+        revision_check=_revision_check,
+        base_dir=u_dir,
+    )
+    if not commit_res["committed"]:
+        return {"ok": False, "committed": False, "reason": commit_res["reason"], "cached": True}
     return result
 
 
-def start_background_refresh(username: str) -> bool:
+def start_background_refresh(username: str, *, retry_reauth=False) -> bool:
     import http_sync
-    identity = http_sync.get_account_identity(username)
-    revision = _connection_revision(username)
-    return http_sync.submit_http_sync(username, "haoke",
-        lambda: _run_background_refresh(username, identity, revision), is_connected_fn=has_credentials)
+
+    with auth.account_operation(username):
+        identity = http_sync.get_account_identity(username)
+        revision = _connection_revision(username)
+    attempt_seq, attempt_started_at = platform_sync.begin_sync_attempt()
+    return http_sync.submit_http_sync(
+        username,
+        "haoke",
+        lambda: _run_background_refresh(username, identity, revision),
+        is_connected_fn=has_credentials,
+        write_check=lambda: _connection_revision(username) == revision,
+        retry_reauth=retry_reauth,
+        attempt_seq=attempt_seq,
+        attempt_started_at=attempt_started_at,
+    )
 
 
 def is_refreshing(username: str) -> bool:

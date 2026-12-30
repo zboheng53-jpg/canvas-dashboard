@@ -14,7 +14,8 @@ nginx :80/:443
         |
         +--> Gunicorn (1 worker x 16 gthreads) / Waitress 127.0.0.1:5000
         |      +--> account/session, /api/bootstrap (ETag/304) and platform APIs
-        |      +--> local JSON data under data/ (SQLite WAL db.py ready for cutover)
+        |      +--> authoritative account and application data in local JSON
+        |      +--> bounded HTTP refresh queue and separate interactive operations
         |      +--> private token-authenticated ICS feed
         |      +--> Bearer token-authenticated /mcp & /api/agent/v2/tools/<name>
         |
@@ -22,12 +23,13 @@ nginx :80/:443
                +--> persistent per-user 智慧树 profile
                +--> ephemeral per-user Tongji profile
 
-zhihuishu-worker.service / canvas-sync-worker.service (optional async worker)
+zhihuishu-worker.service
         +--> API fast path + pooled/child Chromium fallback for 智慧树
-        +--> SQLite sync_jobs queue & PlatformAdapter registry
 ```
 
 The 智慧树 todo request path reads caches; interactive authentication explicitly starts a short-lived browser. Platform caches let the dashboard keep serving local data when an upstream service is slow or unavailable.
+
+The SQLite migration and backup tools and the opt-in `canvas-sync-worker.service` sit outside the normal Web, calendar, and Agent request paths. The service is gated by `CANVAS_SYNC_WORKER_ENABLED`. JSON is the sole authoritative application store.
 
 ## Main Components
 
@@ -39,8 +41,9 @@ The 智慧树 todo request path reads caches; interactive authentication explici
 | `time_semantics.py`, `task_state.py` | Single `Asia/Shanghai` time/week engine and 4-dimensional binary-completion task state resolver |
 | `web_common.py`, `login_capacity.py` | Shared HTTP validation/auth helpers and the process-wide interactive browser startup budget |
 | `auth.py`, `user_paths.py` | Site accounts, password hashes, persistent session key, mtime-cached identity lookup, and per-user paths |
-| `storage.py`, `db.py` | Locked JSON reads/updates with fail-closed corruption handling; parallel SQLite WAL engine (23 tables, migrator, repos) ready for cutover |
-| `credential_vault.py`, `platforms/`, `sync_worker.py` | HKDF-SHA256 per-account×platform credential vault, unified `PlatformAdapter` & 30-day retention helper, and async priority sync worker |
+| `storage.py` | Locked JSON reads and atomic updates with fail-closed corruption handling |
+| `platforms/` | Shared platform item and cache retention rules plus adapters for the optional worker |
+| `db.py`, `credential_vault.py`, `sync_worker.py` | SQLite migration and backup support, credential vault, and opt-in queue consumer |
 | `agent_auth.py`, `agent_ledger.py` | Agent v2 Bearer token lifecycle (SHA-256 hashed, 3 permission tiers, multi-connection coexistence) and decoupled event ledger (`agent_changes.json` + `agent_snapshots.json`) |
 | `canvas_auth.py` | Canvas iCalendar validation, fetch, parse, cache, and item state |
 | `haoke_client.py` | Encrypted credentials, cache-first assignment fetch, and guarded background refresh |
@@ -52,7 +55,7 @@ The 智慧树 todo request path reads caches; interactive authentication explici
 | `tongji_login_sessions.py` | Short tokenized Docker/noVNC enhanced-auth windows with ephemeral per-user profiles |
 | `apple_calendar.py` | Hashed subscription-token lifecycle and RFC 5545 serialization |
 | `tongji_timetable.py`, `schedule_store.py` | Authenticated CDP timetable parsing plus per-user course and schedule-item storage |
-| `project_store.py` | Atomic per-user long-term projects, task groups, current next action, and materials |
+| `project_store.py` | Per-user long-term tracks, legacy project migration and references, step ordering, and materials |
 | `recurring_todo_store.py` | Atomic per-user native recurring todo series, range expansion, and occurrence state (skip/complete) |
 | `frontend/templates/index.html` | Dashboard shell, view includes, and explicit script loading order |
 | `frontend/templates/dashboard/*.html`, `frontend/assets/css/dashboard-shell.css` | Separate overview, projects, schedule, connections, calendar, Agent, settings and guide views; shared sidebar and right rail |
@@ -97,7 +100,7 @@ Malformed or non-UTF-8 JSON is fail-closed:
 3. `JsonFileCorruptionError` stops the operation.
 4. Flask returns HTTP 503 for API requests instead of writing an empty default.
 
-These locks are process-local. Production Gunicorn therefore runs single-worker (`CANVAS_DASHBOARD_WEB_WORKERS=1`, `--threads 16`) until in-process state (`remote_operations._tasks`, `tongji_oj_client._pending_iam_sessions`, `http_sync`, and bootstrap cache) moves to SQLite. The interactive login budget is also process-local: one Web process admits at most `CANVAS_DASHBOARD_LOGIN_MAX_SESSIONS` (default 3) total Tongji/智慧树 windows. Concurrent starts return 429; existing containers count until stopped and cleaned up.
+These locks and the operation, IAM, sync, and bootstrap registries are process-local. Production Gunicorn runs one Web worker (`CANVAS_DASHBOARD_WEB_WORKERS=1`, `--threads 16`). One Web process admits at most `CANVAS_DASHBOARD_LOGIN_MAX_SESSIONS` (default 3) total Tongji/智慧树 windows. Concurrent starts return 429. Existing containers count until stopped and cleaned up.
 
 ## Refresh Paths
 

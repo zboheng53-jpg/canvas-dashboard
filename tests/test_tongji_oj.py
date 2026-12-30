@@ -19,6 +19,7 @@ import external_subtasks
 import tongji_oj_client
 import platform_sync
 from storage import read_json_file, write_json_file
+from test_agent_v2 import issue, tool
 
 
 def _user_dir(root: Path):
@@ -413,6 +414,45 @@ def _wait_for_refresh(client):
     pytest.fail("OJ background refresh did not finish")
 
 
+@pytest.mark.parametrize("operation", ["get_cached_assignments", "start_background_refresh"])
+def test_pending_wal_never_waits_for_account_while_holding_oj_lock(test_env, monkeypatch, operation):
+    from concurrent.futures import ThreadPoolExecutor
+    import tx_wal
+
+    user = "testuser"
+    tongji_oj_client.save_credentials(user, "student", "password")
+    monkeypatch.setattr(tongji_oj_client.http_sync, "submit_http_sync", lambda *args, **kwargs: False)
+
+    def crash(point, ctx):
+        if point == "after_wal_write":
+            raise tx_wal.SimulatedCrashError(point)
+
+    with tx_wal.failpoint_hook(crash), pytest.raises(tx_wal.SimulatedCrashError):
+        platform_sync.record_result(user, "tongjioj", ok=False, has_cache=False)
+
+    waiting = Event()
+    account_operation = auth.account_operation
+
+    def observed_operation(*args, **kwargs):
+        waiting.set()
+        return account_operation(*args, **kwargs)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        # Simulate a writer holding the account lock and needing the OJ lock
+        # to check the connection revision before committing.
+        with account_operation(user):
+            monkeypatch.setattr(auth, "account_operation", observed_operation)
+            pending = pool.submit(getattr(tongji_oj_client, operation), user)
+            assert waiting.wait(3)
+            lock = tongji_oj_client._refresh_lock
+            acquired = lock.acquire(timeout=0.5)
+            if acquired:
+                lock.release()
+            assert acquired, "OJ lock held by reader waiting for the account"
+        pending.result(timeout=3)
+    assert not tx_wal.has_pending_wal(user)
+
+
 @pytest.mark.parametrize("completed", [True, False])
 def test_assignment_only_refresh_preserves_legacy_manual_state_and_subtasks(client_with_user, monkeypatch, test_env, completed):
     user = "testuser"
@@ -698,9 +738,9 @@ def test_api_clear_platform_data_override_and_agent_complete(client_with_user, t
         {"hidden": [], "highlighted": [], "deleted": [], "completed": [], "overrides": {}},
     )
 
-    # Agent complete
-    ok = workspace_service._complete_agent_todo(user, "tjoj_590", source="tongjioj")
-    assert ok is True
+    token = issue(client_with_user, client_with_user.csrf_headers, mode="collaborate")["token"]
+    completed = tool(client_with_user, token, "update_assignment", {"id": "tongjioj:tjoj_590", "status": "completed"})
+    assert completed.status_code == 200 and completed.get_json()["status"] == "completed"
     assert "tjoj_590" in tongji_oj_client.load_state(user)["completed"]
 
     # Override

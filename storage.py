@@ -1,5 +1,6 @@
 """Small JSON storage helpers for user data files."""
 import copy
+import hashlib
 import json
 import logging
 import os
@@ -12,6 +13,8 @@ import weakref
 from datetime import datetime, timezone
 from pathlib import Path
 from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 
 
 class _ManagedLock:
@@ -75,12 +78,36 @@ def _account_write(path):
         yield
 
 
+def _recover_wal_for_path(path: Path) -> None:
+    """Recover any pending per-account WAL BEFORE acquiring a per-file lock."""
+    tx_wal_mod = sys.modules.get("tx_wal")
+    if tx_wal_mod is None:
+        p = path if path.is_absolute() else Path(os.path.abspath(os.fspath(path)))
+        name = p.name
+        if (
+            not name
+            or name in (".tx_wal.json", "agent_ledger_resync.json")
+            or name.startswith(".")
+            or name.endswith(".tmp")
+            or name.endswith(".lock")
+            or ".corrupt-" in name
+            or p.parent.parent.name != "users"
+        ):
+            return
+        if not (p.parent / ".tx_wal.json").exists():
+            return
+        import tx_wal as tx_wal_mod
+    tx_wal_mod.ensure_recovered_for_path(path)
+
+
 def delete_file(path):
     """Delete a known user file under the same identity guard as writes."""
     target = Path(path)
-    with _account_write(target), _lock_for(target), interprocess_lock(target):
-        target.unlink(missing_ok=True)
-        _notify_file_mutated(target, deleted=True)
+    with _account_write(target):
+        _recover_wal_for_path(target)
+        with _lock_for(target), interprocess_lock(target):
+            target.unlink(missing_ok=True)
+            _notify_file_mutated(target, deleted=True)
 
 try:
     import msvcrt
@@ -231,11 +258,68 @@ def _atomic_write_bytes(path: Path, data: bytes, *, fsync: bool = True) -> None:
         raise
 
 
+def preserve_corrupt_file(path: Path) -> Path | None:
+    """Preserve a timestamped `.corrupt-*` copy of a malformed/invalid JSON file."""
+    target = Path(path)
+    if not target.exists():
+        return None
+    modified_at = datetime.fromtimestamp(target.stat().st_mtime, timezone.utc)
+    timestamp = modified_at.strftime("%Y%m%dT%H%M%S%fZ")
+    backup = target.with_name(f"{target.name}.corrupt-{timestamp}")
+    if not backup.exists():
+        shutil.copy2(target, backup)
+    logger.error("Malformed JSON file preserved at %s", backup)
+    return backup
+
+
+@dataclass
+class StagedJson:
+    """One pending replacement, serialized by the caller's account lock."""
+    target: Path
+    digest: str | None = None
+
+    @property
+    def pending(self):
+        return self.target.with_name(f".{self.target.name}.pending")
+
+    def publish(self):
+        """A crash immediately after replace leaves only the matching target."""
+        with _account_write(self.target), _lock_for(self.target):
+            source = self.pending if self.pending.exists() else self.target
+            if not source.exists() or hashlib.sha256(source.read_bytes()).hexdigest() != self.digest:
+                preserve_corrupt_file(source)
+                raise JsonFileCorruptionError(source)
+            if source != self.target:
+                _atomic_replace(source, self.target)
+                _notify_file_mutated(self.target)
+
+
+_staged_json: ContextVar[StagedJson | None] = ContextVar("staged_json", default=None)
+
+
+@contextmanager
+def stage_json_replacement(target: Path):
+    """Divert only this callback's exact cache path until the WAL authorizes publication."""
+    stage = StagedJson(target.absolute())
+    token = _staged_json.set(stage)
+    try:
+        yield stage
+        if not stage.digest:
+            raise ValueError("Cache callback did not write the expected JSON file")
+    finally:
+        _staged_json.reset(token)
+
+
 def read_json_file(path: Path, default):
     import auth
     if not isinstance(path, Path):
         path = Path(path)
     auth.check_storage_identity(path)
+    _recover_wal_for_path(path)
+    stage = _staged_json.get()
+    if stage is not None and stage.digest and path.absolute() == stage.target:
+        # A legacy ID migration may rewrite the cache before merging incoming rows.
+        path = stage.pending
     with _lock_for(path):
         try:
             with open(path, "rb") as f:
@@ -247,48 +331,56 @@ def read_json_file(path: Path, default):
             auth.check_storage_identity(path)
             return data
         except (json.JSONDecodeError, UnicodeDecodeError) as error:
-            modified_at = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
-            timestamp = modified_at.strftime("%Y%m%dT%H%M%S%fZ")
-            backup = path.with_name(f"{path.name}.corrupt-{timestamp}")
-            if not backup.exists():
-                shutil.copy2(path, backup)
-            logger.error("Malformed JSON file preserved at %s", backup)
+            preserve_corrupt_file(path)
             raise JsonFileCorruptionError(path) from error
 
 
 def write_json_file(path: Path, data, *, fsync: bool = True) -> None:
     path = Path(path)
     payload = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
-    with _account_write(path), _lock_for(path):
-        _atomic_write_bytes(path, payload, fsync=fsync)
-        _notify_file_mutated(path, data=data)
+    with _account_write(path):
+        _recover_wal_for_path(path)
+        with _lock_for(path):
+            stage = _staged_json.get()
+            if stage is not None and path.absolute() == stage.target:
+                _atomic_write_bytes(stage.pending, payload)
+                stage.digest = hashlib.sha256(payload).hexdigest()
+                return
+            _atomic_write_bytes(path, payload, fsync=fsync)
+            _notify_file_mutated(path, data=data)
 
 
 def write_bytes_file(path: Path, data: bytes, *, fsync: bool = True) -> None:
     path = Path(path)
-    with _account_write(path), _lock_for(path):
-        _atomic_write_bytes(path, data, fsync=fsync)
-        _notify_file_mutated(path)
+    with _account_write(path):
+        _recover_wal_for_path(path)
+        with _lock_for(path):
+            _atomic_write_bytes(path, data, fsync=fsync)
+            _notify_file_mutated(path)
 
 
 def load_or_create_bytes(path: Path, create_value):
     path = Path(path)
-    with _account_write(path), _lock_for(path):
-        if path.exists():
-            return path.read_bytes()
-        value = create_value()
-        write_bytes_file(path, value)
-        return value
+    with _account_write(path):
+        _recover_wal_for_path(path)
+        with _lock_for(path):
+            if path.exists():
+                return path.read_bytes()
+            value = create_value()
+            write_bytes_file(path, value)
+            return value
 
 
 def locked_json_update(path: Path, default, update_fn):
     path = Path(path)
-    with _account_write(path), _lock_for(path):
-        with interprocess_lock(path):
-            data = read_json_file(path, default)
-            updated = update_fn(data)
-            if updated is None:
-                updated = data
-            write_json_file(path, updated)
-            return updated
+    with _account_write(path):
+        _recover_wal_for_path(path)
+        with _lock_for(path):
+            with interprocess_lock(path):
+                data = read_json_file(path, default)
+                updated = update_fn(data)
+                if updated is None:
+                    updated = data
+                write_json_file(path, updated)
+                return updated
 

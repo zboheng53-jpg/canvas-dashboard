@@ -61,6 +61,16 @@ class DueSpec:
     due_display: str | None
     original_dt: datetime | None = None
 
+    def as_deadline(self) -> dict | None:
+        """Calendar day and instant shared by HTTP, Agent and browser projections."""
+        if self.effective_dt is None or self.due_day is None:
+            return None
+        return {
+            "day": self.due_day.isoformat(),
+            "effective_at": self.effective_dt.isoformat(),
+            "date_only": self.kind == "date_only",
+        }
+
     def is_overdue(self, now: datetime | None = None) -> bool:
         """Return True iff the deadline has passed at `now` in Asia/Shanghai."""
         if self.effective_dt is None:
@@ -187,6 +197,16 @@ def parse_due(
     except ValueError:
         return DueSpec("none", text, None, None, None, None)
     return _exact_dt_spec(dt, text)
+
+
+def parse_platform_due(item: dict, override: dict | None = None) -> DueSpec:
+    if override is not None and "due_ts" in override:
+        return parse_due(override["due_ts"])
+    if item.get("due_ts"):
+        return parse_due(item["due_ts"], kind_hint="date_only" if item.get("due_date_only") else None)
+    if item.get("due_date"):
+        return parse_due(item["due_date"], kind_hint="date_only")
+    return parse_due(item.get("due_str"))
 
 
 def _coerce_date(value: date | datetime | str) -> date:

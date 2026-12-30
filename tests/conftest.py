@@ -192,14 +192,43 @@ def live_app(isolated_data, monkeypatch, test_now, request):
         return {key: list(value) if isinstance(value, list) else dict(value) for key, value in canvas_state.items()}
 
     monkeypatch.setattr(dashboard_app, "update_state", _update_canvas_state)
-    monkeypatch.setattr(dashboard_app, "fetch_haoke_todos", lambda username: {"ok": True, "data": [], "cached": False})
     monkeypatch.setattr(dashboard_app, "has_haoke_credentials", lambda username: True)
-    monkeypatch.setattr(dashboard_app, "get_haoke_cached_todos", lambda username: {
+    monkeypatch.setattr(dashboard_app, "get_haoke_cached_todos", lambda username, *, sync_status=None: {
         "ok": True, "data": [], "cached": True, "has_cache": True, "stale": False,
     })
+    import platform_sync
+    real_platform_sync_load = platform_sync.load
+    seeded_sync_iso = datetime.now(timezone(timedelta(hours=8))).isoformat()
+
+    def _live_app_platform_sync_load(username):
+        data = real_platform_sync_load(username)
+        for platform, checker, sync_state in (
+            ("canvas", dashboard_app.has_feed_url, "complete_success"),
+            ("haoke", dashboard_app.has_haoke_credentials, "complete_empty"),
+        ):
+            rec = data["platforms"][platform]
+            if (
+                checker(username)
+                and rec.get("connection_state") == "unconfigured"
+                and rec.get("sync_state") is None
+                and rec.get("last_attempt_at") is None
+                and rec.get("last_success_at") is None
+            ):
+                rec.update({
+                    "connection_state": "connected",
+                    "data_state": "fresh",
+                    "sync_state": sync_state,
+                    "last_success_at": seeded_sync_iso,
+                    "last_complete_sync_at": seeded_sync_iso,
+                    "last_attempt_at": seeded_sync_iso,
+                    "directory_confirmed": True,
+                    "calendar_eligible": True,
+                })
+        return data
+
+    monkeypatch.setattr(platform_sync, "load", _live_app_platform_sync_load)
     monkeypatch.setattr(dashboard_app, "load_haoke_state", lambda username: {"hidden": [], "highlighted": [], "deleted": []})
     monkeypatch.setattr(dashboard_app, "save_haoke_state", lambda username, state: None)
-    monkeypatch.setattr(dashboard_app, "fetch_zxm_assignments", lambda username, course_code=None: {"ok": True, "items": [], "cached": False})
     import platform_http
     cached_assignments = platform_http.cached_assignments
     monkeypatch.setattr(platform_http, "cached_assignments", lambda username, platform, course=None:
@@ -251,8 +280,10 @@ def pytest_runtest_makereport(item, call):
     setattr(item, "report_" + report.when, report)
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="module")
 def chromium():
+    # The sync Playwright context owns an asyncio loop on the pytest thread.
+    # Close it before xdist assigns an unrelated asyncio test to this worker.
     from playwright.sync_api import sync_playwright
     with sync_playwright() as playwright:
         instance = playwright.chromium.launch(headless=True)

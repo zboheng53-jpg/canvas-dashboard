@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import time
+import sys
+from collections import Counter
+from pathlib import Path
 import pytest
 
 import app as dashboard_app
@@ -119,6 +122,44 @@ def test_bootstrap_returns_full_payload_and_reauth_platforms(isolated_data, monk
     }
     assert "haoke" in data["reauth_platforms"]
     assert "zhihuishu" in data["reauth_platforms"]
+
+    compact = client.get("/api/bootstrap?campus=siping&view=overview", headers={"If-None-Match": resp.headers["ETag"]})
+    assert compact.status_code == 200 and compact.headers["ETag"] != resp.headers["ETag"]
+    overview = compact.get_json()
+    assert len(overview["agenda"]["days"]) == 2
+    assert [day["timed"] for day in overview["agenda"]["days"]] == [day["timed"] for day in data["agenda"]["days"][:2]]
+    assert overview["custom_todos"] == data["custom_todos"]
+    assert overview["projects"]["todos"] == data["projects"]["todos"]
+    assert overview["projects"]["overview"]["active_tracks"][0]["next_tasks"][0]["title"] == "文献调研"
+    assert "tracks" not in overview["projects"] and "recurring_todos" not in overview
+    assert client.get("/api/bootstrap?campus=siping&view=overview", headers={"If-None-Match": compact.headers["ETag"]}).status_code == 304
+
+
+def test_overview_reads_each_personal_store_once(isolated_data, monkeypatch):
+    client = _authed_client(isolated_data)
+    monkeypatch.setattr(dashboard_app, "_weather_cache", {"siping": {"data": {"ok": True}, "cached_at": time.time()}})
+    track = project_store.create_track("alice", {"name": "测试主线"})
+    project_store.create_task("alice", track["id"], {"name": "保留下一步"})
+    recurring_todo_store.create_series("alice", {"title": "周期任务", "first_due_date": "2026-07-01"})
+    files = {"projects.json", "custom_todos.json", "custom_tags.json", "recurring_todos.json"}
+    reads = Counter()
+
+    def profile(frame, event, arg):
+        if event == "call" and frame.f_code is read_json_file.__code__:
+            name = Path(frame.f_locals["path"]).name
+            if name in files:
+                reads[name] += 1
+
+    previous_profiler = sys.getprofile()
+    sys.setprofile(profile)
+    try:
+        response = client.get("/api/bootstrap?view=overview")
+    finally:
+        sys.setprofile(previous_profiler)
+
+    assert response.status_code == 200
+    assert reads == dict.fromkeys(files, 1)
+    assert response.get_json()["projects"]["overview"]["active_tracks"][0]["next_tasks"][0]["title"] == "保留下一步"
 
 
 def test_bootstrap_invalid_campus_returns_400(isolated_data):
@@ -239,7 +280,7 @@ def test_bootstrap_shares_preferences_sync_and_subtasks_reads(isolated_data, mon
     assert counts["preferences"] == 1
     assert counts["external_subtasks"] == 1
     # platform_sync_status.json is read once directly in bootstrap (and not 6x for each platform)
-    assert counts["platform_sync"] <= 2
+    assert counts["platform_sync"] == 1
 
 
 def test_app_templates_auto_reload_disabled_by_default():
@@ -291,7 +332,7 @@ def test_browser_first_screen_uses_single_bootstrap_request(live_app, browser, m
     page.wait_for_function("document.getElementById('term-info')?.textContent?.trim()?.length > 0")
 
     paths = [url.split("/api/", 1)[1].split("?", 1)[0] for url in api_requests]
-    assert "bootstrap" in paths
+    assert paths.count("bootstrap") == 1
     # Legacy first-screen endpoints should NOT be called on clean boot
     for legacy in (
         "clock",
@@ -309,8 +350,13 @@ def test_browser_first_screen_uses_single_bootstrap_request(live_app, browser, m
         "ketangpai/todos",
         "tongjioj/todos",
         "session/activity",
+        "apple-calendar/subscription",
     ):
         assert legacy not in paths, f"Unexpected legacy first-screen request: /api/{legacy} (all={paths})"
+
+    with page.expect_response("**/api/apple-calendar/subscription"):
+        page.evaluate("() => switchDashboardView('calendar')")
+    assert sum("/api/apple-calendar/subscription" in url for url in api_requests) == 1
 
 
 def test_needs_reauth_overrides_saved_credentials_in_bootstrap_and_platform_api(isolated_data):

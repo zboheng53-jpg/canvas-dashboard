@@ -27,7 +27,7 @@
 
     function needsBackgroundRefresh(result) {
       if (!result || result.need_setup) return false;
-      if (result.sync?.connection_state === 'disconnected') return false;
+      if (['disconnected', 'needs_reauth'].includes(result.sync?.connection_state)) return false;
       if (result.sync?.refreshing) return false;
       return Boolean(result.stale || result.has_cache === false);
     }
@@ -48,7 +48,7 @@
       }
       try {
         const campus = typeof selectedWeatherCampus === 'function' ? selectedWeatherCampus() : 'siping';
-        const resp = await fetch(`/api/bootstrap?campus=${encodeURIComponent(campus)}`);
+        const resp = await fetch(`/api/bootstrap?campus=${encodeURIComponent(campus)}&view=overview`);
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const data = await resp.json();
         if (!data || !data.ok) throw new Error('Invalid bootstrap payload');
@@ -82,6 +82,9 @@
         }
 
         const platforms = data.platforms || {};
+        if (data.sync_credibility && typeof applySyncCredibility === 'function') {
+          applySyncCredibility(data.sync_credibility);
+        }
         if (platforms.canvas && typeof applyCanvasTodos === 'function') {
           applyCanvasTodos(platforms.canvas, { deferRender: true });
           if (needsBackgroundRefresh(platforms.canvas)) stalePlatforms.push('canvas');
@@ -103,7 +106,7 @@
         }
         if (platforms.tongjioj && typeof applyTongjiojTodos === 'function') {
           const tjoj = platforms.tongjioj;
-          const tjojStale = !tjoj.need_setup && tjoj.ok && Boolean(tjoj.stale);
+          const tjojStale = tjoj.ok && needsBackgroundRefresh(tjoj);
           if (tjojStale) {
             applyTongjiojTodos(
               { ...tjoj, sync: { ...(tjoj.sync || {}), refreshing: true } },

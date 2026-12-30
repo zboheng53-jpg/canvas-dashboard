@@ -94,7 +94,11 @@ def test_build_platform_todos_response_auto_deletes_expired_hidden_item():
         auto_delete_expired_hidden=True,
     )
 
-    assert response["data"] == [{"id": 2, "due_ts": (now + timedelta(hours=1)).isoformat(), "due_str": "2026-07-09 13:00"}]
+    item = response["data"][0]
+    assert [row["id"] for row in response["data"]] == [2]
+    assert item["due_ts"] == (now + timedelta(hours=1)).isoformat()
+    assert item["due_str"] == "2026-07-09 13:00"
+    assert item["deadline"] == {"day": "2026-07-09", "effective_at": item["due_ts"], "date_only": False}
     assert response["hidden"] == []
     assert response["deleted"] == [1]
     assert saved == [{"hidden": [], "highlighted": [], "deleted": [1], "completed": [], "overrides": {}}]

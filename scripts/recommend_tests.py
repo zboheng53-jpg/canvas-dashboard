@@ -53,36 +53,101 @@ FALLBACK_UI = (
 # Extra modules worth running next to the suite selection, mirroring the feature index in
 # docs/development.md. Missing files are filtered out, so a rename only costs one note.
 MODULE_TESTS: dict[str, tuple[str, ...]] = {
-    "storage.py": ("tests/test_concurrent_writes.py", "tests/test_p0_safety.py"),
+    "storage.py": (
+        "tests/test_concurrent_writes.py",
+        "tests/test_p0_safety.py",
+        "tests/test_r2_wal_core.py",
+        "tests/test_r5_wal_fault_matrix.py",
+    ),
+    "tx_wal.py": (
+        "tests/test_r2_wal_core.py",
+        "tests/test_r2_personal_tx.py",
+        "tests/test_r2_platform_tx.py",
+        "tests/test_r5_wal_fault_matrix.py",
+    ),
     "auth.py": ("tests/test_account_lifecycle.py", "tests/test_security_auth.py"),
     "user_paths.py": ("tests/test_account_lifecycle.py", "tests/test_p0_safety.py"),
+    "db.py": ("tests/test_phase1_core_io.py", "tests/test_sqlite_migration.py", "tests/test_r1_reliability_baseline.py"),
+    "credential_vault.py": ("tests/test_phase3_vault_and_worker.py", "tests/test_r1_reliability_baseline.py"),
+    "sync_credibility.py": (
+        "tests/test_r3_credibility_core.py",
+        "tests/test_r4_backend_credibility.py",
+        "tests/test_r4_ui_credibility.py",
+    ),
+    "sync_worker.py": (
+        "tests/test_phase3_vault_and_worker.py",
+        "tests/test_r3_platforms_a.py",
+        "tests/test_r3_platforms_b.py",
+    ),
+    "platforms/base.py": ("tests/test_phase3_platform_adapters.py", "tests/test_r3_credibility_core.py"),
+    "platforms/adapters.py": (
+        "tests/test_phase3_platform_adapters.py",
+        "tests/test_r3_platforms_a.py",
+        "tests/test_r3_platforms_b.py",
+    ),
+    "remote_operations.py": ("tests/test_r1_reliability_baseline.py", "tests/test_session_and_platform_sync.py"),
     "action_contract.py": ("tests/test_action_workspace.py",),
     "workspace_agenda.py": ("tests/test_action_workspace.py", "tests/test_schedule.py"),
-    "schedule_store.py": ("tests/test_schedule.py",),
-    "project_store.py": ("tests/test_projects.py", "tests/test_project_todos.py", "tests/test_project_focus.py"),
-    "recurring_todo_store.py": ("tests/test_recurring_todo_store.py", "tests/test_recurring_todos_api.py"),
+    "schedule_store.py": ("tests/test_schedule.py", "tests/test_r2_personal_tx.py"),
+    "project_store.py": (
+        "tests/test_projects.py",
+        "tests/test_project_todos.py",
+        "tests/test_project_focus.py",
+        "tests/test_r2_personal_tx.py",
+    ),
+    "tag_store.py": ("tests/test_custom_tags.py", "tests/test_r2_personal_tx.py"),
+    "recurring_todo_store.py": (
+        "tests/test_recurring_todo_store.py",
+        "tests/test_recurring_todos_api.py",
+        "tests/test_r2_personal_tx.py",
+    ),
     "external_subtasks.py": ("tests/test_external_subtasks.py", "tests/test_custom_todo_subtasks.py"),
-    "platform_state.py": ("tests/test_platform_state.py",),
-    "platform_sync.py": ("tests/test_session_and_platform_sync.py",),
-    "http_sync.py": ("tests/test_session_and_platform_sync.py",),
-    "apple_calendar.py": ("tests/test_apple_calendar.py", "tests/test_apple_calendar_api.py"),
+    "platform_state.py": ("tests/test_platform_state.py", "tests/test_r2_platform_tx.py"),
+    "platform_sync.py": (
+        "tests/test_session_and_platform_sync.py",
+        "tests/test_r1_reliability_baseline.py",
+        "tests/test_r2_platform_tx.py",
+        "tests/test_r3_credibility_core.py",
+    ),
+    "platform_http.py": ("tests/test_r1_reliability_baseline.py", "tests/test_session_and_platform_sync.py"),
+    "http_sync.py": ("tests/test_session_and_platform_sync.py", "tests/test_r1_reliability_baseline.py"),
+    "apple_calendar.py": (
+        "tests/test_apple_calendar.py",
+        "tests/test_apple_calendar_api.py",
+        "tests/test_r4_backend_credibility.py",
+    ),
     "capacity_guard.py": ("tests/test_capacity_guard.py",),
     "login_capacity.py": ("tests/test_login_capacity.py",),
     "agent_auth.py": ("tests/test_agent_auth.py", "tests/test_agent_v2.py"),
-    "agent_ledger.py": ("tests/test_agent_v2.py",),
+    "agent_ledger.py": (
+        "tests/test_agent_v2.py",
+        "tests/test_r2_wal_core.py",
+        "tests/test_r4_backend_credibility.py",
+    ),
     "agent_refresh.py": ("tests/test_agent_v2.py",),
-    "routes/agent_v2.py": ("tests/test_agent_v2.py",),
+    "routes/agent_v2.py": (
+        "tests/test_agent_v2.py",
+        "tests/test_r2_personal_tx.py",
+        "tests/test_r4_backend_credibility.py",
+    ),
+    "routes/bootstrap.py": ("tests/test_bootstrap_api.py", "tests/test_r4_backend_credibility.py"),
+    "routes/planning.py": ("tests/test_action_workspace.py", "tests/test_r2_personal_tx.py"),
+    "services/workspace.py": (
+        "tests/test_action_workspace.py",
+        "tests/test_r2_personal_tx.py",
+        "tests/test_r4_backend_credibility.py",
+    ),
     "settings.py": ("tests/test_settings.py",),
     "serve.py": ("tests/test_serve.py",),
     "static_assets.py": ("tests/test_static_assets.py",),
-    "canvas_auth.py": ("tests/test_canvas_auth.py",),
+    "canvas_auth.py": ("tests/test_canvas_auth.py", "tests/test_r3_platforms_a.py"),
     "haoke_client.py": ("tests/test_haoke_client.py", "tests/test_haoke_api.py"),
-    "zhixuemeng_client.py": ("tests/test_zhixuemeng_client.py",),
+    "zhixuemeng_client.py": ("tests/test_zhixuemeng_client.py", "tests/test_r3_platforms_b.py"),
     "zhihuishu_store.py": ("tests/test_zhihuishu_store.py", "tests/test_zhihuishu_api.py"),
-    "zhihuishu_worker.py": ("tests/test_zhihuishu_worker.py",),
-    "zhihuishu_browser.py": ("tests/test_zhihuishu_browser.py",),
-    "ketangpai_client.py": ("tests/test_ketangpai.py",),
-    "tongji_oj_client.py": ("tests/test_tongji_oj.py",),
+    "zhihuishu_worker.py": ("tests/test_zhihuishu_worker.py", "tests/test_r3_platforms_b.py"),
+    "zhihuishu_browser.py": ("tests/test_zhihuishu_browser.py", "tests/test_r3_platforms_b.py"),
+    "ketangpai_client.py": ("tests/test_ketangpai.py", "tests/test_r3_platforms_b.py"),
+    "tongji_oj_client.py": ("tests/test_tongji_oj.py", "tests/test_r3_platforms_a.py"),
     "tongji_login_sessions.py": ("tests/test_tongji_login_sessions.py",),
 }
 
@@ -94,6 +159,7 @@ SCRIPT_TESTS: dict[str, tuple[str, ...]] = {
     "scripts/check_test_env.py": ("tests/test_scripts.py", "tests/test_development_workflow.py"),
     "scripts/clean_test_artifacts.py": ("tests/test_scripts.py", "tests/test_development_workflow.py"),
     "scripts/recommend_tests.py": ("tests/test_scripts.py", "tests/test_development_workflow.py"),
+    "scripts/reconcile_platforms_readonly.py": ("tests/test_r5_readonly_reconciliation.py", "tests/test_scripts.py"),
     "scripts/backup_data.py": ("tests/test_backup_data.py",),
     "scripts/pull-production-backup.ps1": ("tests/test_backup_pull_workflow.py",),
     "scripts/install-backup-task.ps1": ("tests/test_backup_pull_workflow.py",),
@@ -230,8 +296,8 @@ def normalize(path: str, repo_root: Path) -> str:
 
 
 def _backend_reason(name: str, posix: str, targeted: bool = False) -> str:
-    if name in {"storage.py", "auth.py", "user_paths.py"}:
-        return "账户、并发与原子写入是数据安全核心，必须先跑 acceptance 回归。"
+    if name in {"storage.py", "tx_wal.py", "auth.py", "user_paths.py"}:
+        return "账户、并发、事务 WAL 与原子写入是数据安全核心，必须先跑 acceptance 回归。"
     if name.startswith("agent_") or posix.startswith("routes/agent") or posix.startswith("services/agent"):
         return "Agent 凭据与写入契约改动，跑 acceptance 回归及 Agent 检查。"
     if posix.startswith(("routes/", "services/")) or name in {"app.py", "web_common.py"}:
@@ -305,9 +371,13 @@ def classify(path: str, catalog: Catalog, repo_root: Path) -> Recommendation:
             ("tests/test_settings.py", "tests/test_deploy_configs.py"),
         )
 
-    if posix.endswith(".py") or posix.startswith(("routes/", "services/")):
-        extra = MODULE_TESTS.get(name, ())
-        if extra and name not in {"storage.py", "auth.py", "user_paths.py"}:
+    if posix.endswith(".py") or posix.startswith(("routes/", "services/", "platforms/")):
+        extra = MODULE_TESTS.get(posix) or MODULE_TESTS.get(name, ())
+        if (
+            extra
+            and name not in {"storage.py", "tx_wal.py", "auth.py", "user_paths.py"}
+            and not posix.startswith(("routes/", "services/"))
+        ):
             return Recommendation(posix, SUITE_DIRECT, "迭代先验证模块契约；交付时按影响面补充集成检查。", extra)
         return Recommendation(
             posix, SUITE_ACCEPTANCE, _backend_reason(name, posix, bool(extra)),

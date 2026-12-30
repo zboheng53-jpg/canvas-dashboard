@@ -9,10 +9,10 @@ Orthogonal 4 dimensions for all task kinds (platform / custom / track_step / rec
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import datetime
 from typing import Any
 
-SHANGHAI_TZ = timezone(timedelta(hours=8))
+from time_semantics import SHANGHAI_TZ, now_shanghai, parse_due
 
 REMOTE_STATUSES = frozenset({"pending", "submitted", "unknown"})
 LOCAL_COMPLETIONS = frozenset({"none", "completed", "reopened"})
@@ -86,112 +86,49 @@ class ResolvedTaskState:
             "unsubmitted_warning": self.unsubmitted_warning,
         }
 
+    def as_todo_fields(self) -> dict[str, Any]:
+        return {
+            "task_status": self.status,
+            "done": self.is_done,
+            "is_deferred": self.is_deferred,
+            "surfaced_from_snooze": self.surfaced_from_snooze,
+            "tracking_state": self.tracking_state,
+            "snooze_until": self.snooze_until,
+        }
 
 def to_shanghai(dt: datetime | None = None) -> datetime:
-    """Return a timezone-aware datetime in Asia/Shanghai."""
-    if dt is None:
-        return datetime.now(SHANGHAI_TZ)
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=SHANGHAI_TZ)
-    return dt.astimezone(SHANGHAI_TZ)
+    return now_shanghai(dt)
 
 
 def shanghai_today_iso(now: datetime | None = None) -> str:
-    return to_shanghai(now).date().isoformat()
+    return now_shanghai(now).date().isoformat()
 
 
 def parse_due_shanghai(raw: str | None) -> DueInfo | None:
-    """Parse a due date/timestamp using unified Asia/Shanghai rules.
-
-    - Pure date (YYYY-MM-DD): effective deadline is that day 23:59:59+08:00;
-      display stays YYYY-MM-DD.
-    - Exact timestamp with 00:00:00 in Shanghai: normalized to previous day
-      23:59:59+08:00; display is previous day YYYY-MM-DD 23:59.
-    - Exact timestamp with non-midnight time: kept as-is in Shanghai;
-      display is YYYY-MM-DD HH:MM.
-    """
-    if not raw or not isinstance(raw, str):
+    """Keep the original return shape for callers of the task-state API."""
+    spec = parse_due(raw)
+    if spec.effective_dt is None:
         return None
-    cleaned = raw.strip()
-    if not cleaned:
-        return None
-
-    # Optional future hook: delegate to time_semantics.parse_due if present.
-    try:
-        import time_semantics  # type: ignore
-
-        parse_due = getattr(time_semantics, "parse_due", None)
-        if callable(parse_due):
-            spec = parse_due(cleaned)
-            if spec is not None and getattr(spec, "effective_dt", None) is not None:
-                return DueInfo(
-                    raw=cleaned,
-                    is_date_only=getattr(spec, "kind", None) == "date_only",
-                    effective_dt=to_shanghai(spec.effective_dt),
-                    due_day=str(spec.due_day),
-                    due_display=str(spec.due_display),
-                )
-    except Exception:
-        pass
-
-    if len(cleaned) == 10:
-        try:
-            parsed_day = date.fromisoformat(cleaned)
-        except ValueError:
-            parsed_day = None
-        if parsed_day is not None and parsed_day.isoformat() == cleaned:
-            eff = datetime.combine(parsed_day, time(23, 59, 59), tzinfo=SHANGHAI_TZ)
-            return DueInfo(
-                raw=cleaned,
-                is_date_only=True,
-                effective_dt=eff,
-                due_day=cleaned,
-                due_display=cleaned,
-            )
-
-    try:
-        dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
-    except (ValueError, TypeError):
-        return None
-    dt_sh = to_shanghai(dt)
-    if dt_sh.hour == 0 and dt_sh.minute == 0 and dt_sh.second == 0:
-        eff = dt_sh - timedelta(seconds=1)
-        return DueInfo(
-            raw=cleaned,
-            is_date_only=False,
-            effective_dt=eff,
-            due_day=eff.date().isoformat(),
-            due_display=eff.strftime("%Y-%m-%d %H:%M"),
-        )
     return DueInfo(
-        raw=cleaned,
-        is_date_only=False,
-        effective_dt=dt_sh,
-        due_day=dt_sh.date().isoformat(),
-        due_display=dt_sh.strftime("%Y-%m-%d %H:%M"),
+        raw=spec.raw,
+        is_date_only=spec.kind == "date_only",
+        effective_dt=spec.effective_dt,
+        due_day=spec.due_day.isoformat(),
+        due_display=spec.due_display,
     )
 
 
 def is_overdue(raw: str | None, now: datetime | None = None) -> bool:
-    info = parse_due_shanghai(raw)
-    if info is None:
-        return False
-    return to_shanghai(now) > info.effective_dt
+    return parse_due(raw).is_overdue(now)
 
 
 def days_overdue(raw: str | None, now: datetime | None = None) -> int | None:
-    info = parse_due_shanghai(raw)
-    if info is None:
-        return None
-    now_sh = to_shanghai(now)
-    if now_sh <= info.effective_dt:
-        return None
-    return max(0, (now_sh.date() - info.effective_dt.date()).days)
+    spec = parse_due(raw)
+    return spec.days_overdue(now) if spec.is_overdue(now) else None
 
 
 def format_due_display(raw: str | None) -> str | None:
-    info = parse_due_shanghai(raw)
-    return info.due_display if info is not None else None
+    return parse_due(raw).due_display
 
 
 def normalize_remote_status(raw_status: Any = None, *, raw_done: bool | None = None) -> str:
@@ -298,3 +235,20 @@ def resolve_task_state(
         snooze_until=clean_snooze,
         unsubmitted_warning=unsubmitted_warning,
     )
+
+
+def personal_task_fields(item: dict, *, today_iso=None, track_status=None) -> dict:
+    """Shared read projection for one-off todos, track steps and recurring occurrences."""
+    state = resolve_task_state(
+        local_completion="completed" if item.get("done") or item.get("status") == "completed" else "none",
+        ignored=bool(item.get("ignored") or item.get("skipped") or item.get("status") == "skipped"),
+        tracking_state=item.get("tracking_state"),
+        snooze_until=item.get("snooze_until"),
+        track_status=track_status,
+        today_iso=today_iso,
+    )
+    return {
+        **state.as_todo_fields(),
+        "deadline": parse_due(item.get("due_date"), kind_hint="date_only").as_deadline(),
+        "active": state.visible,
+    }

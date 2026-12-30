@@ -24,6 +24,17 @@ def test_subtasks_are_isolated_by_source_and_item_id(tmp_path, monkeypatch):
     assert external_subtasks.load_subtasks("alice", "tongjioj", "tjoj_590") == tongjioj
 
 
+def test_batch_reader_keeps_accounts_and_requests_separate(isolated_data):
+    external_subtasks.save_subtasks("alice", "haoke", 101, [{"id": 1, "text": "甲"}])
+    external_subtasks.save_subtasks("bob", "haoke", 101, [{"id": 1, "text": "乙"}])
+    alice = external_subtasks.subtask_reader("alice")
+    bob = external_subtasks.subtask_reader("bob")
+    external_subtasks.save_subtasks("alice", "haoke", 101, [])
+    assert alice("haoke", 101)[0]["text"] == "甲"
+    assert bob("haoke", 101)[0]["text"] == "乙"
+    assert external_subtasks.subtask_reader("alice")("haoke", 101) == []
+
+
 def test_attach_subtasks_includes_empty_lists(tmp_path, monkeypatch):
     monkeypatch.setattr(external_subtasks, "user_dir", lambda username: tmp_path / username)
     external_subtasks.save_subtasks("alice", "zhixuemeng", "work-1", [{"id": 1, "text": "step", "done": False}])
