@@ -225,6 +225,31 @@ def test_https_enable_script_gates_dns_certificate_and_secure_cookie():
     assert "--resolve \"$domain:80:127.0.0.1\"" in script
 
 
+def test_gunicorn_runs_one_agent_scheduler_per_serving_process(monkeypatch):
+    from threading import Event
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import agent_refresh
+    from deploy import gunicorn_conf
+
+    start = Mock(side_effect=Event)
+    monkeypatch.setattr(agent_refresh, "start", start)
+    worker = SimpleNamespace(cfg=SimpleNamespace(workers=1), log=Mock())
+    gunicorn_conf.post_worker_init(worker)
+    gunicorn_conf.post_worker_init(worker)
+    start.assert_called_once_with()
+    assert not worker.agent_refresh_stop.is_set()
+    gunicorn_conf.worker_exit(None, worker)
+    assert worker.agent_refresh_stop.is_set()
+
+    other = SimpleNamespace(cfg=SimpleNamespace(workers=2), log=Mock())
+    gunicorn_conf.post_worker_init(other)
+    gunicorn_conf.worker_exit(None, other)
+    start.assert_called_once_with()
+    other.log.error.assert_called_once()
+
+
 def test_phase4_gunicorn_and_sync_worker_systemd_units():
     repo_root = Path(__file__).parents[1]
     web = (repo_root / "deploy" / "canvas-dashboard.service").read_text(encoding="utf-8")
@@ -234,6 +259,7 @@ def test_phase4_gunicorn_and_sync_worker_systemd_units():
     # Safe single-worker default (1 worker x 16 gthreads) configurable via env vars;
     # Environment= defaults must precede EnvironmentFile= so /etc/canvas-dashboard/canvas-dashboard.env can override.
     assert "-m gunicorn" in web
+    assert "--config deploy/gunicorn_conf.py" in web
     assert "Environment=CANVAS_DASHBOARD_WEB_WORKERS=1" in web
     assert "Environment=CANVAS_DASHBOARD_WEB_THREADS=16" in web
     assert web.index("Environment=CANVAS_DASHBOARD_WEB_WORKERS=1") < web.index(
