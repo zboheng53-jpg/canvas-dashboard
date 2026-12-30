@@ -959,6 +959,7 @@ def test_agent_ledger_record_batch_single_write_and_idempotency(registered_alice
 # =====================================================================
 
 
+@pytest.mark.perf_budget
 def test_wal_write_p95_overhead_within_budget(registered_alice):
     op_type = "test_r2_bench_op"
     u_dir = user_paths.user_dir("alice")

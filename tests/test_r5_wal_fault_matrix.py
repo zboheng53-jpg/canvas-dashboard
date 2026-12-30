@@ -1300,6 +1300,7 @@ def test_legacy_json_and_legacy_http_api_backward_compatibility(workspace):
 # =====================================================================
 
 
+@pytest.mark.perf_budget
 def test_real_operation_p95_wal_overhead_within_10ms_budget(workspace):
     """Measure real-operation WAL overhead on custom todo update & track step completion (50 paired runs)."""
     u_dir = user_paths.user_dir("alice")

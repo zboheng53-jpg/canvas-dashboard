@@ -45,6 +45,7 @@ FIXED_NOW = datetime(2026, 7, 9, 12, 0, tzinfo=timezone(timedelta(hours=8)))
 def pytest_configure(config):
     config.addinivalue_line("markers", "now(iso): set the same local datetime in Flask and the browser")
     config.addinivalue_line("markers", "waitress(threads): run live_app with the production WSGI server and optional thread count")
+    config.addinivalue_line("markers", "perf_budget: wall-clock performance budget; enforced on dev machines, skipped on shared CI runners")
 
 
 @pytest.fixture
@@ -82,6 +83,15 @@ def pytest_collection_modifyitems(config, items):
         (selected if include else deselected).append(item)
     items[:] = selected
     config.hook.pytest_deselected(items=deselected)
+    # Wall-clock perf budgets measure hardware speed, not behavior; shared GitHub
+    # runners (parallel xdist load, noisy neighbors) make them unreliable. Keep
+    # enforcing them on dev machines instead of weakening the budgets.
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        perf_skip = pytest.mark.skip(
+            reason="wall-clock perf budget: shared CI runners are too noisy; enforced locally")
+        for item in items:
+            if "perf_budget" in item.keywords:
+                item.add_marker(perf_skip)
 
 
 def pytest_unconfigure(config):

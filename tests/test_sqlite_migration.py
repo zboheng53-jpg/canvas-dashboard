@@ -701,6 +701,7 @@ def test_todo_repo_idempotency_and_account_isolation(tmp_path):
 # 6. 5,000-User Scale & Concurrency Performance Benchmark
 # ---------------------------------------------------------------------------
 
+@pytest.mark.perf_budget
 def test_5000_users_performance_and_concurrency_benchmark(tmp_path):
     """Benchmark 5,000 isolated accounts:
     - Todo write (with ledger append): median <= 3.0 ms

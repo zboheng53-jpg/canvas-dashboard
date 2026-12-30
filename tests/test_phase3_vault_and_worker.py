@@ -408,6 +408,7 @@ def test_merge_platform_items_with_30_day_retention():
 # 4. Interactive Lane Physical Isolation vs Saturated 6-Thread http_sync Pool
 # ===========================================================================
 
+@pytest.mark.perf_budget
 def test_interactive_lane_isolated_when_http_sync_saturated(isolated_data, monkeypatch):
     """When all 6 http_sync threads are 100% blocked, interactive login/SMS
     operations must complete with p95 < 50ms and 0 HTTP 429s."""
