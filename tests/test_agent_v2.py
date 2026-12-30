@@ -71,7 +71,7 @@ def test_standard_mcp_tools_resources_prompts_and_origin_guard(workspace):
         "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}
     }).get_json()["result"]
     assert init["protocolVersion"] == "2025-11-25"
-    assert init["serverInfo"]["version"] == "2.4.0"
+    assert init["serverInfo"]["version"] == "2.5.0"
     assert set(init["capabilities"].keys()) == {"tools", "resources", "prompts"}
     assert "免打扰" in init["instructions"]
 
@@ -282,27 +282,124 @@ def test_agent_refresh_and_manual_cooldown(workspace, monkeypatch):
     assert "zhihuishu" in res["worker_managed"]
 
 
+def test_periodic_refresh_limits_and_isolates_eligible_accounts(workspace, monkeypatch):
+    client, headers = workspace
+    now = datetime.now(platform_sync.CST)
+    calls = []
+    monkeypatch.setattr(agent_refresh, "_starters", lambda: {
+        "canvas": lambda user: calls.append("canvas") or True,
+        "ketangpai": lambda user: calls.append("ketangpai") or True,
+        "tongjioj": lambda user: calls.append("tongjioj") or True,
+    })
+    for source in ("canvas", "ketangpai", "tongjioj"):
+        platform_sync.mark_connected("alice", source)
+    assert agent_refresh._refresh("alice", now) is None
+    issue(client, headers)
+    platform_sync.update("alice", "canvas", lambda status: status.update(
+        last_attempt_at=(now - timedelta(minutes=14)).isoformat()))
+    platform_sync.update("alice", "ketangpai", lambda status: status.update(
+        next_retry_at=(now + timedelta(minutes=5)).isoformat()))
+    platform_sync.update("alice", "tongjioj", lambda status: status.update(connection_state="needs_reauth"))
+    check = agent_refresh._refresh("alice", now)
+    assert check["retry_eligible_at"] == {
+        "canvas": (now + timedelta(minutes=1)).isoformat(),
+        "ketangpai": (now + timedelta(minutes=5)).isoformat(),
+    }
+    assert calls == []
+    agent_refresh._refresh("alice", now + timedelta(minutes=1))
+    assert calls == ["canvas"]
+    monkeypatch.setattr(agent_auth, "get_token_info", lambda user: {
+        "tokens": [{"protocol": 2, "is_expired": True}, {"protocol": 1, "is_expired": False}]})
+    agent_refresh._refresh("alice", now + timedelta(hours=1))
+    assert calls == ["canvas"]
+
+
+def _age_complete_sync(source, hours):
+    old = (datetime.now(platform_sync.CST) - timedelta(hours=hours)).isoformat()
+    write_json_file(user_paths.user_dir("alice") / f"{source}_cache.json", [])
+    platform_sync.mark_connected("alice", source)
+    platform_sync.record_result("alice", source, ok=True, has_cache=True)
+    platform_sync.update("alice", source, lambda status: status.update(
+        sync_state="complete_success", data_state="fresh", last_attempt_at=old,
+        last_success_at=old, last_complete_sync_at=old))
+    return old
+
+
+def test_mcp_no_events_reports_each_stale_source_and_only_resets_on_success(workspace, monkeypatch):
+    client, headers = workspace
+    token = issue(client, headers)["token"]
+    sources = ("canvas", "ketangpai", "tongjioj")
+    previous = {source: _age_complete_sync(source, 7) for source in sources}
+    calls = []
+
+    def broken(user):
+        calls.append("ketangpai")
+        raise RuntimeError("queue unavailable")
+
+    monkeypatch.setattr(agent_refresh, "_starters", lambda: {
+        "canvas": lambda user: calls.append("canvas") or True,
+        "ketangpai": broken,
+        "tongjioj": lambda user: calls.append("tongjioj") or False,
+    })
+
+    def poll():
+        return client.post("/mcp", headers=bearer(token), json={
+            "jsonrpc": "2.0", "id": 23, "method": "tools/call",
+            "params": {"name": "list_changes", "arguments": {}},
+        }).get_json()["result"]
+
+    response = poll()
+    data = response["structuredContent"]
+    text = response["content"][0]["text"]
+    assert not data["has_changes"]
+    assert calls == list(sources)
+    assert data["refresh_check"]["triggered"] == ["canvas"]
+    assert data["refresh_check"]["dispatch_failed"] == ["ketangpai", "tongjioj"]
+    assert not data["refresh_check"]["offline_or_unconfigured"]
+    assert "保持静默" not in text and "完成前仍以旧缓存为准" in text and "未能入队" in text
+    assert "尚无新的尝试记录" in text
+    for source in sources:
+        alert = data["sync_alerts"][source]
+        assert alert["reason"] == "stale" and alert["no_new_attempt_recorded"]
+        assert alert["last_complete_sync_at"] == previous[source]
+        assert not data["sync_credibility"]["platforms"][source]["is_confirmed"]
+
+    calls.clear()
+    monkeypatch.setattr(agent_refresh.http_sync, "is_refreshing", lambda user, source: source == "canvas")
+    platform_sync.record_result("alice", "ketangpai", ok=False, has_cache=True)
+    platform_sync.record_result("alice", "tongjioj", ok=True, has_cache=True)
+    after = poll()["structuredContent"]
+    assert calls == []
+    assert after["refresh_check"]["already_refreshing"] == ["canvas"]
+    assert after["sync_credibility"]["platforms"]["canvas"]["refreshing"]
+    assert after["refresh_check"]["skipped_cooldown"] == ["ketangpai"]
+    assert after["sync_alerts"]["ketangpai"]["incident_id"] == data["sync_alerts"]["ketangpai"]["incident_id"]
+    assert not after["sync_alerts"]["ketangpai"]["no_new_attempt_recorded"]
+    assert "tongjioj" not in after["sync_alerts"]
+    assert after["sync_credibility"]["platforms"]["tongjioj"]["is_confirmed"]
+
+
+def test_mcp_catches_missed_timer_before_stale_without_false_alarm(workspace, monkeypatch):
+    client, headers = workspace
+    token = issue(client, headers)["token"]
+    _age_complete_sync("canvas", 3)
+    _age_complete_sync("ketangpai", 1)
+    calls = []
+    monkeypatch.setattr(agent_refresh, "_starters", lambda: {
+        "canvas": lambda user: calls.append("canvas") or True,
+        "ketangpai": lambda user: calls.append("ketangpai") or True,
+    })
+    data = tool(client, token, "list_changes").get_json()
+    assert calls == ["canvas"]
+    assert data["refresh_check"]["triggered"] == ["canvas"]
+    assert data["sync_alerts"] == {}
+    assert data["sync_credibility"]["platforms"]["canvas"]["is_confirmed"]
+
+
 def test_mcp_poll_queues_retry_for_connected_degraded_sources(workspace, monkeypatch):
     client, headers = workspace
     token = issue(client, headers)["token"]
-    old = (datetime.now(platform_sync.CST) - timedelta(hours=7)).isoformat()
-    user_dir = user_paths.user_dir("alice")
-    write_json_file(user_dir / "canvas_cache.json", [])
-
-    platform_sync.mark_connected("alice", "canvas")
-    platform_sync.record_result("alice", "canvas", ok=True, has_cache=True)
-
-    def age_complete_sync(status):
-        status.update({
-            "sync_state": "complete_success",
-            "data_state": "fresh",
-            "last_attempt_at": old,
-            "last_success_at": old,
-            "last_complete_sync_at": old,
-        })
-        return status
-
-    platform_sync.update("alice", "canvas", age_complete_sync)
+    _age_complete_sync("canvas", 7)
     platform_sync.mark_disconnected("alice", "ketangpai", has_cache=False)
     requested = []
 

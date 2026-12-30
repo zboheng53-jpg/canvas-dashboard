@@ -7,6 +7,7 @@ import agent_auth
 import auth
 import canvas_auth
 import haoke_client
+import http_sync
 import platform_http
 import platform_sync
 import tongji_oj_client
@@ -40,71 +41,84 @@ def _refresh(username, now):
     if not any(token["protocol"] == 2 and not token["is_expired"] for token in agent_auth.get_token_info(username)["tokens"]):
         return
     states = platform_sync.load(username)["platforms"]
-    for platform, start in _starters().items():
-        state = states[platform]
-        if state["connection_state"] in {"disconnected", "needs_reauth"}:
-            continue
-        # Existing clients check whether platform credentials are configured.
-        attempted = _parse_iso(state["last_attempt_at"])
-        if not attempted or now - attempted >= REFRESH_INTERVAL:
-            start(username)
+    return _dispatch(username, states, platform_sync.PLATFORMS, now, REFRESH_INTERVAL, periodic=True)
 
 
 def request_refresh(username, sources=None, cooldown=MANUAL_REFRESH_COOLDOWN, *, status_snapshot=None):
     """Trigger bounded background refresh for connected HTTP platforms with cooldown protection."""
-    now = datetime.now(platform_sync.CST)
-    starters = _starters()
     states = status_snapshot if isinstance(status_snapshot, dict) else platform_sync.load(username)["platforms"]
-    requested = list(sources) if sources else list(platform_sync.PLATFORMS)
-    triggered = []
-    skipped_cooldown = []
-    offline_or_unconfigured = []
-    worker_managed = []
-    for platform in requested:
+    requested = sources or platform_sync.PLATFORMS
+    return _dispatch(username, states, requested, datetime.now(platform_sync.CST), cooldown)
+
+
+def _dispatch(username, states, requested, now, cooldown, *, periodic=False):
+    starters = _starters()
+    result = {
+        "triggered": [], "already_refreshing": [], "dispatch_failed": [],
+        "skipped_cooldown": [], "retry_eligible_at": {},
+        "offline_or_unconfigured": [], "worker_managed": [],
+    }
+    for platform in dict.fromkeys(requested):
         if platform not in platform_sync.PLATFORMS:
             continue
-        state = states[platform]
         if platform not in starters:
-            worker_managed.append(platform)
+            result["worker_managed"].append(platform)
             continue
-        if state["connection_state"] in {"unconfigured", "disconnected", "needs_reauth"}:
-            offline_or_unconfigured.append(platform)
-            continue
-        attempted = _parse_iso(state["last_attempt_at"])
-        if attempted and now - attempted < cooldown:
-            skipped_cooldown.append(platform)
-            continue
-        if starters[platform](username):
-            triggered.append(platform)
-        else:
-            offline_or_unconfigured.append(platform)
-    return {
-        "triggered": triggered,
-        "skipped_cooldown": skipped_cooldown,
-        "offline_or_unconfigured": offline_or_unconfigured,
-        "worker_managed": worker_managed,
-    }
+        try:
+            state = states[platform]
+            # Old accounts can have saved credentials but no sync metadata.
+            # All starters except Haoke check credentials before submitting.
+            legacy = periodic and state["connection_state"] == "unconfigured"
+            if state["connection_state"] != "connected" and not legacy:
+                result["offline_or_unconfigured"].append(platform)
+                continue
+            if http_sync.is_refreshing(username, platform):
+                result["already_refreshing"].append(platform)
+                continue
+            attempted = _parse_iso(state.get("last_attempt_at"))
+            eligible = max(attempted + cooldown if attempted else now,
+                           _parse_iso(state.get("next_retry_at")) or now)
+            if eligible > now:
+                result["skipped_cooldown"].append(platform)
+                result["retry_eligible_at"][platform] = eligible.isoformat()
+                continue
+            if legacy and platform == "haoke" and not haoke_client.has_credentials(username):
+                result["offline_or_unconfigured"].append(platform)
+            elif starters[platform](username):
+                result["triggered"].append(platform)
+            elif http_sync.is_refreshing(username, platform):
+                # Another request won the race for this queue slot.
+                result["already_refreshing"].append(platform)
+            elif legacy:
+                result["offline_or_unconfigured"].append(platform)
+            else:
+                result["dispatch_failed"].append(platform)
+        except Exception:
+            logger.exception("Agent refresh dispatch failed for %s", platform)
+            result["dispatch_failed"].append(platform)
+    return result
 
 
 def request_unconfirmed_refresh(username, credibility):
-    """Queue bounded retries for connected platforms whose data is unconfirmed."""
+    """Catch a missed timer on aging HTTP data, before it becomes stale."""
     platforms = credibility.get("platforms") or {}
     sources = [
         platform for platform in platform_sync.PLATFORMS
         if (platforms.get(platform) or {}).get("connection_state") == "connected"
-        and (platforms.get(platform) or {}).get("is_degraded")
+        and (platforms[platform].get("is_degraded")
+             or (platform != "zhihuishu" and platforms[platform].get("freshness") == "aging"))
     ]
     if not sources:
         return None
-    try:
-        return {"checked": sources, **request_refresh(username, sources=sources, status_snapshot=platforms)}
-    except Exception:
-        logger.exception("Could not queue retry for unconfirmed platform sync")
-        return {"checked": sources, "triggered": [], "dispatch_failed": sources}
+    check = request_refresh(username, sources=sources, status_snapshot=platforms)
+    for source in check["triggered"] + check.get("already_refreshing", []):
+        platforms[source]["refreshing"] = True
+        platforms[source]["ui_badge"] = "同步中…"
+    return {"checked": sources, **check}
 
 
 def start():
-    """Called once by the production Waitress entry point."""
+    """Start once in the serving process, never during application import."""
     stop = threading.Event()
 
     def loop():
@@ -120,9 +134,9 @@ def start():
                         if identity is not None:
                             with auth.identity_scope(username, identity):
                                 _refresh(username, now)
-                    except (ValueError, RuntimeError, OSError):
+                    except Exception:
                         logger.exception("Agent refresh dispatch failed")
-            except (RuntimeError, OSError):
+            except Exception:
                 logger.exception("Could not enumerate Agent refresh accounts")
             stop.wait(60)
 

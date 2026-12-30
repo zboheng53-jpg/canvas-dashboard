@@ -104,6 +104,7 @@ canvas-dashboard/
   - JSON 是 Web、MCP、Agent HTTP 与日历的唯一权威存储。SQLite 工具用于显式迁移与备份恢复，`canvas-sync-worker.service` 默认关闭，由 `CANVAS_SYNC_WORKER_ENABLED` 单独控制。常规刷新使用有界 HTTP 队列及独立的智慧树定时服务。
 - **Gunicorn 单 / 多 Worker 安全约束 (`deploy/canvas-dashboard.service`)**：
   - 生产服务采用 Gunicorn `gthread`（通过 `CANVAS_DASHBOARD_WEB_WORKERS` 与 `CANVAS_DASHBOARD_WEB_THREADS` 控制进程和线程数）。
+  - Gunicorn 通过 `deploy/gunicorn_conf.py` 在单个 Web 子进程初始化后启动 `agent_refresh`，退出时停止。Waitress 在 `serve.py` 启动同一调度器。每分钟检查一次活跃账号，仅为有未过期、未撤销 v2 令牌的账号调度 HTTP 来源，距上次尝试至少 15 分钟。已断开、需重新登录和正在刷新时跳过，尊重 `next_retry_at`。不依赖打开首页或 Agent 轮询，智慧树仍由独立服务处理。
   - 在 `remote_operations._tasks`、`tongji_oj_client._pending_iam_sessions`、`http_sync` 队列及 `routes/bootstrap._bootstrap_cache` 等单进程内存状态迁入 SQLite（或共享后端）前，**生产主服务必须锁定单 Worker（安全默认 `WORKERS=1`、`THREADS=16`）**；在状态未外部化前开启多 Worker 会导致 202 异步操作轮询 `/api/operations/<token>` 跨进程 404 及 OJ IAM 二次验证失败。
 - **自定义标签 (`tag_store.py`)**：
   - 存储位于 `data/users/<username>/custom_tags.json`，采用锁 + 原子写；按 NFKC 折叠键保证名称唯一，支持 10 种深浅主题适配色板（`slate` / `blue` / `indigo` / `emerald` / `amber` / `rose` / `violet` / `teal` / `orange` / `pink`），未指定颜色时自动轮换分配最少使用的色板。
@@ -116,7 +117,8 @@ canvas-dashboard/
   - `sync_credibility.py` 是 6 平台同步可信度的唯一真相源：统一定义 6 种显式同步状态（`complete_success` / `complete_empty` / `partial_success` / `transient_failure` / `auth_expired` / `schema_anomaly`）、课程/馈送级范围完整性（`directory_confirmed`、`expected_scope_count`、`confirmed_scopes`、`unconfirmed_scopes`）以及 HTTP 200 登录 HTML/错构响应判定（`classify_http_200_anomaly`、`validate_non_empty_records_schema`）。
   - 前后台通过 `platform_sync.begin_sync_attempt()` 与 `commit_sync_writeback()` 写回。相同 `attempt_seq` 只接受首次提交，旧批次不得覆盖新结果。声明完整时，若提供预期数量，按不同范围 ID 校验覆盖，存在未确认范围或覆盖矛盾则拒绝发布该缓存。部分成功可合并已确认范围，保留未确认内容。非完整态不推进 `last_complete_sync_at`。
   - 首屏为好课和同济 OJ 复用同一份同步状态。同济 OJ 的本地缓存读取、调度和提交遵守先账户锁、后刷新锁的顺序，避免读取触发事务恢复时与刷新线程互相等待。网络抓取在锁外执行。
-  - Web（`/api/bootstrap`、`/api/<platform>/todos`）、Agent/MCP（`get_overview`、`list_changes`）与日历（`/api/apple-calendar/subscription`、ICS 的 `X-WR-CALDESC` 和 `DESCRIPTION`）共用可信度判定。缺失缓存与确认空列表分开处理，已连接来源未确认时不显示「全部清零」。首页聚合与 MCP 总览/增量巡检遇到已连接但未确认的平台时，会调用共享有界刷新队列并遵守每来源冷却；只报告已入队或未入队，绝不把旧缓存说成已恢复。
+  - Web（`/api/bootstrap`、`/api/<platform>/todos`）、Agent/MCP（`get_overview`、`list_changes`）与日历（`/api/apple-calendar/subscription`、ICS 的 `X-WR-CALDESC` 和 `DESCRIPTION`）共用可信度判定。缺失缓存与确认空列表分开处理，已连接来源未确认时不显示「全部清零」。首页和 MCP 巡检会对已连接且未确认或已进入 `aging` 的 HTTP 来源尝试补刷。沿用有界队列，按来源冷却 5 分钟，遵守更晚的 `next_retry_at`。入队失败不影响其他来源。
+  - MCP 2.5 保留事件游标语义。`has_changes` 只表示事件变化，每轮单独检查 `sync_alerts`。客户端按平台及 `incident_id` 去重，首次降级或转为需登录时提醒，只有该平台 `is_confirmed=true` 才重置。`no_new_attempt_recorded` 表示数据已陈旧且上次尝试记录仍是那次完整同步。`refresh_check` 区分 `triggered`、`already_refreshing`、`dispatch_failed` 和 `skipped_cooldown`，`retry_eligible_at` 给出冷却结束时间，不承诺届时完成。
   - `platform_sync_status.json` 只保存非敏感的连接、刷新、失败与日历资格状态；必须继续使用锁与原子写，并在损坏时 fail-closed。不得写入密码、Token、Cookie 或订阅地址。
   - 日历按各平台记录独立判断导出资格。首次完整同步或重连后完整同步才能启用已记录平台的导出。仅缺少该平台记录时保留旧缓存的兼容行为。断开连接保留缓存，明确清除平台数据则清除该平台缓存、本地状态、子任务和登录数据，保持其他来源独立。
 - **日历订阅 (`apple_calendar.py`, `services/workspace.py`)**：综合与分类订阅共用本地投影，作业覆盖六个平台与个人待办，读取订阅不触发上游同步。输出按 UTF-8 字节折行并规范文本换行，保留稳定 UID；通过 `REFRESH-INTERVAL` 与 `X-PUBLISHED-TTL` 建议 15 分钟拉取，实际刷新由日历客户端决定，不承诺实时推送。`create_token` 仅存储 `token_hash` 与 ISO8601 CST `created_at`（绝不保存明文 Token），`GET /api/apple-calendar/subscription` 返回激活状态与创建时间；重新生成或撤销链接会使旧地址失效。
