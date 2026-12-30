@@ -7,12 +7,20 @@ import time
 import pytest
 from playwright.sync_api import expect
 
+import agent_refresh
 import platform_sync
 import haoke_client
 import app as dashboard_app
 import external_subtasks
 import tongji_oj_client
 from storage import read_json_file, write_json_file
+
+
+@pytest.fixture(autouse=True)
+def keep_manual_oj_refresh_scenarios_isolated(monkeypatch):
+    # These browser cases exercise explicit refresh and cache-only UI behavior.
+    # Automatic stale-cache dispatch is covered by test_bootstrap_api.py.
+    monkeypatch.setattr(agent_refresh, "request_unconfirmed_refresh", lambda username, credibility: None)
 
 
 def _open_connected_oj(page, live_app, username):
