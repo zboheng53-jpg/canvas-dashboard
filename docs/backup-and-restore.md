@@ -37,9 +37,11 @@ restore cannot revive an account that was later deleted.
 
 Before encryption, every included JSON file must decode as UTF-8 JSON. Backup creation fails rather than archiving malformed JSON.
 
+An account with a pending `.tx_wal.json` blocks backup creation. Allow the application to recover that transaction, stop writers again, and retry. Never discard the log to force a backup. The log can reference a staged cache that the archive excludes.
+
 The standard policy intentionally excludes rebuildable or volatile data:
 
-- `*_cache.json`, `holiday_cache.json`, and `term_cache.json`;
+- `*_cache.json`, staged `.*_cache.json.pending` files, `holiday_cache.json`, and `term_cache.json`;
 - `zhihuishu_status.json`, login-session metadata, and the worker lock;
 - `.corrupt-*` forensic copies and server logs;
 - every `zhihuishu_chromium_profile/`.

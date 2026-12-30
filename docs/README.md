@@ -7,6 +7,7 @@
 - `../CHANGELOG.md`: user-visible changes; unreleased work is not a deployment record.
 
 - `../README.md`: project entry point and local quick start.
+- `module-contracts.md`: current module boundaries, data contracts, and business invariants.
 - `architecture.md`: runtime architecture, data boundaries, refresh flows, and release layout.
 - `operations.md`: production deployment, rollback, services, health, TLS, and incident commands.
 - `github-deploy.md`: GitHub Actions deployment, restricted deploy user, environment secrets, rollback workflow, and the backup-policy tradeoff.
@@ -15,6 +16,7 @@
 - `../design.md`: UI style guide, Figma-to-CSS token map, component rules, and responsive layout constraints.
 - `../deploy/zhihuishu-login-tunnel.md`: concrete 智慧树 and Tongji browser-login production runbook.
 - `../AGENTS.md`: coding-agent rules and current implementation contracts.
+- `super-agent/`: planning baseline for the Super-Agent transformation (roadmap, MCP v2 plan and redo spec, meeting notes); merged from the former `super  agent` workspace on 2026-12-11, server connection details sanitized out.
 
 ## Historical
 

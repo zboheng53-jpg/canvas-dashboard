@@ -12,6 +12,7 @@ import recurring_todo_store
 import schedule_store
 import user_paths
 import workspace_agenda
+from test_agent_v2 import issue, tool
 
 
 @pytest.fixture
@@ -99,8 +100,7 @@ def test_past_time_block_does_not_change_project_focus(linkage_env):
 
 
 def test_link_06_agent_todos_aligns_with_focus_today(linkage_env):
-    """LINK-06: Shared todos aggregator includes today's growth tasks."""
-    from services import workspace as workspace_service
+    """LINK-06: Today and the Agent list expose the same actionable work."""
     c, h = linkage_env
 
     p = c.post("/api/projects", json={"name": "考研复习"}, headers=h).get_json()["project"]
@@ -110,9 +110,12 @@ def test_link_06_agent_todos_aligns_with_focus_today(linkage_env):
         "highlighted": True,
     })
 
-    agent_todos = workspace_service._aggregate_agent_todos("alice")
-    titles = [t["title"] for t in agent_todos]
-    assert "背诵考研单词" in titles
+    today_item, = c.get("/api/projects/todos").get_json()["items"]
+    assert today_item["title"] == "背诵考研单词"
+    c.put("/api/agent/settings-v2", headers=h, json={"include_personal": True})
+    token = issue(c, h)["token"]
+    tasks = tool(c, token, "list_tasks", {"source": "custom"}).get_json()["tasks"]
+    assert {(t["id"], t["title"]) for t in tasks} == {(today_item["canonical_ref"], today_item["title"])}
 
 
 def test_schedule_and_task_keep_their_own_notes(linkage_env):

@@ -50,7 +50,8 @@ def test_scheduled_cycle_skips_fetch_until_interval(tmp_path, monkeypatch):
     assert zhihuishu_store.load_cache("alice")["items"] == []
 
 
-def test_scheduled_cycle_fetches_after_interval(tmp_path, monkeypatch):
+def test_scheduled_cycle_fetches_after_interval(isolated_data, monkeypatch):
+    import auth
     import zhihuishu_store
     import zhihuishu_worker
 
@@ -67,13 +68,14 @@ def test_scheduled_cycle_fetches_after_interval(tmp_path, monkeypatch):
         def fetch_assignments(username):
             return [{"id": "zhs_1", "title": "作业"}]
 
-    monkeypatch.setattr(zhihuishu_store, "DATA_DIR", tmp_path)
+    assert auth.register("alice", "password1")[0]
     monkeypatch.setattr(zhihuishu_worker, "zhihuishu_browser", FakeBrowser, raising=False)
     zhihuishu_store.save_status("alice", {"session": "active", "last_fetch_at": 1000.0})
 
     zhihuishu_worker.run_scheduled_cycle("alice", now=1000.0 + zhihuishu_worker.FETCH_INTERVAL_SECONDS + 1)
 
     assert zhihuishu_store.load_cache("alice")["items"][0]["id"] == "zhs_1"
+    assert (isolated_data / "users" / "alice" / "agent_snapshots.json").exists()
 
 
 def test_all_users_round_discovers_users_added_after_start(tmp_path, monkeypatch):

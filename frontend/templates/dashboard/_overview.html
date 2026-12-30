@@ -1,4 +1,17 @@
           <section class="dashboard-view" id="dashboard-view-overview" data-view-panel="overview">
+    <!-- 平台登录过期提醒横幅 (Reauth Attention Banner) -->
+    <div class="reauth-banner hidden" id="reauth-attention-banner" role="alert" aria-live="polite">
+      <div class="reauth-banner__body">
+        <span class="reauth-banner__icon" aria-hidden="true">!</span>
+        <div class="reauth-banner__copy">
+          <strong class="reauth-banner__title" id="reauth-banner-title">平台登录已过期，请重新登录</strong>
+          <span class="reauth-banner__desc" id="reauth-banner-desc"></span>
+        </div>
+      </div>
+      <div class="reauth-banner__actions" id="reauth-banner-actions"></div>
+      <button type="button" class="ui-icon-button reauth-banner__dismiss" id="reauth-banner-dismiss" aria-label="暂时关闭此提醒" title="暂时关闭此提醒">×</button>
+    </div>
+
     <!-- Top Bar -->
     <div class="card context-card">
     <header class="top-bar opt1-header enter-top-bar">
@@ -38,7 +51,7 @@
       <button type="button" class="ui-button kpi" id="kpi-pending" onclick="handleKpiJump('pending')" aria-label="查看待完成待办">
         <span class="k-label">待完成</span>
         <span class="k-value" id="stat-pending-count">0</span>
-        <span class="k-hint" id="stat-pending-diff">全部清零</span>
+        <span class="k-hint" id="stat-pending-diff">同步状态检查中…</span>
       </button>
       <button type="button" class="ui-button kpi" id="kpi-due" onclick="handleKpiJump('due')" aria-label="跳转至即将截止待办">
         <span class="k-label">72 小时内截止</span>
@@ -141,6 +154,14 @@
                 <p class="todo-source-manager-status" id="todo-source-manager-status" role="status" aria-live="polite">连接过的平台会自动出现在这里。</p>
               </div>
             </details>
+          </div>
+
+          <!-- 按任务类型筛选（作业/测验 vs 资料/通知/签到） -->
+          <div class="todo-type-filters" id="todo-type-filters" role="group" aria-label="按事项类型筛选待办">
+            <span class="todo-type-filters__label">类型</span>
+            <button type="button" class="ui-button ui-button--choice f-chip todo-type-filter is-on is-active" data-todo-item-type="all" aria-pressed="true">全部 <span class="n" id="type-count-all">0</span></button>
+            <button type="button" class="ui-button ui-button--choice f-chip todo-type-filter" data-todo-item-type="assignment" aria-pressed="false">作业/测验 <span class="n" id="type-count-assignment">0</span></button>
+            <button type="button" class="ui-button ui-button--choice f-chip todo-type-filter" data-todo-item-type="non_assignment" aria-pressed="false">资料/通知/签到 <span class="n" id="type-count-non_assignment">0</span></button>
           </div>
 
           <!-- Unified todo list -->

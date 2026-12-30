@@ -31,8 +31,12 @@ import settings
 import platform_sync
 import http_sync
 import auth
-from platform_state import PlatformStateStore
+import sync_credibility
+from platform_state import PlatformStateStore, state_to_retention_map
+from platforms.base import merge_platform_items_with_retention
 from storage import locked_json_update, read_json_file, write_json_file, load_or_create_bytes, delete_file
+from sync_credibility import SyncOutcome, SyncScope
+from time_semantics import now_shanghai
 from user_paths import DATA_DIR, user_dir
 
 logger = logging.getLogger(__name__)
@@ -76,6 +80,8 @@ _pending_iam_sessions: dict[str, dict] = {}
 _refresh_lock = threading.RLock()
 _refresh_jobs: dict[str, object] = {}
 _refresh_context = threading.local()
+_fetch_meta_local = threading.local()
+_pending_bg_local = threading.local()
 
 
 class _RefreshCancelled(Exception):
@@ -86,6 +92,14 @@ def _check_refresh_active(username: str):
     job = getattr(_refresh_context, "job", None)
     if job is not None and _refresh_jobs.get(username) is not job:
         raise _RefreshCancelled()
+
+
+def _connection_revision(username: str) -> int:
+    cfg_file = user_dir(username) / "config.json"
+    if not cfg_file.exists():
+        return 0
+    cfg = read_json_file(cfg_file, {})
+    return int(cfg.get("tongjioj_connection_revision", 0)) if isinstance(cfg, dict) else 0
 
 
 def _config_file(username: str):
@@ -122,6 +136,8 @@ def save_credentials(
     password: str,
     login_mode: str = "iam",
     cookies: dict[str, str] | None = None,
+    *,
+    bump_revision: bool | None = None,
 ):
     """Save encrypted Tongji OJ credentials and optional session cookies."""
     f = _get_fernet()
@@ -136,21 +152,30 @@ def save_credentials(
         cookie_payload = json.dumps(cookies, ensure_ascii=False)
         cookie_encrypted = f.encrypt(cookie_payload.encode("utf-8")).decode("ascii")
 
+    is_explicit = (
+        getattr(_refresh_context, "job", None) is None
+        and not getattr(_refresh_context, "auto_reauth", False)
+        if bump_revision is None
+        else bool(bump_revision)
+    )
+
     def _update(cfg):
         cfg["tongjioj_credentials_encrypted"] = cred_encrypted
         if cookie_encrypted is not None:
             cfg["tongjioj_cookies_encrypted"] = cookie_encrypted
+        if is_explicit:
+            cfg["tongjioj_connection_revision"] = int(cfg.get("tongjioj_connection_revision", 0)) + 1
         return cfg
 
     with auth.account_write(username), _refresh_lock:
         _check_refresh_active(username)
-        if getattr(_refresh_context, "job", None) is None:
+        if is_explicit:
             # A new explicit login invalidates an older background session.
             _refresh_jobs.pop(username, None)
         if cookies:
             _cookie_cache[username] = dict(cookies)
         locked_json_update(_config_file(username), {}, _update)
-        if getattr(_refresh_context, "job", None) is None:
+        if is_explicit:
             delete_file(_cache_file(username))
 
 
@@ -231,20 +256,22 @@ def has_credentials(username: str) -> bool:
 
 
 def logout(username: str):
-    """Clear stored credentials and session cookies."""
+    """Clear stored credentials and session cookies and bump connection revision."""
     with auth.account_write(username), _refresh_lock:
         _refresh_jobs.pop(username, None)
         _cookie_cache.pop(username, None)
         _pending_iam_sessions.pop(username, None)
-        config_file = _config_file(username)
-        if config_file.exists():
-            def _clear(cfg):
-                cfg.pop("tongjioj_credentials_encrypted", None)
-                cfg.pop("tongjioj_cookies_encrypted", None)
-                cfg.pop("tongjioj_selected_course", None)
-                cfg.pop("tongjioj_courses", None)
-                return cfg
+        config_file = user_dir(username) / "config.json"
 
+        def _clear(cfg):
+            cfg.pop("tongjioj_credentials_encrypted", None)
+            cfg.pop("tongjioj_cookies_encrypted", None)
+            cfg.pop("tongjioj_selected_course", None)
+            cfg.pop("tongjioj_courses", None)
+            cfg["tongjioj_connection_revision"] = int(cfg.get("tongjioj_connection_revision", 0)) + 1
+            return cfg
+
+        if config_file.exists() or config_file.parent.exists():
             locked_json_update(config_file, {}, _clear)
 
 
@@ -352,6 +379,8 @@ def _is_oj_authenticated_response(resp) -> bool:
     """Check whether a response from oj.tongji.edu.cn is an authenticated page (not login page)."""
     url = str(getattr(resp, "url", "") or "")
     text = getattr(resp, "text", "") or ""
+    if resp.status_code != 200:
+        return False
     if urlsplit(url).hostname != "oj.tongji.edu.cn":
         return False
     if "/index.php/login" in url:
@@ -360,7 +389,9 @@ def _is_oj_authenticated_response(resp) -> bool:
         return False
     if "Unified_Certification" in text and "统一身份认证登录" in text and "dashboard" not in url:
         return False
-    return resp.status_code == 200
+    if sync_credibility.looks_like_login_html(text):
+        return False
+    return True
 
 
 def _session_cookies_dict(sess: requests.Session) -> dict[str, str]:
@@ -413,7 +444,19 @@ def iam_login(username: str, student_id: str, password: str) -> dict:
         # Step 1: Visit OJ Unified_Certification endpoint, which redirects to iam.tongji.edu.cn
         r1 = sess.get(OJ_IAM_LOGIN_URL, timeout=15, allow_redirects=True)
         if r1.status_code == 403 and urlsplit(str(r1.url)).hostname == "oj.tongji.edu.cn":
-            return {"ok": False, "error": "同济 OJ 拒绝了服务器的访问（HTTP 403），请联系平台管理员检查服务器 IP"}
+            return {
+                "ok": False,
+                "error_kind": "auth_expired",
+                "code": "oj_forbidden",
+                "error": "同济 OJ 拒绝了服务器的访问（HTTP 403），请联系平台管理员检查服务器 IP",
+            }
+        if r1.status_code >= 500:
+            return {
+                "ok": False,
+                "error_kind": "transient_failure",
+                "code": f"http_{r1.status_code}",
+                "error": f"统一身份认证服务暂不可用（HTTP {r1.status_code}），请稍后重试",
+            }
         if _is_oj_authenticated_response(r1) and "/index.php/dashboard" in str(r1.url):
             cookies = _session_cookies_dict(sess)
             save_credentials(username, student_id, password, login_mode="iam", cookies=cookies)
@@ -422,7 +465,12 @@ def iam_login(username: str, student_id: str, password: str) -> dict:
         authn_lc_key, sp_chain_code = _extract_iam_page_params(r1.text, str(r1.url))
         if not authn_lc_key or not sp_chain_code:
             logger.warning("Tongji IAM login page missing authnLcKey/spAuthChainCode: url=%s", r1.url)
-            return {"ok": False, "error": "无法解析统一身份认证页面参数，请稍后重试"}
+            return {
+                "ok": False,
+                "error_kind": "schema_anomaly",
+                "code": "iam_page_schema_anomaly",
+                "error": "无法解析统一身份认证页面参数，请稍后重试",
+            }
 
         encrypted_pwd = _encrypt_rsa_password(password)
 
@@ -445,6 +493,8 @@ def iam_login(username: str, student_id: str, password: str) -> dict:
             if vc_resp.text.strip().lower() == "true":
                 return {
                     "ok": False,
+                    "error_kind": "auth_expired",
+                    "code": "oj_iam_captcha_required",
                     "error": "统一身份认证当前触发图形验证码保护，请稍后重试或使用平台密码登录",
                 }
         except Exception:
@@ -471,9 +521,21 @@ def iam_login(username: str, student_id: str, password: str) -> dict:
             },
             timeout=15,
         )
+        if getattr(r2, "status_code", 200) >= 500:
+            return {
+                "ok": False,
+                "error_kind": "transient_failure",
+                "code": f"http_{r2.status_code}",
+                "error": f"统一身份认证服务暂不可用（HTTP {r2.status_code}），请稍后重试",
+            }
         auth_res = _parse_iam_ajax_response(r2)
         if not auth_res:
-            return {"ok": False, "error": "统一身份认证返回格式异常，请稍后重试"}
+            return {
+                "ok": False,
+                "error_kind": "schema_anomaly",
+                "code": "iam_invalid_response",
+                "error": "统一身份认证返回格式异常，请稍后重试",
+            }
 
         if str(auth_res.get("loginFailed")).lower() != "false":
             view = str(auth_res.get("view") or "")
@@ -513,6 +575,8 @@ def iam_login(username: str, student_id: str, password: str) -> dict:
                 return {
                     "ok": False,
                     "need_second_auth": True,
+                    "error_kind": "auth_expired",
+                    "code": "oj_iam_reauth_required",
                     "mobile": mobile,
                     "email": email,
                     "auth_methods": auth_methods,
@@ -523,7 +587,12 @@ def iam_login(username: str, student_id: str, password: str) -> dict:
                 or auth_res.get("message")
                 or auth_res.get("errorMsg")
             )
-            return {"ok": False, "error": _clean_iam_error(raw_err)}
+            return {
+                "ok": False,
+                "error_kind": "auth_expired",
+                "code": "oj_invalid_credentials",
+                "error": _clean_iam_error(raw_err),
+            }
 
         resolved_user = str(auth_res.get("j_username") or student_id)
 
@@ -544,23 +613,60 @@ def iam_login(username: str, student_id: str, password: str) -> dict:
             timeout=20,
             allow_redirects=True,
         )
+        if getattr(r3, "status_code", 200) >= 500:
+            return {
+                "ok": False,
+                "error_kind": "transient_failure",
+                "code": f"http_{r3.status_code}",
+                "error": f"同济 OJ 服务暂不可用（HTTP {r3.status_code}），请稍后重试",
+            }
 
         if not _is_oj_authenticated_response(r3):
             # Verify by requesting dashboard directly
             r_check = sess.get(OJ_DASHBOARD_URL, timeout=15, allow_redirects=True)
+            if getattr(r_check, "status_code", 200) >= 500:
+                return {
+                    "ok": False,
+                    "error_kind": "transient_failure",
+                    "code": f"http_{r_check.status_code}",
+                    "error": f"同济 OJ 服务暂不可用（HTTP {r_check.status_code}），请稍后重试",
+                }
             if not _is_oj_authenticated_response(r_check):
-                return {"ok": False, "error": "统一身份认证成功但未能建立实训平台会话，请确认已注册实训平台账号"}
+                return {
+                    "ok": False,
+                    "error_kind": "auth_expired",
+                    "code": "oj_session_failed",
+                    "error": "统一身份认证成功但未能建立实训平台会话，请确认已注册实训平台账号",
+                }
 
         cookies = _session_cookies_dict(sess)
         save_credentials(username, student_id, password, login_mode="iam", cookies=cookies)
         _pending_iam_sessions.pop(username, None)
         return {"ok": True}
+    except requests.Timeout as e:
+        logger.warning("Tongji OJ IAM login timeout for %s: %s", username, e)
+        return {
+            "ok": False,
+            "error_kind": "transient_failure",
+            "code": "upstream_timeout",
+            "error": f"网络连接超时: {e}",
+        }
     except requests.RequestException as e:
         logger.warning(f"Tongji OJ IAM login network error for {username}: {e}")
-        return {"ok": False, "error": f"网络连接失败: {e}"}
+        return {
+            "ok": False,
+            "error_kind": "transient_failure",
+            "code": "upstream_network_error",
+            "error": f"网络连接失败: {e}",
+        }
     except Exception as e:
         logger.warning(f"Tongji OJ IAM login unexpected error for {username}: {e}")
-        return {"ok": False, "error": f"登录失败: {e}"}
+        return {
+            "ok": False,
+            "error_kind": "transient_failure",
+            "code": "oj_login_error",
+            "error": f"登录失败: {e}",
+        }
 
 
 def iam_send_second_auth_code(username: str, auth_type: str = "sms") -> dict:
@@ -697,6 +803,20 @@ def local_login(username: str, oj_account: str, password: str) -> dict:
 
     try:
         r1 = sess.get(OJ_LOCAL_LOGIN_URL, timeout=15, allow_redirects=True)
+        if getattr(r1, "status_code", 200) >= 500:
+            return {
+                "ok": False,
+                "error_kind": "transient_failure",
+                "code": f"http_{r1.status_code}",
+                "error": f"同济 OJ 登录服务暂不可用（HTTP {r1.status_code}）",
+            }
+        if getattr(r1, "status_code", 200) == 403:
+            return {
+                "ok": False,
+                "error_kind": "auth_expired",
+                "code": "oj_forbidden",
+                "error": "同济 OJ 拒绝了登录请求（HTTP 403）",
+            }
         m_csrf = re.search(
             r'name=["\']shj_csrf_token["\'][^>]*value=["\']([^"\']+)["\']',
             r1.text,
@@ -713,18 +833,48 @@ def local_login(username: str, oj_account: str, password: str) -> dict:
             timeout=15,
             allow_redirects=True,
         )
+        if getattr(r2, "status_code", 200) >= 500:
+            return {
+                "ok": False,
+                "error_kind": "transient_failure",
+                "code": f"http_{r2.status_code}",
+                "error": f"同济 OJ 登录服务暂不可用（HTTP {r2.status_code}）",
+            }
         if not _is_oj_authenticated_response(r2):
-            return {"ok": False, "error": "实训平台用户名或密码错误"}
+            return {
+                "ok": False,
+                "error_kind": "auth_expired",
+                "code": "oj_invalid_credentials",
+                "error": "实训平台用户名或密码错误",
+            }
 
         cookies = _session_cookies_dict(sess)
         save_credentials(username, oj_account, password, login_mode="local", cookies=cookies)
         return {"ok": True}
+    except requests.Timeout as e:
+        logger.warning("Tongji OJ local login timeout for %s: %s", username, e)
+        return {
+            "ok": False,
+            "error_kind": "transient_failure",
+            "code": "upstream_timeout",
+            "error": f"网络连接超时: {e}",
+        }
     except requests.RequestException as e:
         logger.warning(f"Tongji OJ local login network error for {username}: {e}")
-        return {"ok": False, "error": f"网络连接失败: {e}"}
+        return {
+            "ok": False,
+            "error_kind": "transient_failure",
+            "code": "upstream_network_error",
+            "error": f"网络连接失败: {e}",
+        }
     except Exception as e:
         logger.warning(f"Tongji OJ local login error for {username}: {e}")
-        return {"ok": False, "error": f"登录失败: {e}"}
+        return {
+            "ok": False,
+            "error_kind": "transient_failure",
+            "code": "oj_login_error",
+            "error": f"登录失败: {e}",
+        }
 
 
 # ---- HTML Parsing (Read-Only List Pages) ----
@@ -811,8 +961,44 @@ def parse_assignments_html(html: str) -> tuple[list[dict], list[dict]]:
     Does NOT make any network requests or open any assignment/problem links.
     Skips built-in pseudo-courses `0` (`My own assignments`) and `1` (`community`).
     """
+    courses, assignments, _, _ = _scan_assignments_html(html)
+    return courses, assignments
+
+
+def _is_valid_finish_time_cell(raw_time: str) -> bool:
+    text = (raw_time or "").strip()
+    if not text or text.startswith("0000-00-00"):
+        return True
+    _, _, due_ts = _parse_finish_time(text)
+    return due_ts is not None
+
+
+def _scan_assignments_html_detailed(html: str) -> dict:
+    """Scan `/index.php/assignments` HTML with structured scope completeness & anomaly detection."""
     courses: list[dict] = []
     assignments: list[dict] = []
+    failed_courses: set[str] = set()
+    confirmed_scopes: list[dict] = []
+    unconfirmed_scopes: list[dict] = []
+    recognized = False
+
+    html_text = html or ""
+    anomaly = sync_credibility.classify_http_200_anomaly(html_text, expected_kind="html")
+    if anomaly is not None and anomaly.is_login_html:
+        return {
+            "courses": [],
+            "assignments": [],
+            "failed_courses": set(),
+            "confirmed_scopes": [],
+            "unconfirmed_scopes": [],
+            "recognized": False,
+            "truncated": False,
+            "directory_confirmed": False,
+            "anomaly_code": anomaly.anomaly_code,
+            "anomaly_message": anomaly.message,
+            "all_shifted": False,
+        }
+    truncated = bool(anomaly is not None and anomaly.anomaly_code == "truncated_html_document")
 
     # Match <h2 id="course_btn" data-id="{cid}" ...><a>{cname}</a>...</h2>
     # followed by <div id="course{cid}" ...>...<table class="sharif_table">...</table>
@@ -821,10 +1007,13 @@ def parse_assignments_html(html: str) -> tuple[list[dict], list[dict]]:
         re.DOTALL | re.IGNORECASE,
     )
 
-    for match in heading_pattern.finditer(html):
+    headings = list(heading_pattern.finditer(html_text))
+    shifted_course_ids: set[str] = set()
+    for index, match in enumerate(headings):
         course_id = match.group(1).strip()
         raw_course_title = re.sub(r"<[^>]+>", "", match.group(2)).strip()
         if course_id in ("0", "1"):
+            recognized = True
             continue
 
         course_name = _clean_course_name(raw_course_title, course_id)
@@ -836,15 +1025,33 @@ def parse_assignments_html(html: str) -> tuple[list[dict], list[dict]]:
             rf'<div[^>]*\bid=["\']course{re.escape(course_id)}["\'][^>]*>(.*?)</table>',
             re.DOTALL | re.IGNORECASE,
         )
-        div_match = div_pattern.search(html, match.end())
-        if not div_match:
+        section_end = headings[index + 1].start() if index + 1 < len(headings) else len(html_text)
+        div_match = div_pattern.search(html_text, match.end(), section_end)
+        if not div_match or "<table" not in div_match.group(1).lower():
+            failed_courses.add(course_id)
+            unconfirmed_scopes.append(
+                SyncScope(
+                    id=course_id,
+                    name=course_name,
+                    status="unconfirmed",
+                    reason="页面内容被截断" if truncated else "缺少课程作业表格",
+                    error_code="truncated_html_document" if truncated else "missing_course_table",
+                ).to_dict()
+            )
             continue
+        recognized = True
 
         parser = _TableTextParser()
         parser.feed(div_match.group(1) + "</table>")
 
+        course_assignments: list[dict] = []
+        course_row_error_reason: str | None = None
+        course_row_error_code: str | None = None
         for row in parser.rows:
             if len(row) < 8:
+                if row and row[0]["text"] and "nothing to display" not in row[0]["text"].lower():
+                    course_row_error_reason = "作业表列数不足或已错位"
+                    course_row_error_code = "schema_shifted_table_columns"
                 continue
             title = row[0]["text"]
             plan = row[1]["text"]
@@ -865,13 +1072,16 @@ def parse_assignments_html(html: str) -> tuple[list[dict], list[dict]]:
                 if m_aid:
                     assignment_id = m_aid.group(1)
                     break
-            if not assignment_id:
-                assignment_id = f"{course_id}_{title}"
 
             m_pcount = re.search(r"(\d+)\s*problems?", prob_cell["text"], re.IGNORECASE)
+            if not assignment_id or not _is_valid_finish_time_cell(finish_time):
+                course_row_error_reason = "作业表列结构错位或缺少题目列表链接/截止时间"
+                course_row_error_code = "schema_shifted_table_columns"
+                continue
+
             problem_count = int(m_pcount.group(1)) if m_pcount else 0
 
-            assignments.append({
+            course_assignments.append({
                 "assignment_id": str(assignment_id),
                 "course_id": str(course_id),
                 "course": course_name,
@@ -885,14 +1095,94 @@ def parse_assignments_html(html: str) -> tuple[list[dict], list[dict]]:
                 "status": status_text,
             })
 
-    return courses, assignments
+        if course_row_error_code is not None:
+            failed_courses.add(course_id)
+            shifted_course_ids.add(course_id)
+            unconfirmed_scopes.append(
+                SyncScope(
+                    id=course_id,
+                    name=course_name,
+                    status="unconfirmed",
+                    reason=course_row_error_reason,
+                    error_code=course_row_error_code,
+                ).to_dict()
+            )
+        else:
+            assignments.extend(course_assignments)
+            confirmed_scopes.append(
+                SyncScope(id=course_id, name=course_name, status="confirmed").to_dict()
+            )
+
+    all_shifted = bool(courses) and len(shifted_course_ids) == len(courses)
+    if truncated and recognized and confirmed_scopes and not unconfirmed_scopes:
+        unconfirmed_scopes.append(
+            SyncScope(
+                id="page",
+                name="后续课程列表",
+                status="unconfirmed",
+                reason="页面 HTML 在末尾被截断",
+                error_code="truncated_html_document",
+            ).to_dict()
+        )
+        failed_courses.add("page")
+
+    anomaly_code = None
+    anomaly_message = None
+    directory_confirmed = bool(recognized and not truncated and not all_shifted)
+    if not recognized:
+        anomaly_code = "truncated_html_document" if truncated else (
+            anomaly.anomaly_code if anomaly is not None else "unrecognized_page_structure"
+        )
+        anomaly_message = (
+            "同济OJ页面内容被截断，已保留上次数据"
+            if truncated
+            else "同济OJ作业列表结构异常，已保留上次数据"
+        )
+        directory_confirmed = False
+    elif all_shifted:
+        anomaly_code = "schema_shifted_table_columns"
+        anomaly_message = "同济OJ作业表列结构变化或错位，已保留上次数据"
+        directory_confirmed = False
+    elif truncated and not confirmed_scopes:
+        anomaly_code = "truncated_html_document"
+        anomaly_message = "同济OJ页面内容被截断，已保留上次数据"
+        directory_confirmed = False
+
+    return {
+        "courses": courses,
+        "assignments": assignments,
+        "failed_courses": failed_courses,
+        "confirmed_scopes": confirmed_scopes,
+        "unconfirmed_scopes": unconfirmed_scopes,
+        "recognized": recognized,
+        "truncated": truncated,
+        "directory_confirmed": directory_confirmed,
+        "anomaly_code": anomaly_code,
+        "anomaly_message": anomaly_message,
+        "all_shifted": all_shifted,
+    }
+
+
+def _scan_assignments_html(html: str):
+    detail = _scan_assignments_html_detailed(html)
+    return detail["courses"], detail["assignments"], detail["failed_courses"], detail["recognized"]
+
+
+RETENTION_DAYS = 30
 
 
 def build_assignment_todos(
     assignments: list[dict],
     selected_course: str | None = None,
+    now: datetime | None = None,
 ) -> list[dict]:
-    """Project open assignments; manual completion is overlaid by PlatformStateStore."""
+    """Project open assignments and Closed assignments within the 30-day retention window.
+
+    Manual completion is overlaid by PlatformStateStore; strictly read-only top-level list.
+    """
+    now_cst = now.astimezone(CST) if now and now.tzinfo else (now.replace(tzinfo=CST) if now else datetime.now(CST))
+    retention_cutoff = now_cst - timedelta(days=RETENTION_DAYS)
+
     todos: list[dict] = []
     for asg in assignments:
         course_id = str(asg.get("course_id") or "")
@@ -904,15 +1194,24 @@ def build_assignment_todos(
         title = asg.get("title") or ""
         status_text = (asg.get("status") or "").strip().lower()
 
-        # Only include open assignments
-        if status_text and status_text != "open":
-            continue
-
         problem_count = int(asg.get("problem_count") or 0)
         if problem_count <= 0:
             continue
 
         due_str, due_date, due_ts = _parse_finish_time(asg.get("finish_time") or "")
+
+        # Keep open assignments always; retain Closed assignments for 30 days after finish_time
+        if status_text and status_text != "open":
+            if not due_ts:
+                continue
+            try:
+                finish_dt = datetime.fromisoformat(due_ts)
+                if finish_dt.tzinfo is None:
+                    finish_dt = finish_dt.replace(tzinfo=CST)
+            except ValueError:
+                continue
+            if finish_dt < retention_cutoff:
+                continue
 
         todos.append({
             "id": f"tjoj_{assignment_id}",
@@ -923,8 +1222,13 @@ def build_assignment_todos(
             "due_str": due_str,
             "due_date": due_date or (asg.get("finish_time") or ""),
             "due_ts": due_ts,
+            "start_time": asg.get("start_time") or "",
+            "coefficient": asg.get("coefficient") or "",
             "type": "编程作业",
             "type_raw": "assignment",
+            "item_type": "assignment",
+            "remote_status": "unknown",
+            "status": status_text or "open",
             "problem_count": problem_count,
             "url": OJ_ASSIGNMENTS_URL,
         })
@@ -951,7 +1255,12 @@ def _read_cache_payload(username: str) -> dict | None:
 
 
 def _is_cache_fresh(cached: dict | None) -> bool:
-    if not cached or cached.get("version") != CACHE_SCHEMA_VERSION or not cached.get("updated_at"):
+    if (
+        not cached
+        or cached.get("version") != CACHE_SCHEMA_VERSION
+        or cached.get("sync_complete") is False
+        or not cached.get("updated_at")
+    ):
         return False
     try:
         updated_at = datetime.fromisoformat(cached["updated_at"])
@@ -960,32 +1269,43 @@ def _is_cache_fresh(cached: dict | None) -> bool:
         return False
 
 
-def _save_cache_payload(username: str, items: list[dict], courses: list[dict]):
+def _save_cache_payload(
+    username: str,
+    items: list[dict],
+    courses: list[dict],
+    *,
+    sync_complete: bool = True,
+    previous_updated_at: str | None = None,
+):
     with auth.account_write(username), _refresh_lock:
         _check_refresh_active(username)
-        write_json_file(
-            _cache_file(username),
-            {
-                "version": CACHE_SCHEMA_VERSION,
-                "items": items,
-                "courses": courses,
-                "updated_at": datetime.now(CST).isoformat(),
-            },
-        )
+        payload = {
+            "version": CACHE_SCHEMA_VERSION,
+            "items": items,
+            "courses": courses,
+            "sync_complete": bool(sync_complete),
+            "updated_at": datetime.now(CST).isoformat() if sync_complete else previous_updated_at,
+        }
+        write_json_file(_cache_file(username), payload)
 
 
-def get_cached_assignments(username: str, course_id: str | None = None) -> dict:
+def get_cached_assignments(username: str, course_id: str | None = None, *, sync_status: dict | None = None) -> dict:
     """Read the current projection without contacting OJ, even when stale."""
-    # Snapshot cache and job state together, so completion cannot expose an old
-    # cache with refreshing=False and leave the browser waiting for its next reload.
-    with _refresh_lock:
-        result = _get_cached_assignments(username, course_id)
-        result["refreshing"] = username in _refresh_jobs
+    # Publishing and scheduling both take the account lock first. Reads may
+    # recover a pending WAL and must never wait for that lock under _refresh_lock.
+    with auth.account_operation(username):
+        result = _get_cached_assignments(username, course_id, sync_status=sync_status)
+        with _refresh_lock:
+            result["refreshing"] = username in _refresh_jobs
         return result
 
 
-def _get_cached_assignments(username: str, course_id: str | None = None) -> dict:
-    if not has_credentials(username):
+def _get_cached_assignments(username: str, course_id: str | None = None, *, sync_status: dict | None = None) -> dict:
+    connected = has_credentials(username)
+    if not connected and sync_status is None:
+        sync_status = platform_sync.get(username, "tongjioj")
+    disconnected = not connected and sync_status["connection_state"] == "disconnected"
+    if not connected and not disconnected:
         return {"ok": False, "error": "未配置同济OJ账号", "need_setup": True}
     selected = course_id if course_id is not None else get_selected_course(username)
     payload = _read_cache_payload(username)
@@ -994,35 +1314,160 @@ def _get_cached_assignments(username: str, course_id: str | None = None) -> dict
         items = [item for item in items if str(item.get("course_id")) == str(selected)]
     return {
         "ok": True, "items": items, "cached": True,
+        "disconnected": disconnected, "need_setup": disconnected,
         "has_cache": payload is not None, "stale": not _is_cache_fresh(payload),
         "courses": payload.get("courses", []) if payload is not None else [],
         "selected_course": selected or "",
     }
 
 
-def _run_background_refresh(username: str, job: object):
+def _resolve_oj_attempt(attempt_seq: int | None, attempt_started_at: str | None) -> tuple[int, str]:
+    if attempt_seq is not None:
+        if attempt_started_at is not None:
+            return int(attempt_seq), attempt_started_at
+        _, fallback_started = platform_sync.begin_sync_attempt()
+        return int(attempt_seq), fallback_started
+    active = http_sync.current_sync_attempt()
+    if active is not None:
+        return int(active[0]), active[1]
+    return platform_sync.begin_sync_attempt()
+
+
+def _outcome_from_oj_result(result: dict, cache_exists: bool) -> SyncOutcome:
+    raw_state = result.get("sync_state")
+    needs_reauth = bool(result.get("needs_reauth") or result.get("code") == "needs_reauth")
+    partial = bool(result.get("partial") or result.get("sync_complete") is False)
+    is_complete = platform_sync.is_complete_result(result)
+    failed = [str(c) for c in (result.get("failed_courses") or []) if c]
+
+    if needs_reauth:
+        sync_state = "auth_expired"
+    elif raw_state in sync_credibility.SYNC_STATE_SET:
+        sync_state = str(raw_state)
+    elif sync_credibility._is_schema_error_code(result.get("code")):
+        sync_state = "schema_anomaly"
+    elif partial and not result.get("cached"):
+        sync_state = "partial_success"
+    elif is_complete:
+        items = result.get("items")
+        sync_state = "complete_success" if items else "complete_empty"
+    else:
+        sync_state = "transient_failure"
+
+    courses = result.get("courses") if isinstance(result.get("courses"), list) else []
+    confirmed_scopes = [
+        SyncScope(id=str(c.get("id") or ""), name=str(c.get("name") or c.get("id") or ""), status="confirmed").to_dict()
+        for c in courses
+        if isinstance(c, dict) and str(c.get("id") or "") and str(c.get("id")) not in failed
+    ]
+    dir_confirmed = sync_state in ("complete_success", "complete_empty", "partial_success")
+    return SyncOutcome(
+        platform="tongjioj",
+        sync_state=sync_state,
+        has_cache=bool(result.get("has_cache")) or cache_exists,
+        scope_kind="course",
+        directory_confirmed=dir_confirmed,
+        expected_scope_count=(len(courses) if dir_confirmed else None),
+        confirmed_scopes=confirmed_scopes if dir_confirmed else [],
+        unconfirmed_scopes=failed,
+        item_counts={"total": len(result.get("items") or [])} if dir_confirmed else {},
+        error_code="needs_reauth" if needs_reauth else result.get("code"),
+        error_message=result.get("error"),
+        anomaly_code=result.get("code") if sync_state == "schema_anomaly" else None,
+        anomaly_message=result.get("error") if sync_state == "schema_anomaly" else None,
+        needs_reauth=needs_reauth,
+    )
+
+
+class _RefreshJob:
+    __slots__ = ("initial_identity", "revision", "attempt_seq", "attempt_started_at")
+
+    def __init__(self, initial_identity=None, revision=None, attempt_seq=None, attempt_started_at=None):
+        self.initial_identity = initial_identity
+        self.revision = revision
+        self.attempt_seq = attempt_seq
+        self.attempt_started_at = attempt_started_at
+
+
+def _run_background_refresh(
+    username: str,
+    job: object,
+    initial_identity=None,
+    revision: int | None = None,
+    attempt_seq: int | None = None,
+    attempt_started_at: str | None = None,
+):
     _refresh_context.job = job
     try:
+        if initial_identity is None:
+            initial_identity = getattr(job, "initial_identity", None)
+        if revision is None:
+            revision = getattr(job, "revision", None)
+        if attempt_seq is None:
+            attempt_seq = getattr(job, "attempt_seq", None)
+        if attempt_started_at is None:
+            attempt_started_at = getattr(job, "attempt_started_at", None)
         with auth.account_write(username), _refresh_lock:
             _check_refresh_active(username)
+            if initial_identity is None:
+                initial_identity = http_sync.get_account_identity(username)
+            if revision is None:
+                revision = _connection_revision(username)
+        seq, started_at = _resolve_oj_attempt(attempt_seq, attempt_started_at)
+        u_dir = user_dir(username)
+
+        _pending_bg_local.value = None
         try:
-            result = fetch_assignments(username, force_fetch=True)
+            if fetch_assignments is _ORIG_FETCH_ASSIGNMENTS:
+                result = fetch_assignments(username, force_fetch=True, _publish=False)
+            else:
+                result = fetch_assignments(username, force_fetch=True)
         except _RefreshCancelled:
-            return
+            return {"ok": False, "committed": False, "reason": "revision_changed"}
         except Exception:
             logger.exception("Tongji OJ background refresh failed")
-            result = {"ok": False, "error": "同济OJ同步失败，请稍后重试"}
-        with auth.account_write(username), _refresh_lock:
-            _check_refresh_active(username)
-            platform_sync.record_result(
-                username, "tongjioj", ok=bool(result.get("ok")) and not bool(result.get("cached")),
-                has_cache=_cache_file(username).exists(),
-                error_code=result.get("code"), error_message=result.get("error"),
-                needs_reauth=result.get("code") == "needs_reauth",
-            )
+            result = {
+                "ok": False,
+                "code": "sync_failed",
+                "sync_state": "transient_failure",
+                "error": "同济OJ同步失败，请稍后重试",
+            }
+        pending = getattr(_pending_bg_local, "value", None)
+        _pending_bg_local.value = None
+
+        if isinstance(pending, tuple) and len(pending) == 2 and fetch_assignments is _ORIG_FETCH_ASSIGNMENTS:
+            outcome, write_cache_fn = pending
+        else:
+            outcome = _outcome_from_oj_result(result or {}, (u_dir / "tongjioj_cache.json").exists())
+            write_cache_fn = None
+
+        auth_ident = auth.session_identity(username)
+        expected_identity = initial_identity if (initial_identity is not None and initial_identity == auth_ident) else None
+
+        def _revision_check() -> bool:
+            with _refresh_lock:
+                if _refresh_jobs.get(username) is not job:
+                    return False
+            if initial_identity is not None and http_sync.get_account_identity(username) != initial_identity:
+                return False
+            return has_credentials(username) and _connection_revision(username) == revision
+
+        commit_res = platform_sync.commit_sync_writeback(
+            username,
+            "tongjioj",
+            attempt_seq=seq,
+            attempt_started_at=started_at,
+            outcome=outcome,
+            write_cache_fn=write_cache_fn,
+            expected_identity=expected_identity,
+            revision_check=_revision_check,
+            base_dir=u_dir,
+        )
+        if not commit_res["committed"]:
+            return {"ok": False, "committed": False, "reason": commit_res["reason"]}
         return result
     except _RefreshCancelled:
-        pass
+        return {"ok": False, "committed": False, "reason": "revision_changed"}
     finally:
         with _refresh_lock:
             if _refresh_jobs.get(username) is job:
@@ -1036,17 +1481,33 @@ def _finish_refresh(username, job):
             _refresh_jobs.pop(username, None)
 
 
-def start_background_refresh(username: str) -> bool:
+def start_background_refresh(username: str, *, retry_reauth=False) -> bool:
     """Deduplicate slow OJ synchronization without occupying a WSGI request thread."""
-    with _refresh_lock:
+    with auth.account_operation(username), _refresh_lock:
         if username in _refresh_jobs or not has_credentials(username):
             return False
-        job = object()
+        identity = http_sync.get_account_identity(username)
+        revision = _connection_revision(username)
+        attempt_seq, attempt_started_at = platform_sync.begin_sync_attempt()
+        job = _RefreshJob(
+            initial_identity=identity,
+            revision=revision,
+            attempt_seq=attempt_seq,
+            attempt_started_at=attempt_started_at,
+        )
         _refresh_jobs[username] = job
         try:
-            scheduled = http_sync.submit_http_sync(username, "tongjioj",
-                lambda: _run_background_refresh(username, job), is_connected_fn=has_credentials,
-                on_finished=lambda: _finish_refresh(username, job))
+            scheduled = http_sync.submit_http_sync(
+                username,
+                "tongjioj",
+                lambda: _run_background_refresh(username, job),
+                is_connected_fn=has_credentials,
+                write_check=lambda: has_credentials(username) and _connection_revision(username) == revision,
+                on_finished=lambda: _finish_refresh(username, job),
+                retry_reauth=retry_reauth,
+                attempt_seq=attempt_seq,
+                attempt_started_at=attempt_started_at,
+            )
             if not scheduled:
                 _refresh_jobs.pop(username, None)
                 return False
@@ -1056,8 +1517,29 @@ def start_background_refresh(username: str) -> bool:
         return True
 
 
-def _fetch_authenticated_assignments(username: str) -> tuple[str | None, str | None]:
-    """Return `(assignments_html, error_message)` using stored session or re-login."""
+def _classify_oj_login_failure(login_res: dict) -> tuple[str, dict]:
+    if login_res.get("need_second_auth"):
+        return (
+            "同济OJ需要完成加强认证，请重新连接",
+            {"error_kind": "auth_expired", "code": "oj_iam_reauth_required"},
+        )
+    kind = login_res.get("error_kind")
+    code = login_res.get("code")
+    err = str(login_res.get("error") or "")
+    if kind in ("auth_expired", "transient_failure", "schema_anomaly"):
+        default_err = (
+            "同济OJ网络请求失败，请稍后重试"
+            if kind == "transient_failure"
+            else ("统一身份认证页面结构异常，已保留上次数据" if kind == "schema_anomaly" else "自动重新登录失败，请重新配置账号")
+        )
+        return err or default_err, {"error_kind": kind, "code": code or ("needs_reauth" if kind == "auth_expired" else "sync_failed")}
+    if err.startswith("网络") or "超时" in err:
+        return "同济OJ网络请求失败，请稍后重试", {"error_kind": "transient_failure", "code": "upstream_network_error"}
+    return err or "自动重新登录失败，请重新配置账号", {"error_kind": "auth_expired", "code": "needs_reauth"}
+
+
+def _fetch_authenticated_assignments_detailed(username: str) -> tuple[str | None, str | None, dict]:
+    """Return `(assignments_html, error_message, meta)` using stored session or re-login."""
     sess = _oj_session()
 
     cookies = _load_cookies(username)
@@ -1074,10 +1556,22 @@ def _fetch_authenticated_assignments(username: str) -> tuple[str | None, str | N
         asg_html = _try_get_assignments()
         if asg_html is not None:
             _save_cookies(username, _session_cookies_dict(sess))
-            return asg_html, None
+            return asg_html, None, {"error_kind": None, "code": None}
+    except requests.HTTPError as e:
+        status_code = getattr(getattr(e, "response", None), "status_code", None)
+        if status_code not in (401, 403):
+            logger.warning("Tongji OJ list HTTP error: status=%s", status_code)
+            return (
+                None,
+                f"同济OJ服务暂不可用（HTTP {status_code}），请稍后重试" if status_code else "同济OJ网络请求失败，请稍后重试",
+                {"error_kind": "transient_failure", "code": f"http_{status_code}" if status_code else "upstream_network_error"},
+            )
+    except requests.Timeout:
+        logger.warning("Tongji OJ list fetch failed: Timeout")
+        return None, "同济OJ响应超时，请稍后重试", {"error_kind": "transient_failure", "code": "upstream_timeout"}
     except requests.RequestException as e:
         logger.warning("Tongji OJ list fetch failed: %s", type(e).__name__)
-        return None, "同济OJ响应超时，请稍后重试" if isinstance(e, requests.Timeout) else "同济OJ网络请求失败，请稍后重试"
+        return None, "同济OJ网络请求失败，请稍后重试", {"error_kind": "transient_failure", "code": "upstream_network_error"}
 
     # Session expired or missing -> try automatic re-login with stored credentials
     creds = load_credentials(username)
@@ -1085,20 +1579,26 @@ def _fetch_authenticated_assignments(username: str) -> tuple[str | None, str | N
         with _refresh_lock:
             _check_refresh_active(username)
             _cookie_cache.pop(username, None)
-        return None, "会话已过期，请重新登录同济竞教实训平台"
+        return (
+            None,
+            "会话已过期，请重新登录同济竞教实训平台",
+            {"error_kind": "auth_expired", "code": "oj_session_expired"},
+        )
 
     login_mode = creds.get("login_mode") or "iam"
-    if login_mode == "local":
-        login_res = local_login(username, creds["username"], creds["password"])
-    else:
-        login_res = iam_login(username, creds["username"], creds["password"])
+    prev_auto = getattr(_refresh_context, "auto_reauth", False)
+    _refresh_context.auto_reauth = True
+    try:
+        if login_mode == "local":
+            login_res = local_login(username, creds["username"], creds["password"])
+        else:
+            login_res = iam_login(username, creds["username"], creds["password"])
+    finally:
+        _refresh_context.auto_reauth = prev_auto
 
     if not login_res.get("ok"):
-        if login_res.get("need_second_auth"):
-            return None, "同济OJ需要完成加强认证，请重新连接"
-        if str(login_res.get("error") or "").startswith("网络"):
-            return None, "同济OJ网络请求失败，请稍后重试"
-        return None, login_res.get("error") or "自动重新登录失败，请重新配置账号"
+        err_msg, meta = _classify_oj_login_failure(login_res)
+        return None, err_msg, meta
 
     # Retry page fetch with fresh cookies
     fresh_cookies = _load_cookies(username) or {}
@@ -1107,10 +1607,39 @@ def _fetch_authenticated_assignments(username: str) -> tuple[str | None, str | N
         asg_html = _try_get_assignments()
         if asg_html is not None:
             _save_cookies(username, _session_cookies_dict(sess))
-            return asg_html, None
-        return None, "登录后仍无法读取作业页面，请稍后重试"
-    except requests.RequestException as e:
-        return None, "同济OJ响应超时，请稍后重试" if isinstance(e, requests.Timeout) else "同济OJ网络请求失败，请稍后重试"
+            return asg_html, None, {"error_kind": None, "code": None}
+        return (
+            None,
+            "登录后仍无法读取作业页面，请重新连接",
+            {"error_kind": "auth_expired", "code": "needs_reauth"},
+        )
+    except requests.HTTPError as e:
+        status_code = getattr(getattr(e, "response", None), "status_code", None)
+        if status_code in (401, 403):
+            return (
+                None,
+                f"同济OJ拒绝访问（HTTP {status_code}），请重新连接",
+                {"error_kind": "auth_expired", "code": "needs_reauth"},
+            )
+        return (
+            None,
+            "同济OJ网络请求失败，请稍后重试",
+            {"error_kind": "transient_failure", "code": f"http_{status_code}" if status_code else "upstream_network_error"},
+        )
+    except requests.Timeout:
+        return None, "同济OJ响应超时，请稍后重试", {"error_kind": "transient_failure", "code": "upstream_timeout"}
+    except requests.RequestException:
+        return None, "同济OJ网络请求失败，请稍后重试", {"error_kind": "transient_failure", "code": "upstream_network_error"}
+
+
+def _fetch_authenticated_assignments(username: str) -> tuple[str | None, str | None]:
+    """Return `(assignments_html, error_message)` using stored session or re-login."""
+    asg_html, err, meta = _fetch_authenticated_assignments_detailed(username)
+    _fetch_meta_local.value = meta
+    return asg_html, err
+
+
+_ORIG_FETCH_AUTHENTICATED_ASSIGNMENTS = _fetch_authenticated_assignments
 
 
 def fetch_courses(username: str) -> dict:
@@ -1126,17 +1655,26 @@ def fetch_courses(username: str) -> dict:
     if err or asg_html is None:
         return {"ok": False, "error": err or "获取课程失败"}
 
-    courses, _ = parse_assignments_html(asg_html)
-    _save_courses(username, courses)
-    return {"ok": True, "courses": courses}
+    detail = _scan_assignments_html_detailed(asg_html)
+    if detail["failed_courses"] or not detail["recognized"] or detail["anomaly_code"] or detail["truncated"]:
+        return {"ok": False, "error": detail["anomaly_message"] or "同济OJ课程列表结构不完整"}
+    _save_courses(username, detail["courses"])
+    return {"ok": True, "courses": detail["courses"]}
 
 
 def fetch_assignments(
     username: str,
     course_id: str | None = None,
     force_fetch: bool = False,
+    *,
+    attempt_seq: int | None = None,
+    attempt_started_at: str | None = None,
+    _publish: bool = True,
 ) -> dict:
     """Fetch assignments without inferring completion from OJ submissions or scores."""
+    if not _publish:
+        _pending_bg_local.value = None
+
     if not has_credentials(username):
         return {"ok": False, "error": "未配置同济OJ账号", "need_setup": True}
 
@@ -1146,34 +1684,272 @@ def fetch_assignments(
     if not force_fetch and _is_cache_fresh(cached_payload):
         return get_cached_assignments(username, course_id)
 
+    u_dir = user_dir(username)
+    initial_identity = http_sync.get_account_identity(username)
+    initial_revision = _connection_revision(username)
+    seq, started_at = _resolve_oj_attempt(attempt_seq, attempt_started_at)
+    auth_ident = auth.session_identity(username)
+    expected_identity = initial_identity if (initial_identity is not None and initial_identity == auth_ident) else None
+
+    def _revision_check() -> bool:
+        if initial_identity is not None and http_sync.get_account_identity(username) != initial_identity:
+            return False
+        return has_credentials(username) and _connection_revision(username) == initial_revision
+
+    def _finalize(outcome: SyncOutcome, write_cache_fn=None) -> dict | None:
+        if _publish:
+            return platform_sync.commit_sync_writeback(
+                username,
+                "tongjioj",
+                attempt_seq=seq,
+                attempt_started_at=started_at,
+                outcome=outcome,
+                write_cache_fn=write_cache_fn,
+                expected_identity=expected_identity,
+                revision_check=_revision_check,
+                base_dir=u_dir,
+            )
+        _pending_bg_local.value = (outcome, write_cache_fn)
+        return None
+
+    _fetch_meta_local.value = None
     asg_html, err = _fetch_authenticated_assignments(username)
+    fetch_meta = (
+        getattr(_fetch_meta_local, "value", None)
+        if _fetch_authenticated_assignments is _ORIG_FETCH_AUTHENTICATED_ASSIGNMENTS
+        else None
+    )
+    _fetch_meta_local.value = None
+
+    has_cache = cached_payload is not None
     if err or asg_html is None:
-        code = "sync_failed"
-        if err and "超时" in err:
-            code = "upstream_timeout"
-        elif err and any(message in err for message in ("会话已过期", "加强认证", "重新配置账号", "密码错误", "登录后仍无法")):
-            code = "needs_reauth"
+        error_kind = (fetch_meta or {}).get("error_kind")
+        code = (fetch_meta or {}).get("code")
+        if error_kind not in ("auth_expired", "transient_failure", "schema_anomaly"):
+            if err and "超时" in err:
+                error_kind = "transient_failure"
+                code = "upstream_timeout"
+            elif err and any(
+                message in err
+                for message in ("会话已过期", "加强认证", "重新配置账号", "密码错误", "登录后仍无法", "重新连接", "403")
+            ):
+                error_kind = "auth_expired"
+                code = "needs_reauth"
+            else:
+                error_kind = "transient_failure"
+                code = "sync_failed"
+
+        public_code = "needs_reauth" if error_kind == "auth_expired" else (code or "sync_failed")
+        err_msg = err or "获取同济OJ作业失败"
+        outcome = SyncOutcome(
+            platform="tongjioj",
+            sync_state=error_kind,
+            has_cache=has_cache,
+            scope_kind="course",
+            directory_confirmed=False,
+            expected_scope_count=None,
+            error_code=public_code,
+            error_message=err_msg,
+            anomaly_code=public_code if error_kind == "schema_anomaly" else None,
+            anomaly_message=err_msg if error_kind == "schema_anomaly" else None,
+            needs_reauth=(error_kind == "auth_expired"),
+        )
+        _finalize(outcome)
         if cached_payload is not None:
             items = cached_payload["items"]
             if selected:
                 items = [it for it in items if str(it.get("course_id")) == str(selected)]
-            return {"ok": True, "items": items, "cached": True, "stale": True,
-                    "has_cache": True, "code": code, "error": err or "获取同济OJ作业失败"}
-        return {"ok": False, "code": code, "error": err or "获取同济OJ作业失败"}
+            return {
+                "ok": True,
+                "items": items,
+                "cached": True,
+                "stale": True,
+                "has_cache": True,
+                "code": public_code,
+                "sync_state": error_kind,
+                "error": err_msg,
+                **({"needs_reauth": True} if error_kind == "auth_expired" else {}),
+            }
+        return {
+            "ok": False,
+            "code": public_code,
+            "sync_state": error_kind,
+            "error": err_msg,
+            **({"needs_reauth": True} if error_kind == "auth_expired" else {}),
+        }
 
-    courses, all_assignments = parse_assignments_html(asg_html)
-    all_todos = build_assignment_todos(all_assignments)
+    scan = _scan_assignments_html_detailed(asg_html)
+    courses = scan["courses"]
+    all_assignments = scan["assignments"]
+    failed_courses = scan["failed_courses"]
+    confirmed_scopes = scan["confirmed_scopes"]
+    unconfirmed_scopes = scan["unconfirmed_scopes"]
+    anomaly_code = scan["anomaly_code"]
+    anomaly_message = scan["anomaly_message"]
 
-    _save_courses(username, courses)
-    _save_cache_payload(username, all_todos, courses)
+    # Hard schema anomaly (login HTML, unrecognized HTML, all courses shifted, truncated with 0 confirmed,
+    # or courses exist with 0 confirmed and missing tables): strictly protect cache!
+    if anomaly_code or (courses and not confirmed_scopes and failed_courses):
+        resolved_code = anomaly_code or "missing_course_table"
+        resolved_msg = anomaly_message or "同济OJ作业列表结构异常，已保留上次数据"
+        outcome = SyncOutcome(
+            platform="tongjioj",
+            sync_state="schema_anomaly",
+            has_cache=has_cache,
+            scope_kind="course",
+            directory_confirmed=False,
+            expected_scope_count=None,
+            unconfirmed_scopes=unconfirmed_scopes,
+            error_code=resolved_code,
+            error_message=resolved_msg,
+            anomaly_code=resolved_code,
+            anomaly_message=resolved_msg,
+        )
+        _finalize(outcome)
+        if cached_payload is not None:
+            items = cached_payload["items"]
+            if selected:
+                items = [it for it in items if str(it.get("course_id")) == str(selected)]
+            return {
+                "ok": True,
+                "items": items,
+                "cached": True,
+                "stale": True,
+                "has_cache": True,
+                "code": resolved_code,
+                "sync_state": "schema_anomaly",
+                "schema_anomaly": True,
+                "error": resolved_msg,
+            }
+        return {
+            "ok": False,
+            "code": resolved_code,
+            "sync_state": "schema_anomaly",
+            "schema_anomaly": True,
+            "error": resolved_msg,
+        }
+
+    all_fresh_todos = build_assignment_todos(all_assignments)
+    is_partial = bool(failed_courses or unconfirmed_scopes or scan["truncated"])
+    verified_ids = {s["id"] for s in confirmed_scopes}
+    preserve_fn = (lambda item: str(item.get("course_id")) not in verified_ids) if is_partial else None
+
+    if is_partial:
+        sync_state = "partial_success"
+        dir_confirmed = bool(scan["directory_confirmed"])
+        expected_count = len(courses) if dir_confirmed else None
+        partial_names = [s["name"] or s["id"] for s in unconfirmed_scopes] or sorted(failed_courses)
+        err_msg = (
+            f"同济OJ部分课程作业列表不完整（{'、'.join(partial_names[:5])}），已保留上次数据"
+            if partial_names
+            else "同济OJ部分课程作业列表不完整，已保留上次数据"
+        )
+        outcome = SyncOutcome(
+            platform="tongjioj",
+            sync_state="partial_success",
+            has_cache=True,
+            scope_kind="course",
+            directory_confirmed=dir_confirmed,
+            expected_scope_count=expected_count,
+            confirmed_scopes=confirmed_scopes,
+            unconfirmed_scopes=unconfirmed_scopes,
+            error_code="sync_incomplete",
+            error_message=err_msg,
+            anomaly_code="truncated_html_document" if scan["truncated"] else None,
+            anomaly_message="同济OJ页面内容被截断，已保留未确认课程数据" if scan["truncated"] else None,
+        )
+    else:
+        sync_state = "complete_success" if all_fresh_todos else "complete_empty"
+        outcome = SyncOutcome(
+            platform="tongjioj",
+            sync_state=sync_state,
+            has_cache=True,
+            scope_kind="course",
+            directory_confirmed=True,
+            expected_scope_count=len(courses),
+            confirmed_scopes=confirmed_scopes,
+        )
+
+    merged_holder: dict = {}
+
+    def _merge_and_prepare():
+        cur_payload = _read_cache_payload(username)
+        old_items = cur_payload.get("items", []) if isinstance(cur_payload, dict) else []
+        local_states = state_to_retention_map(load_state(username))
+        merged, report = merge_platform_items_with_retention(
+            old_items,
+            all_fresh_todos,
+            local_states,
+            now_shanghai(),
+            preserve_unseen=preserve_fn,
+            return_report=True,
+        )
+        merged.sort(key=lambda t: (0 if t.get("due_ts") else 1, t.get("due_ts") or "9999-99-99"))
+        merged_courses = list(courses)
+        if is_partial and cur_payload:
+            known_courses = {str(c["id"]): c for c in cur_payload.get("courses", []) if isinstance(c, dict) and c.get("id")}
+            known_courses.update((str(c["id"]), c) for c in courses)
+            merged_courses = list(known_courses.values())
+        prev_updated_at = cur_payload.get("updated_at") if isinstance(cur_payload, dict) else None
+        return merged, merged_courses, report, prev_updated_at
+
+    def _write_oj_cache():
+        merged, merged_courses, report, prev_updated_at = _merge_and_prepare()
+        _save_cache_payload(
+            username,
+            merged,
+            merged_courses,
+            sync_complete=not is_partial,
+            previous_updated_at=prev_updated_at,
+        )
+        outcome.item_counts = report.to_dict()
+        merged_holder["items"] = merged
+        merged_holder["courses"] = merged_courses
+        return merged
+
+    if _publish:
+        commit_res = _finalize(outcome, write_cache_fn=_write_oj_cache)
+        if not commit_res["committed"]:
+            return {
+                "ok": False,
+                "committed": False,
+                "reason": commit_res["reason"],
+                "items": [],
+                "cached": True,
+            }
+        final_items = merged_holder["items"]
+        final_courses = merged_holder["courses"]
+    else:
+        final_items, final_courses, preview_report, _ = _merge_and_prepare()
+        outcome.item_counts = preview_report.to_dict()
+        _finalize(outcome, write_cache_fn=_write_oj_cache)
 
     filtered_todos = (
-        [it for it in all_todos if str(it.get("course_id")) == str(selected)]
+        [it for it in final_items if str(it.get("course_id")) == str(selected)]
         if selected
-        else all_todos
+        else final_items
     )
-    return {"ok": True, "items": filtered_todos, "courses": courses, "cached": False,
-            "has_cache": True, "selected_course": selected or ""}
+    result = {
+        "ok": True,
+        "items": filtered_todos,
+        "courses": final_courses,
+        "cached": False,
+        "has_cache": True,
+        "selected_course": selected or "",
+        "sync_state": sync_state,
+    }
+    if is_partial:
+        result.update(
+            sync_complete=False,
+            partial=True,
+            code="sync_incomplete",
+            error=outcome.error_message,
+            failed_courses=sorted(failed_courses),
+        )
+    return result
+
+
+_ORIG_FETCH_ASSIGNMENTS = fetch_assignments
 
 
 # ---- Local State Management (hidden / highlighted / deleted / completed / overrides) ----

@@ -10,6 +10,7 @@ import os
 import re
 import secrets
 import shutil
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -18,6 +19,7 @@ from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from flask import g, has_request_context
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from storage import locked_json_update, load_or_create_bytes, read_json_file, write_json_file, interprocess_lock
@@ -58,6 +60,9 @@ def _isolate_user_dir(
     except Exception as e:
         logger.error(f"Failed to isolate user directory for {username} to {staged_path}: {e}")
         return False, "用户数据目录隔离失败，请稍后重试", None
+    cg_mod = sys.modules.get("capacity_guard")
+    if cg_mod is not None and hasattr(cg_mod, "notify_user_changed"):
+        cg_mod.notify_user_changed(base_dir, username)
     return True, None, staged_path
 
 
@@ -133,6 +138,97 @@ _account_locks: dict[str, threading.RLock] = {}
 _deleting_accounts: set[str] = set()
 _operation_identity = ContextVar("operation_identity", default=None)
 
+_users_cache_lock = threading.Lock()
+_users_cache: dict[str, tuple[tuple[int, int, int], dict]] = {}
+_users_mutation_seq = 0
+_USERS_CACHE_MAX_ENTRIES = 16
+_users_key_cache: tuple[object, str] = (None, "")
+_users_prefix_cache: tuple[object, str] = (None, "")
+
+
+def clear_request_identity_cache() -> None:
+    """Clear any per-request verified identity cached on flask.g."""
+    if has_request_context():
+        g.pop("_auth_verified_identity", None)
+
+
+def invalidate_users_cache(path: Path | None = None) -> None:
+    """Invalidate the in-memory users.json snapshot cache and bump mutation seq."""
+    global _users_mutation_seq
+    with _users_cache_lock:
+        _users_mutation_seq += 1
+        if path is None:
+            _users_cache.clear()
+        else:
+            key = os.path.normcase(os.path.abspath(path))
+            _users_cache.pop(key, None)
+    clear_request_identity_cache()
+
+
+def _users_file_for(data_dir: Path | None = None) -> Path:
+    if data_dir is not None:
+        return Path(data_dir) / "users.json"
+    return Path(USERS_FILE)
+
+
+def _current_users_key() -> str:
+    global _users_key_cache
+    cached_obj, cached_key = _users_key_cache
+    current = USERS_FILE
+    if cached_obj is current:
+        return cached_key
+    key = os.path.normcase(os.path.abspath(current))
+    _users_key_cache = (current, key)
+    return key
+
+
+def _users_dir_prefix() -> str:
+    global _users_prefix_cache
+    cached_obj, cached_prefix = _users_prefix_cache
+    current = DATA_DIR
+    if cached_obj is current:
+        return cached_prefix
+    base = os.path.normcase(os.path.abspath(current))
+    prefix = os.path.join(base, "users") + os.sep
+    _users_prefix_cache = (current, prefix)
+    return prefix
+
+
+def _extract_user_from_storage_path(path) -> str | None:
+    raw = os.fspath(path)
+    abs_path = os.path.abspath(raw)
+    norm = os.path.normcase(abs_path)
+    prefix = _users_dir_prefix()
+    if not norm.startswith(prefix):
+        return None
+    rest = abs_path[len(prefix):] if len(abs_path) == len(norm) else norm[len(prefix):]
+    sep_idx = rest.find(os.sep)
+    username = rest if sep_idx == -1 else rest[:sep_idx]
+    return username or None
+
+
+def _get_cached_request_identity():
+    if not has_request_context():
+        return None
+    cached = getattr(g, "_auth_verified_identity", None)
+    if cached is None:
+        return None
+    if cached[0] != _current_users_key() or cached[4] != _users_mutation_seq:
+        g.pop("_auth_verified_identity", None)
+        return None
+    return cached
+
+
+def _set_cached_request_identity(username: str, account_id: str, session_version: int) -> None:
+    if has_request_context():
+        g._auth_verified_identity = (
+            _current_users_key(),
+            username,
+            account_id,
+            session_version,
+            _users_mutation_seq,
+        )
+
 
 class AccountIdentityChanged(RuntimeError):
     """An in-flight operation belongs to an account that is no longer active."""
@@ -147,18 +243,26 @@ def identity_scope(username, identity, write_check=None):
         _operation_identity.reset(token)
 
 
-def check_operation_identity(username):
+def check_operation_identity(username, *, strict: bool = False):
     expected = _operation_identity.get()
     if expected and expected[0] == username and expected[1] is not None:
-        if session_identity(username) != expected[1]:
+        if not strict:
+            cached = _get_cached_request_identity()
+            if cached and cached[1] == username and (cached[2], cached[3]) == expected[1]:
+                return
+        actual = session_identity(username)
+        if actual != expected[1]:
+            clear_request_identity_cache()
             raise AccountIdentityChanged("账户状态已变更，请重新登录")
+        if not strict and actual is not None:
+            _set_cached_request_identity(username, actual[0], actual[1])
 
 
 @contextmanager
 def account_write(username):
     """Hold the lifecycle lock only while validating and committing local data."""
     with account_operation(username):
-        check_operation_identity(username)
+        check_operation_identity(username, strict=True)
         expected = _operation_identity.get()
         if expected and expected[0] == username and expected[2] and not expected[2]():
             raise AccountIdentityChanged("平台连接已变更，旧任务已取消")
@@ -168,10 +272,9 @@ def account_write(username):
 @contextmanager
 def storage_write(path):
     # Global registry/lifecycle files are managed by their existing explicit locks.
-    path = Path(os.path.abspath(path))
-    users = DATA_DIR / "users"
-    if path.is_relative_to(users) and len(path.relative_to(users).parts) >= 1:
-        with account_write(path.relative_to(users).parts[0]):
+    username = _extract_user_from_storage_path(path)
+    if username is not None:
+        with account_write(username):
             yield
     else:
         yield
@@ -181,12 +284,15 @@ def check_storage_identity(path):
     expected = _operation_identity.get()
     if not expected or expected[1] is None:
         return
-    # DATA_DIR is resolved once at startup. Internal storage paths do not need
-    # a filesystem walk on every read, including recursive registry reads.
-    path = Path(os.path.abspath(path))
-    users = DATA_DIR / "users"
-    if path.is_relative_to(users) and path != users:
-        check_operation_identity(path.relative_to(users).parts[0])
+    # Fast path: when this HTTP request has already verified expected[0]/expected[1]
+    # and no in-process users.json mutation has occurred, check_operation_identity is
+    # guaranteed to pass regardless of path.
+    cached = _get_cached_request_identity()
+    if cached is not None and cached[1] == expected[0] and (cached[2], cached[3]) == expected[1]:
+        return
+    username = _extract_user_from_storage_path(path)
+    if username is not None:
+        check_operation_identity(username)
 
 _LEGACY_FILES = [
     "custom_todos.json", "config.json", "canvas_state.json", "haoke_state.json",
@@ -274,13 +380,35 @@ def migrate_account_schema(data_dir: Path | None = None) -> dict:
 
 
 def _load_users(data_dir: Path | None = None) -> dict:
-    base_dir = Path(data_dir or DATA_DIR)
-    users = read_json_file(base_dir / "users.json", {})
+    users_file = _users_file_for(data_dir)
+    cache_key = os.path.normcase(os.path.abspath(users_file))
+    try:
+        st = os.stat(users_file)
+    except FileNotFoundError:
+        with _users_cache_lock:
+            _users_cache.pop(cache_key, None)
+        return {}
+    sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    with _users_cache_lock:
+        cached = _users_cache.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+    users = read_json_file(users_file, {})
     if not isinstance(users, dict):
         return {}
     # A small, idempotent migration keeps old production data compatible.
     if any(isinstance(value, dict) and "account_id" not in value for value in users.values()):
+        base_dir = Path(data_dir) if data_dir is not None else users_file.parent
         users = migrate_account_schema(data_dir=base_dir)
+        try:
+            st = os.stat(users_file)
+            sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            return users
+    with _users_cache_lock:
+        if len(_users_cache) >= _USERS_CACHE_MAX_ENTRIES and cache_key not in _users_cache:
+            _users_cache.clear()
+        _users_cache[cache_key] = (sig, users)
     return users
 
 
@@ -312,8 +440,19 @@ def session_identity(username: str) -> tuple[str, int] | None:
 
 
 def validate_session_identity(username: str, account_id: str | None, session_version: int | None) -> bool:
-    expected = session_identity(username)
-    return bool(expected and account_id == expected[0] and session_version == expected[1])
+    norm_user = (username or "").strip()
+    if not norm_user or account_id is None or session_version is None:
+        clear_request_identity_cache()
+        return False
+    cached = _get_cached_request_identity()
+    if cached and cached[1] == norm_user and cached[2] == account_id and cached[3] == session_version:
+        return True
+    expected = session_identity(norm_user)
+    if expected and account_id == expected[0] and session_version == expected[1]:
+        _set_cached_request_identity(norm_user, account_id, session_version)
+        return True
+    clear_request_identity_cache()
+    return False
 
 
 def _migrate_legacy_data(username: str):

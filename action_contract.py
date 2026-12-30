@@ -1,9 +1,10 @@
 """Shared validation for human and Agent writes; stored legacy text stays intact."""
-from datetime import date, datetime, timedelta, timezone
+from datetime import date
 import hashlib
 import json
+from task_state import resolve_task_state
+from time_semantics import SHANGHAI_TZ as CST
 
-CST = timezone(timedelta(hours=8))
 TRACKING_STATES = ("active", "snoozed", "someday")
 
 
@@ -89,13 +90,9 @@ def action_fields(data):
 
 def is_deferred(tracking_state, snooze_until, today_iso=None):
     """Return True if a task is someday or snoozed beyond today (CST)."""
-    state = tracking_state or "active"
-    if state == "someday":
-        return True
-    if state == "snoozed" and snooze_until:
-        today_str = today_iso or datetime.now(CST).date().isoformat()
-        return str(snooze_until) > today_str
-    return False
+    return resolve_task_state(
+        tracking_state=tracking_state, snooze_until=snooze_until, today_iso=today_iso,
+    ).is_deferred
 
 
 def apply_tracking_fields(target, changes, now_iso):
@@ -174,6 +171,22 @@ def fingerprint(payload):
     if value.get("action_ref"):
         value.pop("title", None)  # A linked title may change between a write and its retry.
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def custom_action_ref(todo):
+    """Preserve the creation token used by existing links and older clients."""
+    token = fingerprint({"created_at": todo.get("created_at")})[:12]
+    return f"custom:{todo['id']}:{token}"
+
+
+def platform_action_ref(source, item_id):
+    value = str(item_id)
+    prefix = f"{source}:"
+    return value if value.startswith(prefix) else prefix + value
+
+
+def recurring_action_ref(series_id, original_due_date):
+    return f"recurring:{series_id}:{original_due_date}"
 
 
 def replay(items, payload):

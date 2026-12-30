@@ -1,10 +1,13 @@
 """Canvas Dashboard - Flask backend for Tongji University students."""
 import agent_auth
+import agent_ledger
 import apple_calendar
 import auth
 import capacity_guard
+from contextlib import nullcontext
 import dashboard_preferences
 import hmac
+import inspect
 import json
 import ketangpai_client
 import logging
@@ -13,6 +16,7 @@ import platform_sync
 import platform_http
 import http_sync
 import runtime_metrics
+import sync_credibility
 from remote_operations import background_operation, task_status
 import requests
 import secrets
@@ -22,6 +26,7 @@ import threading
 import time
 import tongji_login_sessions
 import tongji_oj_client
+import tx_wal
 import zhihuishu_login_sessions
 import zhihuishu_store
 import zhihuishu_worker
@@ -30,7 +35,6 @@ from action_contract import ActionConflictError, ActionValidationError
 from canvas_auth import (
     cached_items as canvas_cached_items,
     delete_expired_hidden as delete_canvas_expired_hidden,
-    fetch_canvas_planner,
     get_cached_todos as get_canvas_cached_todos,
     has_feed_url,
     is_refreshing as is_canvas_refreshing,
@@ -43,12 +47,11 @@ from canvas_auth import (
     update_state,
 )
 from datetime import datetime, timedelta
-from external_subtasks import attach_subtasks, save_subtasks
+from external_subtasks import attach_subtasks, clear_source as clear_external_subtasks_source, save_subtasks
 from flask import Flask, abort, g, jsonify, redirect, render_template, request, session
 from haoke_client import (
     clear_credentials as clear_haoke_credentials,
     delete_expired_hidden as delete_haoke_expired_hidden,
-    fetch_haoke_todos,
     get_cached_todos as get_haoke_cached_todos,
     has_credentials as has_haoke_credentials,
     is_refreshing as is_haoke_refreshing,
@@ -61,7 +64,6 @@ from haoke_client import (
 )
 from ketangpai_client import (
     delete_expired_hidden as delete_ktp_expired_hidden,
-    fetch_assignments as fetch_ktp_assignments,
     fetch_courses as fetch_ktp_courses,
     has_token as has_ktp_token,
     load_state as load_ktp_state,
@@ -73,14 +75,22 @@ from ketangpai_client import (
     update_override as update_ktp_override,
     update_state as update_ktp_state,
 )
-from login_capacity import LoginCapacityError
+from login_capacity import LoginCapacityError, account_profile_lock
 from pathlib import Path
 from platform_state import VALID_STATE_ACTIONS, build_platform_todos_response
 from routes.agent_v2 import bp as agent_v2_bp
+from routes.bootstrap import bp as bootstrap_bp
 from routes.planning import bp as planning_bp
 from services.academic import _check_today_holiday, get_term_info
-from services.workspace import CALENDAR_CATEGORIES, CATEGORY_ALIASES, _calendar_items, _parse_calendar_due
-from storage import JsonFileCorruptionError, read_json_file
+from services.workspace import (
+    CALENDAR_CATEGORIES,
+    CATEGORY_ALIASES,
+    _calendar_items,
+    _calendar_items_with_credibility,
+    _get_workspace_action,
+    _parse_calendar_due,
+)
+from storage import JsonFileCorruptionError, delete_file, read_json_file
 from tongji_oj_client import (
     delete_expired_hidden as delete_tjoj_expired_hidden,
     get_selected_course as get_tjoj_selected_course,
@@ -107,7 +117,6 @@ from web_common import (
 from werkzeug.middleware.proxy_fix import ProxyFix
 from zhixuemeng_client import (
     delete_expired_hidden as delete_zxm_expired_hidden,
-    fetch_assignments as fetch_zxm_assignments,
     fetch_courses as fetch_zxm_courses,
     get_selected_course,
     has_token as has_zxm_token,
@@ -136,7 +145,7 @@ app.json.ensure_ascii = False
 app.secret_key = auth.get_secret_key()
 app.permanent_session_lifetime = auth.SESSION_LIFETIME
 app.config["MAX_CONTENT_LENGTH"] = settings.MAX_CONTENT_LENGTH_BYTES
-app.config["TEMPLATES_AUTO_RELOAD"] = True
+app.config["TEMPLATES_AUTO_RELOAD"] = bool(app.debug or settings.env_bool("FLASK_DEBUG", False))
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
@@ -499,21 +508,21 @@ def _platform_cache_path(username: str, platform: str) -> Path:
     }[platform]
 
 
+def _effective_connection_state(username: str, platform: str, has_credentials: bool) -> str:
+    recorded = platform_sync.get(username, platform)["connection_state"]
+    if recorded == "needs_reauth":
+        return "needs_reauth"
+    return "connected" if has_credentials else recorded
+
+
 def _attach_sync(result: dict, platform: str, *, connection_state: str, refreshing: bool = False) -> dict:
     result = dict(result)
     result["sync"] = platform_sync.response_sync(
         session["username"], platform, connection_state=connection_state,
-        has_cache=_platform_cache_path(session["username"], platform).exists(), refreshing=refreshing,
+        has_cache=result["has_cache"] if "has_cache" in result else _platform_cache_path(session["username"], platform).exists(),
+        refreshing=refreshing,
     )
     return result
-
-
-def _clear_json_file(path: Path) -> None:
-    """Delete only a known file and never silently erase malformed JSON."""
-    if path.exists():
-        read_json_file(path, {})
-        from storage import delete_file
-        delete_file(path)
 
 
 @app.before_request
@@ -567,9 +576,33 @@ def handle_account_identity_changed(error):
 @app.errorhandler(JsonFileCorruptionError)
 def handle_json_file_corruption(error):
     logger.error("Stored JSON is corrupt: %s", error)
+    if request.path == "/mcp":
+        body = request.get_json(silent=True)
+        rpc_id = body.get("id") if isinstance(body, dict) and type(body.get("id")) in (str, int) else None
+        return jsonify({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "error": {"code": -32000, "message": "变更记录文件损坏，暂不可用", "data": {"code": "ledger_corrupt"}},
+        }), 503
     if request.path.startswith("/api/"):
         return jsonify({"ok": False, "error": "stored data is temporarily unavailable"}), 503
     return "Stored data is temporarily unavailable.", 503
+
+
+@app.errorhandler(agent_ledger.LedgerWriteError)
+def handle_ledger_write_error(error):
+    logger.error("Agent change ledger write failed: %s", error)
+    if request.path == "/mcp":
+        body = request.get_json(silent=True)
+        rpc_id = body.get("id") if isinstance(body, dict) and type(body.get("id")) in (str, int) else None
+        return jsonify({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "error": {"code": -32000, "message": "变更记录写入失败，请重试", "data": {"code": "ledger_write_failed"}},
+        }), 503
+    if request.path.startswith("/api/"):
+        return jsonify({"ok": False, "code": "ledger_write_failed", "error": "变更记录写入失败，请重试"}), 503
+    return "Change ledger is temporarily unavailable.", 503
 
 
 @app.teardown_request
@@ -765,7 +798,18 @@ def api_apple_calendar_subscription():
         abort(404)
     username = session["username"]
     if request.method == "GET":
-        return jsonify({"ok": True, **apple_calendar.subscription_status(username)})
+        cal_report = sync_credibility.calendar_eligibility_report(username, legacy_default=True)
+        eval_summary = cal_report["evaluation"]
+        return jsonify({
+            "ok": True,
+            **apple_calendar.subscription_status(username),
+            "sync_credibility": {
+                **eval_summary,
+                "eligible_sources": cal_report["eligible_sources"],
+                "ineligible_sources": cal_report["ineligible_sources"],
+                "unconfirmed_eligible_sources": cal_report["unconfirmed_eligible_sources"],
+            },
+        })
     if request.method == "DELETE":
         return jsonify({"ok": apple_calendar.revoke_token(username)})
 
@@ -802,13 +846,16 @@ def calendar_subscription(token):
     if not cat_id or cat_id not in CALENDAR_CATEGORIES:
         return "Not Found", 404
     cat_meta = CALENDAR_CATEGORIES[cat_id]
+    cal_items, cal_credibility = _calendar_items_with_credibility(username, category=cat_id)
     response = app.response_class(
         apple_calendar.build_calendar(
             username,
-            _calendar_items(username, category=cat_id),
+            cal_items,
             datetime.now(CST),
             cal_name=cat_meta["name"],
             cal_color=cat_meta["color"],
+            credibility=cal_credibility,
+            category=cat_id,
         ),
         content_type="text/calendar; charset=utf-8",
     )
@@ -828,13 +875,16 @@ def calendar_category_subscription(token, category):
     if not cat_id or cat_id not in CALENDAR_CATEGORIES:
         return "Not Found", 404
     cat_meta = CALENDAR_CATEGORIES[cat_id]
+    cal_items, cal_credibility = _calendar_items_with_credibility(username, category=cat_id)
     response = app.response_class(
         apple_calendar.build_calendar(
             username,
-            _calendar_items(username, category=cat_id),
+            cal_items,
             datetime.now(CST),
             cal_name=cat_meta["name"],
             cal_color=cat_meta["color"],
+            credibility=cal_credibility,
+            category=cat_id,
         ),
         content_type="text/calendar; charset=utf-8",
     )
@@ -1016,6 +1066,11 @@ def api_account():
         zhihuishu_login_sessions.stop_session(username)
         tongji_login_sessions.stop_session(username)
         try:
+            haoke_client = __import__("haoke_client")
+            haoke_client._token_cache.pop(username, None)
+        except Exception:
+            logger.warning("Could not clear in-memory 好课 state for account deletion")
+        try:
             zhixuemeng_client = __import__("zhixuemeng_client")
             zhixuemeng_client.logout(username)
         except Exception:
@@ -1170,7 +1225,14 @@ def api_config():
         platform_sync.mark_connected(username, "canvas")
         return jsonify({"ok": True})
 
-    return jsonify({"ok": True, "has_feed": has_feed_url(username)})
+    has_feed = has_feed_url(username)
+    connection_state = _effective_connection_state(username, "canvas", has_feed)
+    return jsonify(_attach_sync(
+        {"ok": True, "has_feed": has_feed},
+        "canvas",
+        connection_state=connection_state,
+        refreshing=is_canvas_refreshing(username),
+    ))
 
 
 @app.route("/api/canvas/todos")
@@ -1190,7 +1252,7 @@ def api_canvas_todos():
         stale = cached_result.get("stale", True)
 
         if not cache_only and (force_refresh or not has_cache or stale):
-            start_canvas_background_refresh(username)
+            start_canvas_background_refresh(username, retry_reauth=force_refresh)
 
         if cached_result.get("ok"):
             result = cached_result
@@ -1206,10 +1268,19 @@ def api_canvas_todos():
         completed_retention_days=dashboard_preferences.completed_retention_days(username),
     )
     result = attach_subtasks(username, "canvas", result)
-    state_name = "connected" if has_feed_url(username) else platform_sync.get(username, "canvas")["connection_state"]
+    state_name = _effective_connection_state(username, "canvas", has_feed_url(username))
     refreshing = is_canvas_refreshing(username)
     result["refreshing"] = refreshing
     return jsonify(_attach_sync(result, "canvas", connection_state=state_name, refreshing=refreshing))
+
+
+def _platform_state_response(username, source, data, state):
+    response = {"ok": True, "state": state}
+    if data.get("return_item") is True and data["action"] in {"complete", "uncomplete"}:
+        action = _get_workspace_action(username, f"{source}:{data['id']}")
+        fields = ("id", "source", "done", "remote_status", "local_completion", "unsubmitted_warning", "is_deferred")
+        response["item"] = {key: action[key] for key in fields} if action is not None else None
+    return jsonify(response)
 
 
 @app.route("/api/canvas/state", methods=["GET", "POST"])
@@ -1224,7 +1295,7 @@ def api_canvas_state():
         if action not in VALID_STATE_ACTIONS or item_id is None:
             return jsonify({"ok": False, "error": "无效操作"}), 400
         state = update_state(username, action, item_id)
-        return jsonify({"ok": True, "state": state})
+        return _platform_state_response(username, "canvas", data, state)
     return jsonify({"ok": True, "state": load_state(username)})
 
 
@@ -1250,7 +1321,14 @@ def api_haoke_config():
         platform_sync.mark_connected(username, "haoke")
         return jsonify({"ok": True})
 
-    return jsonify({"ok": True, "has_credentials": has_haoke_credentials(username)})
+    has_creds = has_haoke_credentials(username)
+    connection_state = _effective_connection_state(username, "haoke", has_creds)
+    return jsonify(_attach_sync(
+        {"ok": True, "has_credentials": has_creds},
+        "haoke",
+        connection_state=connection_state,
+        refreshing=is_haoke_refreshing(username),
+    ))
 
 
 @app.route("/api/haoke/todos")
@@ -1259,13 +1337,14 @@ def api_haoke_todos():
     result = None
     has_credentials = has_haoke_credentials(username)
     cache_only = request.args.get("cache_only") == "1"
+    force_refresh = request.args.get("refresh") == "1"
     if has_credentials:
         result = get_haoke_cached_todos(username)
         if result is not None:
             result = dict(result)
             is_stale = bool(result.get("stale"))
-            if not cache_only and (is_stale or request.args.get("refresh") == "1"):
-                start_haoke_background_refresh(username)
+            if not cache_only and (is_stale or force_refresh):
+                start_haoke_background_refresh(username, retry_reauth=force_refresh)
                 result = dict(get_haoke_cached_todos(username) or result)
     if result is None:
         if not has_credentials and _platform_cache_path(username, "haoke").exists():
@@ -1276,7 +1355,7 @@ def api_haoke_todos():
             result = {"ok": True, "data": [], "cached": True, "need_setup": not has_credentials,
                       "refreshing": is_haoke_refreshing(username), "has_cache": False}
         elif has_credentials:
-            start_haoke_background_refresh(username)
+            start_haoke_background_refresh(username, retry_reauth=force_refresh)
             result = {
                 "ok": True,
                 "data": [],
@@ -1303,7 +1382,7 @@ def api_haoke_todos():
         completed_retention_days=dashboard_preferences.completed_retention_days(username),
     )
     result = attach_subtasks(username, "haoke", result)
-    connection_state = "connected" if has_credentials else platform_sync.get(username, "haoke")["connection_state"]
+    connection_state = _effective_connection_state(username, "haoke", has_credentials)
     return jsonify(_attach_sync(result, "haoke", connection_state=connection_state, refreshing=result.get("refreshing", False)))
 
 
@@ -1319,7 +1398,7 @@ def api_haoke_state():
         if action not in VALID_STATE_ACTIONS or item_id is None:
             return jsonify({"ok": False, "error": "无效操作"}), 400
         state = update_haoke_state(username, action, item_id)
-        return jsonify({"ok": True, "state": state})
+        return _platform_state_response(username, "haoke", data, state)
     return jsonify({"ok": True, "state": load_haoke_state(username)})
 
 
@@ -1361,6 +1440,20 @@ def api_zxm_login():
     return jsonify(result)
 
 
+def _call_password_login(login_fn, username: str, account: str, password: str, remember_password: bool):
+    """Pass remember_password to platform password_login while staying compatible with 3-arg test stubs."""
+    try:
+        sig = inspect.signature(login_fn)
+    except (TypeError, ValueError):
+        return login_fn(username, account, password, remember_password=remember_password)
+    params = sig.parameters
+    if "remember_password" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        return login_fn(username, account, password, remember_password=remember_password)
+    return login_fn(username, account, password)
+
+
 @app.route("/api/zhixuemeng/login-password", methods=["POST"])
 @background_operation("zhixuemeng", "api_zxm_login_password")
 def api_zxm_login_password():
@@ -1372,7 +1465,8 @@ def api_zxm_login_password():
     password = (data.get("password") or "").strip()
     if not zxm_username or not password:
         return jsonify({"ok": False, "error": "username and password required"}), 400
-    result = password_login(username, zxm_username, password)
+    remember_password = bool(data.get("remember_password"))
+    result = _call_password_login(password_login, username, zxm_username, password, remember_password)
     if result.get("ok"):
         platform_sync.mark_connected(username, "zhixuemeng")
     return jsonify(result)
@@ -1398,7 +1492,13 @@ def api_zxm_config():
             platform_http.start_refresh(username, "zhixuemeng")
         result["refreshing"] = http_sync.is_refreshing(username, "zhixuemeng")
         result["selected_course"] = get_selected_course(username)
-    return jsonify(result)
+    connection_state = _effective_connection_state(username, "zhixuemeng", has_token)
+    return jsonify(_attach_sync(
+        result,
+        "zhixuemeng",
+        connection_state=connection_state,
+        refreshing=http_sync.is_refreshing(username, "zhixuemeng"),
+    ))
 
 
 @app.route("/api/zhixuemeng/course", methods=["POST"])
@@ -1417,8 +1517,9 @@ def api_zxm_todos():
     username = session["username"]
     course_code = request.args.get("course_code", "").strip() or get_selected_course(username)
     result = platform_http.cached_assignments(username, "zhixuemeng", course_code)
-    if (request.args.get("cache_only") != "1" and result["stale"] and has_zxm_token(username)) or request.args.get("refresh") == "1":
-        platform_http.start_refresh(username, "zhixuemeng")
+    force_refresh = request.args.get("refresh") == "1"
+    if request.args.get("cache_only") != "1" and (force_refresh or result["stale"]):
+        platform_http.start_refresh(username, "zhixuemeng", retry_reauth=force_refresh)
     state = load_zxm_state(username)
     result = build_platform_todos_response(
         result,
@@ -1429,7 +1530,7 @@ def api_zxm_todos():
         completed_retention_days=dashboard_preferences.completed_retention_days(username),
     )
     result = attach_subtasks(username, "zhixuemeng", result)
-    connection_state = "connected" if has_zxm_token(username) else platform_sync.get(username, "zhixuemeng")["connection_state"]
+    connection_state = _effective_connection_state(username, "zhixuemeng", has_zxm_token(username))
     return jsonify(_attach_sync(result, "zhixuemeng", connection_state=connection_state,
                                       refreshing=http_sync.is_refreshing(username, "zhixuemeng")))
 
@@ -1446,7 +1547,7 @@ def api_zxm_state():
         if action not in VALID_STATE_ACTIONS or item_id is None:
             return jsonify({"ok": False, "error": "无效操作"}), 400
         state = update_zxm_state(username, action, item_id)
-        return jsonify({"ok": True, "state": state})
+        return _platform_state_response(username, "zhixuemeng", data, state)
     return jsonify({"ok": True, "state": load_zxm_state(username)})
 
 
@@ -1508,7 +1609,8 @@ def api_ktp_login_password():
     password = (data.get("password") or "").strip()
     if not account or not password:
         return jsonify({"ok": False, "error": "account and password required"}), 400
-    result = ktp_password_login(username, account, password)
+    remember_password = bool(data.get("remember_password"))
+    result = _call_password_login(ktp_password_login, username, account, password, remember_password)
     if result.get("ok"):
         platform_sync.mark_connected(username, "ketangpai")
     return jsonify(result)
@@ -1533,7 +1635,13 @@ def api_ktp_config():
         if cached["stale"]:
             platform_http.start_refresh(username, "ketangpai")
         result["refreshing"] = http_sync.is_refreshing(username, "ketangpai")
-    return jsonify(result)
+    connection_state = _effective_connection_state(username, "ketangpai", has_token)
+    return jsonify(_attach_sync(
+        result,
+        "ketangpai",
+        connection_state=connection_state,
+        refreshing=http_sync.is_refreshing(username, "ketangpai"),
+    ))
 
 
 @app.route("/api/ketangpai/todos")
@@ -1541,8 +1649,9 @@ def api_ktp_todos():
     username = session["username"]
     course_id = request.args.get("course_id", "").strip()
     result = platform_http.cached_assignments(username, "ketangpai", course_id)
-    if (request.args.get("cache_only") != "1" and result["stale"] and has_ktp_token(username)) or request.args.get("refresh") == "1":
-        platform_http.start_refresh(username, "ketangpai")
+    force_refresh = request.args.get("refresh") == "1"
+    if request.args.get("cache_only") != "1" and (force_refresh or result["stale"]):
+        platform_http.start_refresh(username, "ketangpai", retry_reauth=force_refresh)
     state = load_ktp_state(username)
     result = build_platform_todos_response(
         result,
@@ -1553,7 +1662,7 @@ def api_ktp_todos():
         completed_retention_days=dashboard_preferences.completed_retention_days(username),
     )
     result = attach_subtasks(username, "ketangpai", result)
-    connection_state = "connected" if has_ktp_token(username) else platform_sync.get(username, "ketangpai")["connection_state"]
+    connection_state = _effective_connection_state(username, "ketangpai", has_ktp_token(username))
     return jsonify(_attach_sync(result, "ketangpai", connection_state=connection_state,
                                       refreshing=http_sync.is_refreshing(username, "ketangpai")))
 
@@ -1570,7 +1679,7 @@ def api_ktp_state():
         if action not in VALID_STATE_ACTIONS or item_id is None:
             return invalid_request_response()
         state = update_ktp_state(username, action, item_id)
-        return jsonify({"ok": True, "state": state})
+        return _platform_state_response(username, "ketangpai", data, state)
     return jsonify({"ok": True, "state": load_ktp_state(username)})
 
 
@@ -1665,7 +1774,15 @@ def api_tjoj_config():
     if has_creds:
         # Configuration reads must not duplicate the slow todo synchronization.
         result["courses"] = tongji_oj_client.get_saved_courses(username)
-    return jsonify(result)
+    connection_state = _effective_connection_state(username, "tongjioj", has_creds)
+    with tongji_oj_client._refresh_lock:
+        tjoj_refreshing = username in tongji_oj_client._refresh_jobs
+    return jsonify(_attach_sync(
+        result,
+        "tongjioj",
+        connection_state=connection_state,
+        refreshing=tjoj_refreshing,
+    ))
 
 
 @app.route("/api/tongjioj/course", methods=["POST"])
@@ -1687,9 +1804,10 @@ def api_tjoj_todos():
         course_id = course_id.strip() or None
     had_creds = has_tjoj_credentials(username)
     cache_only = request.args.get("cache_only") == "1"
+    force_refresh = request.args.get("refresh") == "1"
     result = tongji_oj_client.get_cached_assignments(username, course_id=course_id)
-    if had_creds and not cache_only and (request.args.get("refresh") == "1" or result.get("stale")):
-        tongji_oj_client.start_background_refresh(username)
+    if had_creds and not cache_only and (force_refresh or result.get("stale")):
+        tongji_oj_client.start_background_refresh(username, retry_reauth=force_refresh)
         result = tongji_oj_client.get_cached_assignments(username, course_id=course_id)
     state = load_tjoj_state(username)
     result = build_platform_todos_response(
@@ -1701,7 +1819,7 @@ def api_tjoj_todos():
         completed_retention_days=dashboard_preferences.completed_retention_days(username),
     )
     result = attach_subtasks(username, "tongjioj", result)
-    connection_state = "connected" if has_tjoj_credentials(username) else platform_sync.get(username, "tongjioj")["connection_state"]
+    connection_state = _effective_connection_state(username, "tongjioj", has_tjoj_credentials(username))
     return jsonify(_attach_sync(result, "tongjioj", connection_state=connection_state, refreshing=result.get("refreshing", False)))
 
 
@@ -1717,7 +1835,7 @@ def api_tjoj_state():
         if action not in VALID_STATE_ACTIONS or item_id is None:
             return invalid_request_response()
         state = update_tjoj_state(username, action, item_id)
-        return jsonify({"ok": True, "state": state})
+        return _platform_state_response(username, "tongjioj", data, state)
     return jsonify({"ok": True, "state": load_tjoj_state(username)})
 
 
@@ -1728,12 +1846,10 @@ def api_tjoj_state():
 def api_zhihuishu_config():
     username = session["username"]
     if request.method == "DELETE":
-        zhihuishu_login_sessions.stop_session(username)
-        profile = user_dir(username) / "zhihuishu_chromium_profile"
-        import shutil
-        shutil.rmtree(profile, ignore_errors=True)
-        status = zhihuishu_store.save_status(username, {"session": "disconnected", "last_error": "已断开智慧树连接"})
-        platform_sync.mark_disconnected(username, "zhihuishu", _platform_cache_path(username, "zhihuishu").exists())
+        with account_profile_lock(zhihuishu_store.DATA_DIR, username), auth.account_write(username):
+            _remove_zhihuishu_login_data(username)
+            status = zhihuishu_store.save_status(username, {"session": "disconnected", "last_error": "已断开智慧树连接"})
+            platform_sync.mark_disconnected(username, "zhihuishu", _platform_cache_path(username, "zhihuishu").exists())
         return jsonify({"ok": True, "disconnected": True, "status": status})
     status = zhihuishu_store.load_status(username)
     login_session = zhihuishu_login_sessions.load_session(username)
@@ -1745,7 +1861,16 @@ def api_zhihuishu_config():
             "expires_at": login_session.get("expires_at"),
             "port": login_session.get("port"),
         }
-    return jsonify({"ok": True, "status": status, "login_session": session_summary})
+    zhs_conn = {"active": "connected", "need_relogin": "needs_reauth"}.get(
+        status.get("session"),
+        platform_sync.get(username, "zhihuishu")["connection_state"],
+    )
+    return jsonify(_attach_sync(
+        {"ok": True, "status": status, "login_session": session_summary},
+        "zhihuishu",
+        connection_state=zhs_conn,
+        refreshing=False,
+    ))
 
 
 @app.route("/api/zhihuishu/todos")
@@ -1783,7 +1908,9 @@ def api_zhihuishu_todos():
         completed_retention_days=dashboard_preferences.completed_retention_days(username),
     )
     result = attach_subtasks(username, "zhihuishu", result)
-    state_name = "connected" if status.get("session") == "active" else platform_sync.get(username, "zhihuishu")["connection_state"]
+    state_name = {"active": "connected", "need_relogin": "needs_reauth"}.get(status.get("session"))
+    if state_name is None:
+        state_name = platform_sync.get(username, "zhihuishu")["connection_state"]
     return jsonify(_attach_sync(result, "zhihuishu", connection_state=state_name))
 
 
@@ -1805,6 +1932,148 @@ def api_external_subtasks():
         return jsonify({"ok": False, "error": str(exc)}), 400
 
 
+def _remove_zhihuishu_login_data(username, *, base_dir=None):
+    zhihuishu_login_sessions.stop_session(username)
+    directory = Path(base_dir) if base_dir is not None else user_dir(username)
+    profile = directory / "zhihuishu_chromium_profile"
+    if profile.exists():
+        shutil.rmtree(profile)
+    for name in ("zhihuishu_api_meta.json", "zhihuishu_cookies.json"):
+        delete_file(directory / name)
+
+
+_PLATFORM_CONFIG_REVISION_KEYS = {
+    "canvas": "canvas_connection_revision",
+    "haoke": "haoke_connection_revision",
+    "zhixuemeng": "zhixuemeng_connection_revision",
+    "ketangpai": "ketangpai_connection_revision",
+    "tongjioj": "tongjioj_connection_revision",
+}
+
+_PLATFORM_CONFIG_CRED_KEYS = {
+    "canvas": ("calendar_feed_url",),
+    "haoke": ("haoke_username", "haoke_password_encrypted"),
+    "zhixuemeng": ("zhixuemeng_token_encrypted", "zhixuemeng_credentials_encrypted"),
+    "ketangpai": ("ketangpai_token_encrypted", "ketangpai_credentials_encrypted"),
+    "tongjioj": ("tongjioj_credentials_encrypted", "tongjioj_cookies_encrypted"),
+}
+
+
+def _platform_clear_files(platform: str) -> list[str]:
+    files = [f"{platform}_cache.json", f"{platform}_state.json"]
+    if platform == "canvas":
+        files.append("canvas_id_migration.json")
+    if platform == "zhihuishu":
+        files.extend((
+            "zhihuishu_status.json",
+            "zhihuishu_login_session.json",
+            "zhihuishu_api_meta.json",
+            "zhihuishu_cookies.json",
+        ))
+    return files
+
+
+def _clear_superseded(ctx: tx_wal.TxContext) -> bool:
+    """A replay from before a reconnect must not remove the new connection's data."""
+    target = ctx.payload.get("target_revision")
+    if not ctx.recovering or target is None:
+        return False
+    platform = ctx.payload["platform"]
+    if platform == "zhihuishu":
+        current = zhihuishu_store.load_status(ctx.username).get("connection_revision", 0)
+    else:
+        config = read_json_file(ctx.user_dir / "config.json", {})
+        current = config.get(_PLATFORM_CONFIG_REVISION_KEYS[platform], 0)
+    return int(current) > int(target)
+
+
+def _wal_apply_clear_platform_primary(ctx: tx_wal.TxContext) -> None:
+    # Only one atomic write here. All deletions must remain retryable after revocation.
+    if _clear_superseded(ctx):
+        return
+    payload = ctx.payload
+    platform = payload["platform"]
+    target_rev = payload.get("target_revision")
+    directory = ctx.user_dir
+    revoke = {
+        "canvas": remove_feed_url,
+        "haoke": clear_haoke_credentials,
+        "zhixuemeng": zxm_logout,
+        "ketangpai": ktp_logout,
+        "tongjioj": tjoj_logout,
+    }
+
+    if platform == "zhihuishu":
+        status = zhihuishu_store.load_status(ctx.username)
+        if status.get("session") != "not_logged_in" or int(status.get("connection_revision", 0)) < int(target_rev or 0):
+            zhihuishu_store.reset_status(ctx.username)
+    else:
+        rev_key = _PLATFORM_CONFIG_REVISION_KEYS.get(platform)
+        cred_keys = _PLATFORM_CONFIG_CRED_KEYS.get(platform, ())
+        cfg_path = directory / "config.json"
+        cfg = read_json_file(cfg_path, {}) if cfg_path.exists() else {}
+        has_creds = any(cfg.get(k) for k in cred_keys)
+        current_rev = int(cfg.get(rev_key, 0)) if rev_key else 0
+        should_revoke = has_creds or (rev_key is None) or (target_rev is not None and current_rev < int(target_rev))
+        if should_revoke:
+            revoke[platform](ctx.username)
+
+
+def _wal_is_clear_platform_primary_applied(ctx: tx_wal.TxContext) -> bool:
+    payload = ctx.payload
+    platform = payload["platform"]
+    target_rev = payload.get("target_revision")
+    directory = ctx.user_dir
+    if platform == "zhihuishu":
+        status = zhihuishu_store.load_status(ctx.username)
+        return (status.get("session") == "not_logged_in"
+                and int(status.get("connection_revision", 0)) >= int(target_rev or 0))
+    cfg_path = directory / "config.json"
+    cfg = read_json_file(cfg_path, {}) if cfg_path.exists() else {}
+    if isinstance(cfg, dict) and any(cfg.get(k) for k in _PLATFORM_CONFIG_CRED_KEYS.get(platform, ())):
+        return False
+    rev_key = _PLATFORM_CONFIG_REVISION_KEYS.get(platform)
+    if rev_key and target_rev is not None:
+        current_rev = int(cfg.get(rev_key, 0)) if isinstance(cfg, dict) else 0
+        if current_rev < int(target_rev):
+            return False
+    return True
+
+
+def _wal_apply_clear_platform_secondary(ctx: tx_wal.TxContext) -> None:
+    if _clear_superseded(ctx):
+        return
+    platform = ctx.payload["platform"]
+    if platform == "zhihuishu":
+        _remove_zhihuishu_login_data(ctx.username, base_dir=ctx.user_dir)
+    for name in _platform_clear_files(platform):
+        if name != "zhihuishu_status.json":
+            delete_file(ctx.user_dir / name)
+    pending = ctx.user_dir / f".{platform}_cache.json.pending"
+    if pending.exists():
+        delete_file(pending)
+    clear_external_subtasks_source(ctx.username, platform)
+    platform_sync._reset_platform_status_direct(ctx.username, platform, base_dir=ctx.user_dir)
+
+
+def _wal_apply_clear_platform_ledger(ctx: tx_wal.TxContext) -> None:
+    if _clear_superseded(ctx):
+        return
+    platform = ctx.payload["platform"]
+    agent_ledger.clear_platform(ctx.username, platform)
+
+
+tx_wal.register_handler(
+    "clear_platform_data",
+    tx_wal.TxHandler(
+        apply_primary=_wal_apply_clear_platform_primary,
+        apply_secondary=_wal_apply_clear_platform_secondary,
+        is_primary_applied=_wal_is_clear_platform_primary_applied,
+        apply_ledger=_wal_apply_clear_platform_ledger,
+    ),
+)
+
+
 @app.route("/api/platform/<platform>/data", methods=["DELETE"])
 def api_clear_platform_data(platform):
     """Irreversibly remove only one platform's credentials, cache and local state."""
@@ -1812,44 +2081,47 @@ def api_clear_platform_data(platform):
         abort(404)
     username = session["username"]
     directory = user_dir(username)
-    # Read first so a malformed JSON file remains protected by the normal
-    # fail-closed 503 path instead of being silently discarded.
-    if platform == "canvas":
-        remove_feed_url(username)
-        paths = (directory / "canvas_cache.json", directory / "canvas_state.json")
-    elif platform == "haoke":
-        if (directory / "config.json").exists():
-            read_json_file(directory / "config.json", {})
-        clear_haoke_credentials(username)
-        paths = (directory / "haoke_cache.json", directory / "haoke_state.json")
-    elif platform == "zhixuemeng":
-        if (directory / "config.json").exists():
-            read_json_file(directory / "config.json", {})
-        zxm_logout(username)
-        paths = (directory / "zhixuemeng_cache.json", directory / "zhixuemeng_state.json")
-    elif platform == "ketangpai":
-        if (directory / "config.json").exists():
-            read_json_file(directory / "config.json", {})
-        ktp_logout(username)
-        paths = (directory / "ketangpai_cache.json", directory / "ketangpai_state.json")
-    elif platform == "tongjioj":
-        if (directory / "config.json").exists():
-            read_json_file(directory / "config.json", {})
-        tjoj_logout(username)
-        paths = (directory / "tongjioj_cache.json", directory / "tongjioj_state.json")
-    else:
-        zhihuishu_login_sessions.stop_session(username)
-        profile = directory / "zhihuishu_chromium_profile"
-        if profile.exists():
-            shutil.rmtree(profile)
-        paths = (
-            directory / "zhihuishu_cache.json", directory / "zhihuishu_state.json",
-            directory / "zhihuishu_status.json", directory / "zhihuishu_login_session.json",
+    files = _platform_clear_files(platform)
+    profile_lock = account_profile_lock(zhihuishu_store.DATA_DIR, username) if platform == "zhihuishu" else nullcontext()
+
+    def plan():
+        # Validate all affected files before changing the connection or deleting a cache.
+        shared = ("external_subtasks.json", "agent_changes.json", "agent_snapshots.json", "agent_ledger_resync.json", "platform_sync_status.json")
+        for name in (*files, *shared, "config.json"):
+            path = directory / name
+            if path.exists():
+                value = read_json_file(path, None)
+                expected = (dict, list) if name.endswith("_cache.json") or name == "zhihuishu_cookies.json" else dict
+                if not isinstance(value, expected):
+                    raise JsonFileCorruptionError(path)
+                if name == "agent_changes.json":
+                    agent_ledger._ensure_state(value, path)
+                elif name == "platform_sync_status.json":
+                    platform_sync.validate_status_document(value, path)
+                elif name == "agent_ledger_resync.json":
+                    agent_ledger._validate_resync_marker(value, path)
+
+        target_rev = None
+        if platform == "zhihuishu":
+            target_rev = int(zhihuishu_store.load_status(username).get("connection_revision", 0)) + 1
+        elif platform in _PLATFORM_CONFIG_REVISION_KEYS:
+            cfg_path = directory / "config.json"
+            cfg = read_json_file(cfg_path, {}) if cfg_path.exists() else {}
+            target_rev = int(cfg.get(_PLATFORM_CONFIG_REVISION_KEYS[platform], 0)) + 1
+
+        return tx_wal.TxPlan(
+            payload={"platform": platform, "files": files, "target_revision": target_rev},
+            result={"ok": True, "cleared": platform},
         )
-    for path in paths:
-        _clear_json_file(path)
-    platform_sync.mark_unconfigured(username, platform)
-    return jsonify({"ok": True, "cleared": platform})
+
+    with profile_lock:
+        result = tx_wal.execute_tx(
+            username,
+            "clear_platform_data",
+            plan_fn=plan,
+            base_dir=directory,
+        )
+    return jsonify(result)
 
 
 @app.route("/api/zhihuishu/state", methods=["GET", "POST"])
@@ -1864,7 +2136,7 @@ def api_zhihuishu_state():
         if action not in VALID_STATE_ACTIONS or item_id is None:
             return jsonify({"ok": False, "error": "无效操作"}), 400
         state = zhihuishu_store.update_state(username, action, item_id)
-        return jsonify({"ok": True, "state": state})
+        return _platform_state_response(username, "zhihuishu", data, state)
     return jsonify({"ok": True, "state": zhihuishu_store.load_state(username)})
 
 
@@ -1968,7 +2240,7 @@ def api_zhihuishu_login_session_auth():
 
 def _complete_zhihuishu_login_session(username: str, token: str):
     zhihuishu_login_sessions.stop_session(username, token)
-    if not zhihuishu_worker.run_scheduled_cycle(username, force_fetch=True):
+    if not zhihuishu_worker.run_scheduled_cycle(username, force_fetch=True, verify_browser=True):
         return jsonify({"ok": False, "error": "login not detected yet"}), 400
     status = zhihuishu_store.load_status(username)
     return jsonify({"ok": True, "status": status})
@@ -2044,6 +2316,7 @@ def api_term():
 
 app.register_blueprint(planning_bp)
 app.register_blueprint(agent_v2_bp)
+app.register_blueprint(bootstrap_bp)
 
 
 if __name__ == "__main__":

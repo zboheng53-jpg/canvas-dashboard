@@ -21,14 +21,26 @@ def _key(source: str, item_id) -> str:
     return f"{source}:{item_id_str}"
 
 
-def load_subtasks(username: str, source: str, item_id) -> list:
-    """Load subtasks for a specific platform item."""
+def subtask_reader(username: str):
+    """Read one account snapshot for the duration of a single projection."""
     records = read_json_file(_path(username), DEFAULT_SUBTASKS)
-    k = _key(source, item_id)
-    if source == "canvas" and k not in records:
-        from canvas_auth import resolve_item_id
-        k = _key(source, resolve_item_id(username, item_id))
-    return list(records.get(k, {}).get("subtasks", []))
+    aliases = None
+
+    def lookup(source: str, item_id) -> list:
+        nonlocal aliases
+        k = _key(source, item_id)
+        if source == "canvas" and k not in records:
+            from canvas_auth import load_item_aliases, resolve_item_id
+            if aliases is None:
+                aliases = load_item_aliases(username)
+            k = _key(source, resolve_item_id(username, item_id, aliases=aliases))
+        return list(records.get(k, {}).get("subtasks", []))
+
+    return lookup
+
+
+def load_subtasks(username: str, source: str, item_id) -> list:
+    return subtask_reader(username)(source, item_id)
 
 
 def save_subtasks(username: str, source: str, item_id, subtasks: list) -> list:
@@ -49,6 +61,17 @@ def save_subtasks(username: str, source: str, item_id, subtasks: list) -> list:
 
     updated = locked_json_update(_path(username), DEFAULT_SUBTASKS, update_fn)
     return list(updated.get(k, {}).get("subtasks", []))
+
+
+def clear_source(username: str, source: str) -> None:
+    path = _path(username)
+    if source not in SUPPORTED_SOURCES:
+        raise ValueError(f"unsupported external subtask source: {source}")
+    prefix = f"{source}:"
+    if path.exists():
+        locked_json_update(path, DEFAULT_SUBTASKS, lambda records: {
+            key: value for key, value in records.items() if not key.startswith(prefix)
+        })
 
 
 def attach_subtasks(username: str, source: str, payload):

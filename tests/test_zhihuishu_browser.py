@@ -60,6 +60,8 @@ def test_normalize_assignment_keeps_expected_fields():
         "due_str": "07-05 23:59",
         "due_ts": "2026-07-05T23:59:59+08:00",
         "type": "作业",
+        "item_type": "assignment",
+        "remote_status": "unknown",
         "url": "https://example.test/work",
     }
 
@@ -82,6 +84,8 @@ def test_normalize_assignment_accepts_zhihuishu_task_list_item():
         "due_str": "2026-07-05 23:59:59",
         "due_ts": "2026-07-05T23:59:59",
         "type": "\u4f5c\u4e1a",
+        "item_type": "assignment",
+        "remote_status": "unknown",
         "url": "https://example.test/task",
     }
 

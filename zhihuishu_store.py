@@ -8,14 +8,20 @@ from storage import locked_json_update, read_json_file, write_json_file
 
 from user_paths import DATA_DIR
 
+_UNSET = object()
+
 STATUS_DEFAULT = {
     "session": "not_logged_in",
     "worker": "unknown",
     "last_keepalive_at": None,
     "last_fetch_at": None,
     "last_success_at": None,
+    "last_complete_sync_at": None,
+    "sync_complete": None,
+    "last_attempt_seq": 0,
     "last_error": "",
 }
+
 
 def _user_dir(username: str) -> Path:
     import auth
@@ -49,38 +55,71 @@ def _state_file(username: str) -> Path:
 _state_store = PlatformStateStore(_state_file, str, cache_filename="zhihuishu_cache.json")
 
 
+def has_cache(username: str) -> bool:
+    return _cache_file(username).exists()
+
+
 def load_status(username: str) -> dict:
     status = STATUS_DEFAULT.copy()
     status.update(_read_json(_status_file(username), {}))
     return status
 
 
-def save_status(username: str, updates: dict) -> dict:
+def save_status(username: str, updates: dict, *, new_connection=False) -> dict:
     def update(current):
         status = {**STATUS_DEFAULT, **current}
-        if 'session' in updates and updates['session'] != status.get('session'):
+        prev_seq = int(status.get("last_attempt_seq") or 0)
+        if new_connection or ('session' in updates and updates['session'] != status.get('session')):
             status['connection_revision'] = int(status.get('connection_revision', 0)) + 1
         status.update(updates)
+        if "last_attempt_seq" in updates and updates["last_attempt_seq"] is not None:
+            status["last_attempt_seq"] = max(prev_seq, int(updates["last_attempt_seq"]))
         return status
     return locked_json_update(_status_file(username), {}, update)
 
 
-def save_cache(username: str, items: list[dict], fetched_at: float | None = None) -> dict:
-    cache = {"items": items, "fetched_at": fetched_at or time.time()}
+def reset_status(username: str) -> None:
+    locked_json_update(_status_file(username), {}, lambda current: {
+        "connection_revision": int(current.get("connection_revision", 0)) + 1,
+    })
+
+
+def save_cache(
+    username: str,
+    items: list[dict],
+    fetched_at: float | None | object = _UNSET,
+    *,
+    sync_complete: bool = True,
+    attempt_seq: int | None = None,
+) -> dict:
+    resolved_fetched_at = time.time() if fetched_at is _UNSET else fetched_at
+    if resolved_fetched_at is None and sync_complete:
+        resolved_fetched_at = time.time()
+    cache = {
+        "items": items,
+        "fetched_at": resolved_fetched_at,
+        "sync_complete": bool(sync_complete),
+    }
+    if attempt_seq is not None:
+        cache["last_attempt_seq"] = int(attempt_seq)
     _write_json(_cache_file(username), cache)
     return cache
 
 
 def load_cache(username: str, stale_after_seconds: int = settings.ZHIHUISHU_CACHE_STALE_SECONDS) -> dict:
-    cache = _read_json(_cache_file(username), {"items": [], "fetched_at": None})
+    path = _cache_file(username)
+    cache = _read_json(path, {"items": [], "fetched_at": None})
     fetched_at = cache.get("fetched_at")
+    sync_complete = bool(cache.get("sync_complete", True))
     stale = True
-    if fetched_at is not None:
+    if fetched_at is not None and sync_complete:
         stale = (time.time() - float(fetched_at)) > stale_after_seconds
     return {
         "items": cache.get("items", []),
         "fetched_at": fetched_at,
         "stale": stale,
+        "sync_complete": sync_complete,
+        "has_cache": path.exists(),
     }
 
 

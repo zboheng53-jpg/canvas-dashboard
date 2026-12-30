@@ -69,9 +69,6 @@ async function refreshWorkspaceSurfaces() {
   if (document.getElementById('track-drawer-dialog')?.open && typeof loadProjects === 'function') {
     await loadProjects(selectedProjectId, { silentStatus: true });
   }
-  if (typeof loadForwardAgenda === 'function') {
-    try { await loadForwardAgenda(); } catch (_) {}
-  }
   if (!document.getElementById('dashboard-view-schedule')?.classList.contains('hidden') && typeof loadScheduleManager === 'function') {
     await loadScheduleManager();
   }
@@ -505,7 +502,7 @@ function renderActionDetail() {
     button('删除事项', () => {
       closeActionDetail({ force: true });
       if (typeof deleteTrackStep === 'function') {
-        deleteTrackStep(a.track_id || a.project_id, a.task_id || a.id, a.title, a.ref);
+        deleteTrackStep(a.track_id || a.project_id, a.alt_ref ? a.id : (a.task_id || a.id), a.title, a.alt_ref || a.ref);
       }
     }, false, true);
   }
@@ -637,16 +634,31 @@ function renderActionEditor() {
 async function saveActionCompletion(done) {
   const a = workspaceDetail.action;
   try {
-    await workspaceWrite(`/api/actions/${encodeURIComponent(a.ref)}`, {done, ...(a.editable ? {expected_updated_at: a.updated_at} : {})});
-    const reloadSource = {canvas: fetchCanvasTodos, haoke: fetchHaokeTodos, zhixuemeng: fetchZhixuemengTodos, zhihuishu: fetchZhihuishuTodos, ketangpai: fetchKetangpaiTodos, tongjioj: fetchTongjiojTodos}[a.source];
-    if (reloadSource) await reloadSource();
-    await refreshWorkspaceSurfaces(); await openActionDetail(a.ref);
+    const result = await workspaceWrite(`/api/actions/${encodeURIComponent(a.ref)}`, {done, ...(a.editable ? {expected_updated_at: a.updated_at} : {})});
+    if (PLATFORM_COLLECTIONS[a.source]) {
+      if (!applyPlatformCompletion(result.action)) await reloadActionSourceCollection(a.source);
+    } else if (a.source === 'custom' || a.source === 'recurring') {
+      await fetchCustomTodos();
+    } else {
+      await refreshWorkspaceSurfaces();
+    }
+    if (workspaceDetail?.action === a) {
+      if (result.action) {
+        workspaceDetail = result;
+        renderActionDetail();
+      } else {
+        await closeActionDetail({force: true});
+      }
+    }
     if (done) {
       showWorkspaceToast(`已完成「${a.title}」`, { tone: 'success' });
     } else {
       showWorkspaceToast(`已恢复「${a.title}」`, { tone: 'info' });
     }
-  } catch (error) { document.getElementById('action-detail-error').textContent = error.message; }
+  } catch (error) {
+    const target = document.getElementById('action-detail-error');
+    if (target && workspaceDetail?.action === a) target.textContent = error.message;
+  }
 }
 async function openTodoAction(source, id) {
   try {
@@ -814,26 +826,36 @@ function closePeriodEntriesDialog() {
   }
 }
 
+function applyForwardAgenda(data) {
+  if (!data || !Array.isArray(data.days) || !data.days.length) return;
+  workspaceTodayData = data;
+  renderForwardAgenda();
+  const courses = (data.days[0].timed || []).filter(e => e.kind === 'course');
+  const courseCountEl = document.getElementById('stat-course-count');
+  if (courseCountEl) {
+    if (window.uiMotion?.animateNumber) window.uiMotion.animateNumber(courseCountEl, courses.length);
+    else courseCountEl.textContent = courses.length;
+  }
+  const currentTime = new Intl.DateTimeFormat('en-GB', {timeZone:'Asia/Shanghai', hour:'2-digit', minute:'2-digit'}).format(new Date());
+  const next = courses.find(c => c.end_time > currentTime);
+  const nextEl = document.getElementById('stat-course-next');
+  if (nextEl) {
+    nextEl.textContent = next ? `${next.start_time} ${next.title}` : courses.length ? '今日课程已结束' : '今天没有课程';
+  }
+}
+
 async function loadForwardAgenda() {
-  if (typeof fetchProjectTodos === 'function') fetchProjectTodos();
   const requestId = ++workspaceTodayRequest;
   const start = workspaceTodayISO();
-  const end = new Date(`${start}T12:00:00+08:00`); end.setUTCDate(end.getUTCDate() + 13);
-  const endISO = new Intl.DateTimeFormat('en-CA', {timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit'}).format(end);
+  const end = workspaceTomorrowISO();
   try {
-    const data = await workspaceRequest(`/api/agenda?start=${start}&end=${endISO}`);
+    const data = await workspaceRequest(`/api/agenda?start=${start}&end=${end}&view=timed`);
     if (requestId !== workspaceTodayRequest) return;
-    workspaceTodayData = data; renderForwardAgenda();
-    const courses = data.days[0].timed.filter(e => e.kind === 'course');
-    const courseCountEl = document.getElementById('stat-course-count');
-    if (courseCountEl) {
-      if (window.uiMotion?.animateNumber) window.uiMotion.animateNumber(courseCountEl, courses.length);
-      else courseCountEl.textContent = courses.length;
-    }
-    const currentTime = new Intl.DateTimeFormat('en-GB', {timeZone:'Asia/Shanghai', hour:'2-digit', minute:'2-digit'}).format(new Date());
-    const next = courses.find(c => c.end_time > currentTime);
-    document.getElementById('stat-course-next').textContent = next ? `${next.start_time} ${next.title}` : courses.length ? '今日课程已结束' : '今天没有课程';
-  } catch (error) { renderTodayScheduleState('日程加载失败', error.message, true); }
+    applyForwardAgenda(data);
+  } catch (error) {
+    if (requestId !== workspaceTodayRequest) return;
+    renderTodayScheduleState('日程加载失败', error.message, true);
+  }
 }
 function renderTodayScheduleEmptyState(container, title, detail) {
   const state = wNode('div', 'ui-empty rail-empty-state');

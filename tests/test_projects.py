@@ -356,6 +356,40 @@ def test_legacy_array_is_upgraded_without_discarding_projects(tmp_path, monkeypa
     assert projects[0]["tasks"][0]["name"] == "旧目标"
 
 
+def test_migration_reserves_one_id_range_and_reuses_already_migrated_steps(tmp_path, monkeypatch):
+    import storage
+
+    monkeypatch.setattr(user_paths, "DATA_DIR", tmp_path)
+    folder = user_paths.user_dir("alice")
+    project_path = folder / "projects.json"
+    old = {"version": 3, "projects": [{"id": 7, "name": "旧项目", "tasks": [
+        {"id": index, "name": f"旧步骤 {index}"} for index in range(1, 21)
+    ]}]}
+    storage.write_json_file(project_path, old)
+    original = project_path.read_bytes()
+    _, steps = project_store._extract_v3_migration(old)
+    storage.write_json_file(folder / "custom_todos.json", [{**steps[0], "id": 17, "text": "已迁移并编辑"}])
+    storage.write_json_file(folder / "custom_todos_meta.json", {"next_id": 50})
+    writes = []
+    atomic_write = storage._atomic_write_bytes
+
+    def observe(path, *args, **kwargs):
+        writes.append(path.name)
+        return atomic_write(path, *args, **kwargs)
+
+    monkeypatch.setattr(storage, "_atomic_write_bytes", observe)
+    project_store.ensure_migrated("alice")
+    assert sorted(writes) == ["custom_todos.json", "custom_todos_meta.json", "projects.json", "projects.json.v3.bak"]
+    project_store.ensure_migrated("alice")
+    assert len(writes) == 4
+    assert (folder / "projects.json.v3.bak").read_bytes() == original
+    tasks = storage.read_json_file(folder / "custom_todos.json", [])
+    assert [task["id"] for task in tasks] == [17, *range(50, 69)]
+    assert len({task["legacy_ref"] for task in tasks}) == 20
+    assert tasks[0]["text"] == "已迁移并编辑"
+    assert storage.read_json_file(folder / "custom_todos_meta.json", {})["next_id"] == 69
+
+
 def test_project_json_corruption_fails_closed(tmp_path, monkeypatch):
     client, _ = _client(tmp_path, monkeypatch)
     path = user_paths.user_dir("alice") / "projects.json"

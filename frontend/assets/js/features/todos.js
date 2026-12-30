@@ -2,6 +2,12 @@
     // ---- Unified Todo Data ----
     let canvasItems = [];
     let customItems = [];
+    const workspaceTodoReadErrors = new Set();
+    function setWorkspaceTodoReadError(source, failed) {
+      if (failed) workspaceTodoReadErrors.add(source);
+      else workspaceTodoReadErrors.delete(source);
+      if (typeof renderDashboardSyncStatus === 'function') renderDashboardSyncStatus();
+    }
     let customDataRevision = 0;
     let customFetchRequest = 0;
     let projectItems = [];
@@ -280,6 +286,23 @@
       ctxEl.append(label, pill, clearBtn);
     }
 
+    function applyCustomTags(tags, { deferRender = false } = {}) {
+      customTags = Array.isArray(tags) ? tags : [];
+      if (todoTagFilter !== null && !customTags.some((t) => Number(t.id) === Number(todoTagFilter))) {
+        todoTagFilter = null;
+        skipAutoComposerTag = false;
+      }
+      renderComposerTagContext();
+      if (activeTagPopover) {
+        if (activeTagPopover.singleEditMode && !getCustomTagById(activeTagPopover.editingTagId)) {
+          closeTagPopover({ restoreFocus: false });
+        } else {
+          renderTagPopoverContent();
+        }
+      }
+      if (!deferRender) renderUnifiedList();
+    }
+
     async function fetchCustomTags() {
       try {
         const resp = await fetch('/api/tags');
@@ -290,20 +313,7 @@
         }
         const result = await resp.json().catch(() => ({}));
         if (!resp.ok || result.ok === false) return;
-        customTags = Array.isArray(result.tags) ? result.tags : [];
-        if (todoTagFilter !== null && !customTags.some((t) => Number(t.id) === Number(todoTagFilter))) {
-          todoTagFilter = null;
-          skipAutoComposerTag = false;
-        }
-        renderComposerTagContext();
-        if (activeTagPopover) {
-          if (activeTagPopover.singleEditMode && !getCustomTagById(activeTagPopover.editingTagId)) {
-            closeTagPopover({ restoreFocus: false });
-          } else {
-            renderTagPopoverContent();
-          }
-        }
-        renderUnifiedList();
+        applyCustomTags(result.tags);
       } catch (e) {
         console.warn('Failed to fetch custom tags:', e);
       }
@@ -494,14 +504,14 @@
         });
         endpoint = `/api/recurring-todos/${sid}`;
       } else if (target.kind === 'project') {
-        const item = projectItems.find((t) => Number(t.project_id) === Number(target.projectId) && Number(t.task_id) === Number(target.taskId));
+        const item = projectItems.find((t) => Number(t.project_id) === Number(target.projectId) && Number(t.todo_id ?? t.task_id) === Number(target.taskId));
         if (item) {
           prevState = { tag_id: item.tag_id, tag_name: item.tag_name, tag_color: item.tag_color };
           item.tag_id = nextTagId;
           item.tag_name = tagObj?.name || '';
           item.tag_color = tagObj?.color || '';
         }
-        endpoint = `/api/projects/${target.projectId}/tasks/${target.taskId}`;
+        endpoint = projectTodoStepUrl(target.projectId, target.taskId);
       }
 
       closeTagPopover({ restoreFocus: true });
@@ -529,7 +539,7 @@
           });
         } else if (prevState) {
           const item = target.kind === 'project'
-            ? projectItems.find((t) => Number(t.project_id) === Number(target.projectId) && Number(t.task_id) === Number(target.taskId))
+            ? projectItems.find((t) => Number(t.project_id) === Number(target.projectId) && Number(t.todo_id ?? t.task_id) === Number(target.taskId))
             : customItems.find((t) => Number(t.id) === Number(target.id));
           if (item) Object.assign(item, prevState);
         }
@@ -1302,6 +1312,30 @@
       });
     }
 
+    function applyCustomTodos(result, { deferRender = false } = {}) {
+      if (!result?.ok || !Array.isArray(result.data)) throw new Error('个人待办读取失败');
+      customItems = result.data;
+      setWorkspaceTodoReadError('custom', false);
+      customItems.forEach(todo => {
+        const overrideKey = todo.is_recurring && todo.series_id != null && todo.original_due_date
+          ? `recurring:${todo.series_id}:${todo.original_due_date}`
+          : `custom:${todo.id}`;
+        if (todoDesiredToggleState.has(overrideKey)) {
+          todo.done = todoDesiredToggleState.get(overrideKey);
+        }
+        if (todo.subtasks) {
+          todo.subtasks.forEach((subtask, idx) => {
+            if (subtask.id == null) {
+              subtask.id = idx + 1;
+            }
+          });
+          todo.subtasks = sortSubtasks(todo.subtasks);
+        }
+      });
+      window.customToday = result?.today || getTodayDateString();
+      if (!deferRender) renderUnifiedList();
+    }
+
     async function fetchCustomTodos() {
       const revision = customDataRevision;
       const requestId = ++customFetchRequest;
@@ -1309,26 +1343,12 @@
         const resp = await fetch('/api/custom/todos');
         const result = await resp.json();
         if (revision !== customDataRevision || requestId !== customFetchRequest) return;
-        customItems = result.data || [];
-        customItems.forEach(todo => {
-          const overrideKey = todo.is_recurring && todo.series_id != null && todo.original_due_date
-            ? `recurring:${todo.series_id}:${todo.original_due_date}`
-            : `custom:${todo.id}`;
-          if (todoDesiredToggleState.has(overrideKey)) {
-            todo.done = todoDesiredToggleState.get(overrideKey);
-          }
-          if (todo.subtasks) {
-            todo.subtasks.forEach((subtask, idx) => {
-              if (subtask.id == null) {
-                subtask.id = idx + 1;
-              }
-            });
-            todo.subtasks = sortSubtasks(todo.subtasks);
-          }
-        });
-        window.customToday = result.today || getTodayDateString();
-        renderUnifiedList();
+        if (!resp.ok) throw new Error(result?.error || '个人待办读取失败');
+        applyCustomTodos(result);
       } catch (e) {
+        if (revision !== customDataRevision || requestId !== customFetchRequest) return;
+        setWorkspaceTodoReadError('custom', true);
+        renderUnifiedList();
         console.error('Failed to fetch custom todos:', e);
         window.customToday = window.customToday || getTodayDateString();
       }
@@ -1348,6 +1368,25 @@
       return (counts[source] || 0) > 0 || Boolean(sync && sync.connection_state !== 'unconfigured');
     }
 
+    function applyTodoSourcePreferences(result, { deferRender = false } = {}) {
+      const status = document.getElementById('todo-source-manager-status');
+      if (!result || !Array.isArray(result.visible_todo_sources)) return false;
+      visibleTodoSources = new Set(
+        result.visible_todo_sources.filter((source) => TODO_SOURCE_ORDER.includes(source))
+      );
+      committedVisibleTodoSources = new Set(visibleTodoSources);
+      if (typeof window.syncCompletedRetentionPreference === 'function') {
+        window.syncCompletedRetentionPreference(result.completed_retention_days);
+      }
+      if (status) status.textContent = '设置会保存到你的账户；可选平台随连接状态自动更新。';
+      if (!deferRender) {
+        renderUnifiedList();
+        renderDashboardSyncStatus();
+        updateAttentionStatus();
+      }
+      return true;
+    }
+
     async function loadTodoSourcePreferences() {
       const status = document.getElementById('todo-source-manager-status');
       try {
@@ -1356,17 +1395,7 @@
         if (!response.ok || !result.ok || !Array.isArray(result.visible_todo_sources)) {
           throw new Error(result.error || '读取失败');
         }
-        visibleTodoSources = new Set(
-          result.visible_todo_sources.filter((source) => TODO_SOURCE_ORDER.includes(source))
-        );
-        committedVisibleTodoSources = new Set(visibleTodoSources);
-        if (typeof window.syncCompletedRetentionPreference === 'function') {
-          window.syncCompletedRetentionPreference(result.completed_retention_days);
-        }
-        if (status) status.textContent = '设置会保存到你的账户；可选平台随连接状态自动更新。';
-        renderUnifiedList();
-        renderDashboardSyncStatus();
-        updateAttentionStatus();
+        applyTodoSourcePreferences(result);
       } catch (error) {
         if (status) status.textContent = '暂时无法读取设置，当前使用默认标签。';
       }
@@ -1425,6 +1454,61 @@
       }
     }
 
+    let todoItemTypeFilter = 'all';
+    const VALID_TODO_ITEM_TYPES = new Set([
+      'assignment', 'quiz', 'exam', 'checkin', 'material', 'notice', 'discussion', 'other',
+    ]);
+    const NON_ASSIGNMENT_ITEM_TYPES = new Set([
+      'checkin', 'material', 'notice', 'discussion', 'other',
+    ]);
+
+    function normalizeTodoItemType(rawType) {
+      const normalized = String(rawType || '').trim().toLowerCase();
+      return VALID_TODO_ITEM_TYPES.has(normalized) ? normalized : 'assignment';
+    }
+    window.normalizeTodoItemType = normalizeTodoItemType;
+
+    function todoItemTypeCategory(item) {
+      const normalized = normalizeTodoItemType(item?.item_type);
+      return NON_ASSIGNMENT_ITEM_TYPES.has(normalized) ? 'non_assignment' : 'assignment';
+    }
+    window.todoItemTypeCategory = todoItemTypeCategory;
+
+    function setTodoItemTypeFilter(filterType, { allowToggleOff = false } = {}) {
+      const validFilters = new Set(['all', 'assignment', 'non_assignment']);
+      let nextFilter = validFilters.has(filterType) ? filterType : 'all';
+      if (allowToggleOff && nextFilter !== 'all' && todoItemTypeFilter === nextFilter) {
+        nextFilter = 'all';
+      }
+      todoItemTypeFilter = nextFilter;
+      flipTodoList(() => renderUnifiedListNow());
+    }
+    window.setTodoItemTypeFilter = setTodoItemTypeFilter;
+
+    function resetTodoFilters() {
+      todoItemTypeFilter = 'all';
+      setTodoSourceFilter('all');
+    }
+    window.resetTodoFilters = resetTodoFilters;
+
+    function renderTodoTypeFilters(items) {
+      const bar = document.getElementById('todo-type-filters');
+      if (!bar) return;
+      const counts = { all: items.length, assignment: 0, non_assignment: 0 };
+      items.forEach((item) => {
+        counts[todoItemTypeCategory(item)] += 1;
+      });
+      bar.querySelectorAll('button[data-todo-item-type]').forEach((button) => {
+        const key = button.dataset.todoItemType;
+        const countEl = button.querySelector('.n') || document.getElementById(`type-count-${key}`);
+        if (countEl) countEl.textContent = String(counts[key] || 0);
+        const isActive = key === todoItemTypeFilter;
+        button.classList.toggle('is-on', isActive);
+        button.classList.toggle('is-active', isActive);
+        button.setAttribute('aria-pressed', String(isActive));
+      });
+    }
+
     function setTodoSourceFilter(source, { allowToggleOff = false } = {}) {
       let nextSource = source;
       if (allowToggleOff && source !== 'all' && todoTagFilter === null && todoSourceFilter === source) {
@@ -1441,7 +1525,7 @@
       flipTodoList(() => renderUnifiedListNow());
     }
 
-    let collapsedTodoGroups = new Set(['completed', 'deferred']);
+    let collapsedTodoGroups = new Set(['completed', 'ignored', 'deferred']);
     function toggleTodoGroup(key) {
       const isCollapsed = !collapsedTodoGroups.has(key);
       if (isCollapsed) {
@@ -1545,30 +1629,80 @@
       syncTodoFilterGlide();
     }
 
+    const _SHANGHAI_DAY_FMT = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Shanghai',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    });
+    const _SHANGHAI_HMS_FMT = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Shanghai',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    });
+
+    function parseShanghaiDue(item) {
+      if (item?.deadline) {
+        const { day, effective_at: effectiveAt, date_only: dateOnly } = item.deadline;
+        const effectiveMs = Date.parse(effectiveAt);
+        if (day && Number.isFinite(effectiveMs)) return { day, effectiveMs, dateOnly };
+      } else if (item?.deadline === null) {
+        return { day: '', effectiveMs: null, dateOnly: false };
+      }
+      const rawTs = item?.due_ts ? String(item.due_ts).trim() : '';
+      const rawStr = String(item?.due_str || item?.due_date || '').trim();
+
+      // Pure YYYY-MM-DD in due_ts or due_str without timestamp -> Asia/Shanghai 23:59:59
+      if (/^\d{4}-\d{2}-\d{2}$/.test(rawTs)) {
+        const effMs = Date.parse(`${rawTs}T23:59:59+08:00`);
+        if (!Number.isNaN(effMs)) {
+          return { day: rawTs, effectiveMs: effMs, dateOnly: true };
+        }
+      }
+      if (rawTs) {
+        const naive = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(rawTs);
+        const parsed = new Date(naive ? rawTs.replace(' ', 'T') + '+08:00' : rawTs);
+        if (!Number.isNaN(parsed.getTime())) {
+          const dateOnly = item.due_date_only === true || /^\d{4}-\d{2}-\d{2}$/.test(rawStr);
+          let effMs = parsed.getTime();
+          if (dateOnly) {
+            const day = _SHANGHAI_DAY_FMT.format(parsed);
+            return { day, effectiveMs: Date.parse(`${day}T23:59:59+08:00`), dateOnly: true };
+          }
+          if (_SHANGHAI_HMS_FMT.format(parsed) === '00:00:00' && parsed.getMilliseconds() === 0) {
+            effMs -= 1000;
+          }
+          const day = _SHANGHAI_DAY_FMT.format(new Date(effMs));
+          return { day, effectiveMs: effMs, dateOnly };
+        }
+      }
+      const match = rawStr.match(/^(\d{4}-\d{2}-\d{2})/);
+      if (match) {
+        const day = match[1];
+        const effMs = Date.parse(`${day}T23:59:59+08:00`);
+        if (!Number.isNaN(effMs)) {
+          return { day, effectiveMs: effMs, dateOnly: true };
+        }
+      }
+      return { day: '', effectiveMs: null, dateOnly: false };
+    }
+
     function todoDueDate(item) {
-      // 唯一截止时间来源：优先精确时间戳，其次可解析的日期字符串。
-      if (item.due_ts) {
-        const parsed = new Date(String(item.due_ts).slice(0, 10) + 'T00:00:00');
-        if (!Number.isNaN(parsed.getTime())) return parsed;
-      }
-      const raw = (item.due_str || '').trim();
-      if (/^\d{4}-\d{2}-\d{2}/.test(raw)) {
-        const parsed = new Date(raw.slice(0, 10) + 'T00:00:00');
-        if (!Number.isNaN(parsed.getTime())) return parsed;
-      }
-      return null;
+      // 唯一截止时间来源：锁定 Asia/Shanghai 时区，与 todoDeadlineState 保持一致。
+      const { day } = parseShanghaiDue(item);
+      if (!day) return null;
+      const parsed = new Date(`${day}T00:00:00+08:00`);
+      return Number.isNaN(parsed.getTime()) ? null : parsed;
     }
 
     function todoDeadlineState(item) {
       const today = workspaceTodayISO();
-      const raw = String(item.due_str || item.due_date || '').trim();
-      const timestamp = item.due_ts ? new Date(item.due_ts) : null;
-      const valid = timestamp && !Number.isNaN(timestamp.getTime());
-      const dateOnly = /^\d{4}-\d{2}-\d{2}$/.test(raw);
-      const day = valid
-        ? new Intl.DateTimeFormat('en-CA', {timeZone:'Asia/Shanghai', year:'numeric', month:'2-digit', day:'2-digit'}).format(timestamp)
-        : (raw.match(/^\d{4}-\d{2}-\d{2}/)?.[0] || '');
-      return {day, overdue: Boolean(day && (day < today || (!dateOnly && valid && timestamp.getTime() < Date.now())))};
+      const { day, effectiveMs } = parseShanghaiDue(item);
+      if (!day) return { day: '', effectiveMs, overdue: false };
+      const overdue = day < today || (effectiveMs !== null && effectiveMs < Date.now());
+      return { day, effectiveMs, overdue };
     }
 
     function buildTodoGroups(items) {
@@ -1579,18 +1713,20 @@
         later: '以后',
         nodate: '无日期',
         completed: '已完成',
+        ignored: '已忽略',
         deferred: '暂缓与搁置',
       };
-      const groups = { overdue: [], today: [], next3: [], later: [], nodate: [], completed: [], deferred: [] };
+      const groups = { overdue: [], today: [], next3: [], later: [], nodate: [], completed: [], ignored: [], deferred: [] };
       const todayStr = getTodayDateString();
 
       const todayDate = new Date(`${todayStr}T00:00:00+08:00`);
       const tomorrowDate = new Date(todayDate.getTime() + 86400000);
-      const tomorrowStr = new Intl.DateTimeFormat('en-CA', {timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit'}).format(tomorrowDate);
+      const tomorrowStr = _SHANGHAI_DAY_FMT.format(tomorrowDate);
       const next3EndDate = new Date(todayDate.getTime() + 3 * 86400000);
-      const next3EndStr = new Intl.DateTimeFormat('en-CA', {timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit'}).format(next3EndDate);
+      const next3EndStr = _SHANGHAI_DAY_FMT.format(next3EndDate);
 
       items.forEach((item) => {
+        if (item.hidden || item.ignored) { groups.ignored.push(item); return; }
         if (item.done) { groups.completed.push(item); return; }
         if (item.is_deferred) { groups.deferred.push(item); return; }
 
@@ -1629,33 +1765,25 @@
         groups.nodate.push(item);
       });
 
-      const dueKey = (item) => item.due_ts || '9999-12-31T23:59:59';
+      const dueOrder = new Map(items.map(item => [item, parseShanghaiDue(item).effectiveMs ?? Infinity]));
       const sortGroup = (arr) => arr.sort((a, b) =>
         (a.done ? 1 : 0) - (b.done ? 1 : 0) ||
         (b.manualHighlighted ? 1 : 0) - (a.manualHighlighted ? 1 : 0) ||
-        dueKey(a).localeCompare(dueKey(b)) || a._stableIndex - b._stableIndex
+        dueOrder.get(a) - dueOrder.get(b) || a._stableIndex - b._stableIndex
       );
       Object.values(groups).forEach(sortGroup);
-      const order = ['overdue', 'today', 'next3', 'later', 'nodate', 'completed', 'deferred'];
+      const order = ['overdue', 'today', 'next3', 'later', 'nodate', 'completed', 'ignored', 'deferred'];
       return order
         .filter((k) => groups[k].length)
         .map((k) => ({ key: k, title: labels[k], items: groups[k] }));
     }
 
     function compactTodoDateLabel(item, today) {
-      const hasDeadline = Boolean(item.due_ts || (item.due_str && !['—', '--'].includes(item.due_str.trim())));
-      let day = item.due_str || '';
-      let time = '';
-      if (hasDeadline && item.due_ts) {
-        const timestamp = new Date(item.due_ts);
-        if (!Number.isNaN(timestamp.getTime())) {
-          day = new Intl.DateTimeFormat('en-CA', {timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit'}).format(timestamp);
-          if (/\d{2}:\d{2}/.test(item.due_str || '')) {
-            time = new Intl.DateTimeFormat('en-GB', {timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'}).format(timestamp);
-          }
-        }
-      }
+      const deadline = parseShanghaiDue(item);
+      let day = deadline.day;
       if (!day) return '未设截止';
+      const time = !deadline.dateOnly && deadline.effectiveMs !== null
+        ? _SHANGHAI_HMS_FMT.format(deadline.effectiveMs).slice(0, 5) : '';
       const match = day.match(/^(\d{4})-(\d{2})-(\d{2})/);
       if (match) {
         const iso = match[0];
@@ -1663,7 +1791,7 @@
         day = offset === 0 ? '今天' : offset === 1 ? '明天' : offset === -1 ? '昨天'
           : `${match[1] === today.slice(0, 4) ? '' : match[1] + '/'}${Number(match[2])}/${Number(match[3])}`;
       }
-      return `${hasDeadline ? '截止' : '计划'} ${day}${time ? ' ' + time : ''}`;
+      return `截止 ${day}${time ? ' ' + time : ''}`;
     }
 
     function focusNewTodoComposer() {
@@ -1704,6 +1832,10 @@
       }
       const pendingCount = Number(document.getElementById('stat-pending-count')?.textContent || '0');
       if (pendingCount === 0) {
+        if (typeof hasUnconfirmedOverviewSources === 'function' && hasUnconfirmedOverviewSources() && typeof openSyncStatus === 'function') {
+          openSyncStatus();
+          return;
+        }
         focusNewTodoComposer();
         return;
       }
@@ -1739,167 +1871,55 @@
       // Build unified items
       let unified = [];
       const today = getTodayDateString();
-      const isItemDeferred = (raw) => Boolean(
-        raw?.is_deferred ||
-        raw?.tracking_state === 'someday' ||
-        (raw?.tracking_state === 'snoozed' && raw?.snooze_until && raw.snooze_until > today)
-      );
-
-      canvasItems.forEach(item => {
-        if (canvasDeletedIds.includes(item.id)) return;
-        const isHidden = hiddenIds.includes(item.id);
-        const isHighlighted = highlightedIds.includes(item.id);
-        unified.push({
-          id: `c${item.id}`,
-          source: 'canvas',
-          title: item.title,
-          course: item.course,
-          due_str: item.due_str,
-          due_ts: item.due_ts,
-          type: item.type,
-          url: item.url,
-          done: Boolean(item.done) || isHidden,
-          hidden: isHidden,
-          highlighted: isHighlighted,
-          rawId: item.id,
-          manualHighlighted: isHighlighted,
-          subtasks: item.subtasks || [],
-          disconnected: platformSyncs.canvas?.connection_state === 'disconnected',
-          tracking_state: item.tracking_state || 'active',
-          snooze_until: item.snooze_until || null,
-          is_deferred: isItemDeferred(item),
-        });
-      });
-
-      haokeItems.forEach(item => {
-        if (haokeDeletedIds.includes(item.id)) return;
-        const isHidden = haokeHiddenIds.includes(item.id);
-        const isHighlighted = haokeHighlightedIds.includes(item.id);
-        unified.push({
-          id: `h${item.id}`,
-          source: 'haoke',
-          title: item.title,
-          course: item.course,
-          due_str: item.due_str,
-          due_ts: item.due_ts,
-          type: item.type,
-          url: item.url,
-          done: Boolean(item.done) || isHidden,
-          hidden: isHidden,
-          highlighted: isHighlighted,
-          rawId: item.id,
-          manualHighlighted: isHighlighted,
-          subtasks: item.subtasks || [],
-          disconnected: platformSyncs.haoke?.connection_state === 'disconnected',
-          tracking_state: item.tracking_state || 'active',
-          snooze_until: item.snooze_until || null,
-          is_deferred: isItemDeferred(item),
-        });
-      });
-
-      zhixuemengItems.forEach(item => {
-        if (zhixuemengDeletedIds.includes(item.id)) return;
-        const isHidden = zhixuemengHiddenIds.includes(item.id);
-        const isHighlighted = zhixuemengHighlightedIds.includes(item.id);
-        unified.push({
-          id: `z${item.id}`,
-          source: 'zhixuemeng',
-          title: item.title,
-          course: item.course,
-          due_str: item.due_str,
-          due_ts: item.due_ts,
-          type: item.type,
-          url: item.url,
-          done: Boolean(item.done) || isHidden,
-          hidden: isHidden,
-          highlighted: isHighlighted,
-          rawId: item.id,
-          manualHighlighted: isHighlighted,
-          subtasks: item.subtasks || [],
-          disconnected: platformSyncs.zhixuemeng?.connection_state === 'disconnected',
-          tracking_state: item.tracking_state || 'active',
-          snooze_until: item.snooze_until || null,
-          is_deferred: isItemDeferred(item),
-        });
-      });
-
-      zhihuishuItems.forEach(item => {
-        if (zhihuishuDeletedIds.includes(item.id)) return;
-        const isHidden = zhihuishuHiddenIds.includes(item.id);
-        const isHighlighted = zhihuishuHighlightedIds.includes(item.id);
-        unified.push({
-          id: `s${item.id}`,
-          source: 'zhihuishu',
-          title: item.title,
-          course: item.course,
-          due_str: item.due_str,
-          due_ts: item.due_ts,
-          type: item.type || 'zhihuishu',
-          url: item.url,
-          done: Boolean(item.done) || isHidden,
-          hidden: isHidden,
-          highlighted: isHighlighted,
-          rawId: item.id,
-          manualHighlighted: isHighlighted,
-          subtasks: item.subtasks || [],
-          disconnected: platformSyncs.zhihuishu?.connection_state === 'disconnected',
-          tracking_state: item.tracking_state || 'active',
-          snooze_until: item.snooze_until || null,
-          is_deferred: isItemDeferred(item),
-        });
-      });
-
-      ketangpaiItems.forEach(item => {
-        if (ketangpaiDeletedIds.includes(item.id)) return;
-        const isHidden = ketangpaiHiddenIds.includes(item.id);
-        const isHighlighted = ketangpaiHighlightedIds.includes(item.id);
-        unified.push({
-          id: `k${item.id}`,
-          source: 'ketangpai',
-          title: item.title,
-          course: item.course,
-          due_str: item.due_str,
-          due_ts: item.due_ts,
-          type: item.type || 'ketangpai',
-          url: item.url,
-          done: Boolean(item.done) || isHidden,
-          hidden: isHidden,
-          highlighted: isHighlighted,
-          rawId: item.id,
-          manualHighlighted: isHighlighted,
-          subtasks: item.subtasks || [],
-          disconnected: platformSyncs.ketangpai?.connection_state === 'disconnected',
-          tracking_state: item.tracking_state || 'active',
-          snooze_until: item.snooze_until || null,
-          is_deferred: isItemDeferred(item),
-        });
-      });
-
-      tongjiojItems.forEach(item => {
-        if (tongjiojDeletedIds.includes(item.id)) return;
-        const isHidden = tongjiojHiddenIds.includes(item.id);
-        const isHighlighted = tongjiojHighlightedIds.includes(item.id);
-        unified.push({
-          id: `t${item.id}`,
-          source: 'tongjioj',
-          title: item.title,
-          course: item.course,
-          due_str: item.due_str,
-          due_ts: item.due_ts,
-          type: item.type || '同济OJ',
-          url: item.url,
-          done: Boolean(item.done) || isHidden,
-          hidden: isHidden,
-          highlighted: isHighlighted,
-          rawId: item.id,
-          manualHighlighted: isHighlighted,
-          subtasks: item.subtasks || [],
-          disconnected: platformSyncs.tongjioj?.connection_state === 'disconnected',
-          tracking_state: item.tracking_state || 'active',
-          snooze_until: item.snooze_until || null,
-          is_deferred: isItemDeferred(item),
-        });
-      });
+      const isItemDeferred = (item) => {
+        if (item.done || item.skipped) return false;
+        if (item.tracking_state === 'snoozed') return Boolean(item.snooze_until && item.snooze_until > today);
+        if (item.tracking_state) return item.tracking_state === 'someday';
+        return Boolean(item.is_deferred);
+      };
+      const platformRows = {
+        canvas: ['c'], haoke: ['h'], zhixuemeng: ['z'],
+        zhihuishu: ['s', 'zhihuishu'], ketangpai: ['k', 'ketangpai'], tongjioj: ['t', '同济OJ'],
+      };
+      for (const [source, [prefix, fallbackType]] of Object.entries(platformRows)) {
+        const collection = PLATFORM_COLLECTIONS[source];
+        const deleted = new Set(collection.getDeleted().map(String));
+        const hidden = new Set(collection.getHidden().map(String));
+        const highlighted = new Set(collection.getHighlighted().map(String));
+        for (const item of collection.getItems()) {
+          const key = String(item.id);
+          if (deleted.has(key)) continue;
+          const isHidden = hidden.has(key);
+          const isHighlighted = highlighted.has(key);
+          unified.push({
+            id: prefix + key,
+            source,
+            title: item.title,
+            course: item.course,
+            due_str: item.due_str,
+            due_ts: item.due_ts,
+            deadline: item.deadline,
+            due_date_only: item.due_date_only,
+            type: item.type || fallbackType,
+            item_type: normalizeTodoItemType(item.item_type),
+            url: item.url,
+            done: !isHidden && Boolean(item.done),
+            hidden: isHidden,
+            ignored: isHidden,
+            remote_status: item.remote_status || 'unknown',
+            unsubmitted_warning: !isHidden && Boolean(item.unsubmitted_warning),
+            highlighted: isHighlighted,
+            rawId: item.id,
+            ref: item.canonical_ref || (key.startsWith(`${source}:`) ? key : `${source}:${key}`),
+            manualHighlighted: isHighlighted,
+            subtasks: item.subtasks || [],
+            disconnected: platformSyncs[source]?.connection_state === 'disconnected',
+            tracking_state: item.tracking_state || 'active',
+            snooze_until: item.snooze_until || null,
+            is_deferred: !isHidden && isItemDeferred(item),
+          });
+        }
+      }
 
       projectItems.forEach(item => {
         const category = item.project_category || '项目';
@@ -1907,15 +1927,17 @@
         const tagName = tagObj?.name || item.tag_name || '';
         const tagColor = tagObj?.color || item.tag_color || '';
         unified.push({
-          id: `p${item.id}`,
+          id: `p${item.todo_id != null ? `todo-${item.todo_id}` : item.id}`,
           source: 'project',
           title: item.title,
           course: item.track_name || item.project_name,
           category: category,
           groupName: item.group_name || '',
           due_str: item.due_date || '',
-          due_ts: item.due_date ? `${item.due_date}T23:59:59+08:00` : null,
+          due_ts: item.due_date || null,
+          deadline: item.deadline,
           type: tagName || category,
+          item_type: normalizeTodoItemType(item.item_type),
           url: '',
           done: Boolean(item.done),
           subtasks: item.subtasks || [],
@@ -1926,7 +1948,8 @@
           projectId: item.track_id ?? item.project_id,
           trackId: item.track_id ?? item.project_id,
           trackName: item.track_name || item.project_name || '',
-          taskId: item.task_id,
+          taskId: item.todo_id ?? item.task_id,
+          stepTodoId: item.todo_id,
           projectKind: item.kind,
           isTodayAction: Boolean(item.is_today),
           tagId: item.tag_id ?? null,
@@ -1935,11 +1958,12 @@
           tracking_state: item.tracking_state || 'active',
           snooze_until: item.snooze_until || null,
           is_deferred: isItemDeferred(item),
-          ref: item.ref || item.action_ref || `project:${item.project_id}:${item.task_id || item.id}`,
+          ref: item.canonical_ref || item.alt_ref || item.ref || item.action_ref || `project:${item.project_id}:${item.task_id || item.id}`,
         });
       });
 
       customItems.forEach(item => {
+        if (item.active === false) return;
         const isOverdue = item.due_date && item.due_date < today && !item.done;
         const displayHighlighted = (item.highlighted || isOverdue) && !item.done;
         const isTodayAction = Boolean(item.isTodayAction);
@@ -1960,8 +1984,10 @@
           course: '',
           labels: item.labels || [],
           due_str: item.due_date || '',
-          due_ts: item.due_date ? `${item.due_date}T23:59:59+08:00` : null,
+          due_ts: item.due_date || null,
+          deadline: item.deadline,
           type: tagName || '自定义',
+          item_type: normalizeTodoItemType(item.item_type),
           url: '',
           done: item.done,
           hidden: false,
@@ -1973,7 +1999,7 @@
           series_id: item.series_id,
           original_due_date: item.original_due_date,
           repeat_label: item.repeat_label,
-          ref: item.ref,
+          ref: item.canonical_ref || item.ref,
           legacy_ref: item.legacy_ref || null,
           alt_ref: item.alt_ref || null,
           isTodayAction: isTodayAction,
@@ -1989,18 +2015,13 @@
         });
       });
 
-      // Stable ref dedup (including legacy_ref / alt_ref aliases for migrated track steps)
       const seenRefs = new Set();
       const dedupedUnified = [];
       unified.forEach((item) => {
-        const keys = [
-          item.ref || `${item.source}:${item.rawId || item.id}`,
-          item.legacy_ref,
-          item.alt_ref,
-          item.taskId != null ? `track-step:${item.taskId}` : (item.trackId != null ? `track-step:${item.rawId}` : null),
-        ].filter(Boolean);
-        if (keys.some((k) => seenRefs.has(k))) return;
-        keys.forEach((k) => seenRefs.add(k));
+        const todoId = item.stepTodoId ?? (item.source === 'custom' && item.trackId != null ? item.rawId : null);
+        const key = todoId != null ? `track-step:${todoId}` : (item.ref || `${item.source}:${item.rawId ?? item.id}`);
+        if (seenRefs.has(key)) return;
+        seenRefs.add(key);
         dedupedUnified.push(item);
       });
       unified = dedupedUnified;
@@ -2025,26 +2046,51 @@
 
       const todayStr = getTodayDateString();
 
-      let filteredItems = unified;
+      let sourceFilteredItems = unified;
       if (todoTagFilter !== null) {
-        filteredItems = unified.filter((item) => Number(item.tagId) === Number(todoTagFilter));
+        sourceFilteredItems = unified.filter((item) => Number(item.tagId) === Number(todoTagFilter));
       } else if (todoSourceFilter === 'custom') {
-        filteredItems = unified.filter((item) => item.source === 'custom' && (item.tagId === null || item.tagId === undefined || item.tagId === ''));
+        sourceFilteredItems = unified.filter((item) => item.source === 'custom' && (item.tagId === null || item.tagId === undefined || item.tagId === ''));
       } else if (todoSourceFilter !== 'all') {
-        filteredItems = unified.filter((item) => item.source === todoSourceFilter || (todoSourceFilter === 'project' && item.trackId != null));
+        sourceFilteredItems = unified.filter((item) => item.source === todoSourceFilter || (todoSourceFilter === 'project' && item.trackId != null));
+      }
+
+      renderTodoTypeFilters(sourceFilteredItems);
+
+      let filteredItems = sourceFilteredItems;
+      if (todoItemTypeFilter !== 'all') {
+        filteredItems = sourceFilteredItems.filter((item) => todoItemTypeCategory(item) === todoItemTypeFilter);
       }
 
       if (filteredItems.length === 0) {
-        const isFiltered = todoSourceFilter !== 'all' || todoTagFilter !== null;
-        const emptyTitle = todoTagFilter !== null ? '该标签暂无待办事项' : (isFiltered ? '该来源暂无待办事项' : '没有待办事项');
-        const emptyDesc = todoTagFilter !== null
-          ? '在上方直接添加新待办会自动归入此标签，或切回全部待办。'
-          : (isFiltered ? '切换筛选条件或查看全部待办。' : '写一句话就能记下新待办，连接平台后作业也会自动同步到这里。');
-        const emptyCtaHtml = isFiltered
-          ? '<button type="button" class="ui-button ui-button--secondary" onclick="setTodoSourceFilter(\'all\')">查看全部待办</button>'
-          : '<button type="button" class="ui-button ui-button--primary" onclick="focusNewTodoComposer()">添加第一条待办</button>';
+        const isFiltered = todoSourceFilter !== 'all' || todoTagFilter !== null || todoItemTypeFilter !== 'all';
+        const hasUnconfirmed = !isFiltered && (
+          typeof hasUnconfirmedOverviewSources === 'function'
+            ? hasUnconfirmedOverviewSources()
+            : workspaceTodoReadErrors.size > 0
+        );
+        const primaryIssue = hasUnconfirmed && typeof getVisibleSyncIssues === 'function'
+          ? (getVisibleSyncIssues({ includeRefreshing: true })[0] || null)
+          : null;
+        const emptyTitle = hasUnconfirmed
+          ? '暂无已确认待办，部分来源尚未更新'
+          : (todoItemTypeFilter !== 'all'
+            ? '该类型暂无待办事项'
+            : (todoTagFilter !== null ? '该标签暂无待办事项' : (isFiltered ? '该来源暂无待办事项' : '没有待办事项')));
+        const emptyDesc = hasUnconfirmed
+          ? (primaryIssue?.message || (workspaceTodoReadErrors.size > 0 ? '个人待办未同步，已保留本地数据。' : '部分来源尚未完成确认，请查看连接与同步状态。'))
+          : (todoItemTypeFilter !== 'all'
+            ? '切换类型筛选条件或查看全部待办。'
+            : (todoTagFilter !== null
+              ? '在上方直接添加新待办会自动归入此标签，或切回全部待办。'
+              : (isFiltered ? '切换筛选条件或查看全部待办。' : '写一句话就能记下新待办，连接平台后作业也会自动同步到这里。')));
+        const emptyCtaHtml = hasUnconfirmed
+          ? '<button type="button" class="ui-button ui-button--primary" id="empty-open-sync-status" onclick="openSyncStatus()">查看连接与同步</button>'
+          : (isFiltered
+            ? '<button type="button" class="ui-button ui-button--secondary" onclick="resetTodoFilters()">查看全部待办</button>'
+            : '<button type="button" class="ui-button ui-button--primary" onclick="focusNewTodoComposer()">添加第一条待办</button>');
         container.innerHTML = `
-          <div class="ui-empty empty-state">
+          <div class="ui-empty empty-state${hasUnconfirmed ? ' is-unconfirmed' : ''}">
             <span class="ui-empty__art" aria-hidden="true">
               <svg class="ui-empty-svg" width="72" height="64" viewBox="0 0 72 64" fill="none" xmlns="http://www.w3.org/2000/svg">
                 <circle cx="36" cy="32" r="27" fill="var(--color-empty-halo)" stroke="var(--color-empty-halo-ring)" stroke-width="1"/>
@@ -2075,7 +2121,7 @@
         if (!isDismissed) {
           const dueDate = todoDueDate(item);
           if (dueDate) {
-            const daysLeft = Math.round((dueDate.getTime() - new Date(todayStr + 'T00:00:00').getTime()) / 86400000);
+            const daysLeft = Math.round((dueDate.getTime() - new Date(`${todayStr}T00:00:00+08:00`).getTime()) / 86400000);
             if (daysLeft < 0) {
               urgencyClass = 'urgent is-overdue';
             } else if (daysLeft === 0) {
@@ -2092,7 +2138,7 @@
           }
         }
 
-        if (todoDeadlineState(item).overdue) urgencyClass = 'urgent is-overdue';
+        if (!isDismissed && todoDeadlineState(item).overdue) urgencyClass = 'urgent is-overdue';
         const todoActionSvg = (paths, extraClass = '') =>
           `<svg class="todo-action-icon${extraClass ? ` ${extraClass}` : ''}" viewBox="0 0 24 24" aria-hidden="true">${paths}</svg>`;
         const completeIconHtml = todoActionSvg('<path d="M5 12.5 9.5 17 19 7.5"></path>');
@@ -2105,8 +2151,8 @@
         const dismissIconHtml = todoActionSvg('<path d="M5.5 12.5 10 17 18.5 7.5"></path>', 'todo-check-icon');
         const flagTitle = manualFlag ? '取消星标' : '加星标';
         const flagClass = manualFlag ? 'btn-flag active' : 'btn-flag';
-        const dismissTitle = isDismissed ? '取消完成' : '标记完成';
-        const dismissAriaLabel = isDismissed ? '取消完成' : '完成';
+        const dismissTitle = (item.hidden || item.ignored) ? '取消忽略' : (item.done ? '取消完成' : '标记完成');
+        const dismissAriaLabel = (item.hidden || item.ignored) ? '取消忽略' : (item.done ? '取消完成' : '完成');
         // 只有逾期行保留红底与左侧强调线；今天与近三天只用截止标签的颜色区分，行底色保持正常。
         const uiListStateClass = urgencyClass.includes('is-overdue') ? ' ui-list-item--danger' : '';
         const uiListMutedClass = isDismissed ? ' ui-list-item--muted' : '';
@@ -2124,11 +2170,15 @@
 
         if (item.source === 'canvas') {
           flagBtnHtml = `<button type="button" class="todo-action-button ${flagClass}" onclick="toggleHighlight('${item.id}', ${manualFlag})" title="${flagTitle}" aria-label="${flagTitle}" aria-pressed="${manualFlag}">${flagIcon}</button>`;
-          dismissBtnHtml = `<button type="button" class="btn-dismiss" onclick="togglePlatformCompletion('canvas', '${escapeHtml(String(item.rawId))}', ${item.done})" title="${dismissTitle}" aria-label="${dismissAriaLabel}">${dismissIconHtml}</button>`;
+          dismissBtnHtml = (item.hidden || item.ignored)
+            ? `<button type="button" class="btn-dismiss" onclick="togglePlatformHide('canvas', '${escapeHtml(String(item.rawId))}', true)" title="${dismissTitle}" aria-label="${dismissAriaLabel}">${dismissIconHtml}</button>`
+            : `<button type="button" class="btn-dismiss" onclick="togglePlatformCompletion('canvas', '${escapeHtml(String(item.rawId))}', ${item.done})" title="${dismissTitle}" aria-label="${dismissAriaLabel}">${dismissIconHtml}</button>`;
           deleteBtnHtml = `<button type="button" class="btn-delete" onclick="toggleCanvasDelete('${escapeHtml(String(item.rawId))}')" title="从清单隐藏" aria-label="从清单隐藏">${trashIconHtml}</button>`;
         } else if (item.source === 'haoke') {
           flagBtnHtml = `<button type="button" class="todo-action-button ${flagClass}" onclick="togglePlatformHighlight('haoke', ${JSON.stringify(item.rawId)}, ${manualFlag})" title="${flagTitle}" aria-label="${flagTitle}" aria-pressed="${manualFlag}">${flagIcon}</button>`;
-          dismissBtnHtml = `<button type="button" class="btn-dismiss" onclick="togglePlatformCompletion('haoke', ${item.rawId}, ${item.done})" title="${dismissTitle}" aria-label="${dismissAriaLabel}">${dismissIconHtml}</button>`;
+          dismissBtnHtml = (item.hidden || item.ignored)
+            ? `<button type="button" class="btn-dismiss" onclick="togglePlatformHide('haoke', ${item.rawId}, true)" title="${dismissTitle}" aria-label="${dismissAriaLabel}">${dismissIconHtml}</button>`
+            : `<button type="button" class="btn-dismiss" onclick="togglePlatformCompletion('haoke', ${item.rawId}, ${item.done})" title="${dismissTitle}" aria-label="${dismissAriaLabel}">${dismissIconHtml}</button>`;
           deleteBtnHtml = `<button type="button" class="btn-delete" onclick="toggleHaokeDelete(${item.rawId})" title="从清单隐藏" aria-label="从清单隐藏">${trashIconHtml}</button>`;
         } else if (item.source === 'custom') {
           if (item.is_recurring) {
@@ -2144,19 +2194,27 @@
         } else if (item.source === 'zhixuemeng') {
           const zxmId = String(item.rawId);
           flagBtnHtml = `<button type="button" class="todo-action-button ${flagClass}" onclick="togglePlatformHighlight('zhixuemeng', ${JSON.stringify(zxmId)}, ${manualFlag})" title="${flagTitle}" aria-label="${flagTitle}" aria-pressed="${manualFlag}">${flagIcon}</button>`;
-          dismissBtnHtml = `<button type="button" class="btn-dismiss" onclick="togglePlatformCompletion('zhixuemeng', '${escapeHtml(zxmId)}', ${item.done})" title="${dismissTitle}" aria-label="${dismissAriaLabel}">${dismissIconHtml}</button>`;
+          dismissBtnHtml = (item.hidden || item.ignored)
+            ? `<button type="button" class="btn-dismiss" onclick="togglePlatformHide('zhixuemeng', '${escapeHtml(zxmId)}', true)" title="${dismissTitle}" aria-label="${dismissAriaLabel}">${dismissIconHtml}</button>`
+            : `<button type="button" class="btn-dismiss" onclick="togglePlatformCompletion('zhixuemeng', '${escapeHtml(zxmId)}', ${item.done})" title="${dismissTitle}" aria-label="${dismissAriaLabel}">${dismissIconHtml}</button>`;
           deleteBtnHtml = `<button type="button" class="btn-delete" onclick="toggleZhixuemengDelete('${escapeHtml(zxmId)}')" title="从清单隐藏" aria-label="从清单隐藏">${trashIconHtml}</button>`;
         } else if (item.source === 'zhihuishu') {
           flagBtnHtml = `<button type="button" class="todo-action-button ${flagClass}" onclick="togglePlatformHighlight('zhihuishu', ${JSON.stringify(item.rawId)}, ${manualFlag})" title="${flagTitle}" aria-label="${flagTitle}" aria-pressed="${manualFlag}">${flagIcon}</button>`;
-          dismissBtnHtml = `<button type="button" class="btn-dismiss" onclick="togglePlatformCompletion('zhihuishu', '${escapeHtml(String(item.rawId))}', ${item.done})" title="${dismissTitle}" aria-label="${dismissAriaLabel}">${dismissIconHtml}</button>`;
+          dismissBtnHtml = (item.hidden || item.ignored)
+            ? `<button type="button" class="btn-dismiss" onclick="togglePlatformHide('zhihuishu', '${escapeHtml(String(item.rawId))}', true)" title="${dismissTitle}" aria-label="${dismissAriaLabel}">${dismissIconHtml}</button>`
+            : `<button type="button" class="btn-dismiss" onclick="togglePlatformCompletion('zhihuishu', '${escapeHtml(String(item.rawId))}', ${item.done})" title="${dismissTitle}" aria-label="${dismissAriaLabel}">${dismissIconHtml}</button>`;
           deleteBtnHtml = `<button type="button" class="btn-delete" onclick="toggleZhihuishuDelete('${escapeHtml(String(item.rawId))}')" title="从清单隐藏" aria-label="从清单隐藏">${trashIconHtml}</button>`;
         } else if (item.source === 'ketangpai') {
           flagBtnHtml = `<button type="button" class="todo-action-button ${flagClass}" onclick="togglePlatformHighlight('ketangpai', ${JSON.stringify(item.rawId)}, ${manualFlag})" title="${flagTitle}" aria-label="${flagTitle}" aria-pressed="${manualFlag}">${flagIcon}</button>`;
-          dismissBtnHtml = `<button type="button" class="btn-dismiss" onclick="togglePlatformCompletion('ketangpai', '${escapeHtml(String(item.rawId))}', ${item.done})" title="${dismissTitle}" aria-label="${dismissAriaLabel}">${dismissIconHtml}</button>`;
+          dismissBtnHtml = (item.hidden || item.ignored)
+            ? `<button type="button" class="btn-dismiss" onclick="togglePlatformHide('ketangpai', '${escapeHtml(String(item.rawId))}', true)" title="${dismissTitle}" aria-label="${dismissAriaLabel}">${dismissIconHtml}</button>`
+            : `<button type="button" class="btn-dismiss" onclick="togglePlatformCompletion('ketangpai', '${escapeHtml(String(item.rawId))}', ${item.done})" title="${dismissTitle}" aria-label="${dismissAriaLabel}">${dismissIconHtml}</button>`;
           deleteBtnHtml = `<button type="button" class="btn-delete" onclick="toggleKetangpaiDelete('${escapeHtml(String(item.rawId))}')" title="从清单隐藏" aria-label="从清单隐藏">${trashIconHtml}</button>`;
         } else if (item.source === 'tongjioj') {
           flagBtnHtml = `<button type="button" class="todo-action-button ${flagClass}" onclick="togglePlatformHighlight('tongjioj', ${JSON.stringify(item.rawId)}, ${manualFlag})" title="${flagTitle}" aria-label="${flagTitle}" aria-pressed="${manualFlag}">${flagIcon}</button>`;
-          dismissBtnHtml = `<button type="button" class="btn-dismiss" onclick="togglePlatformCompletion('tongjioj', '${escapeHtml(String(item.rawId))}', ${item.done})" title="${dismissTitle}" aria-label="${dismissAriaLabel}">${dismissIconHtml}</button>`;
+          dismissBtnHtml = (item.hidden || item.ignored)
+            ? `<button type="button" class="btn-dismiss" onclick="togglePlatformHide('tongjioj', '${escapeHtml(String(item.rawId))}', true)" title="${dismissTitle}" aria-label="${dismissAriaLabel}">${dismissIconHtml}</button>`
+            : `<button type="button" class="btn-dismiss" onclick="togglePlatformCompletion('tongjioj', '${escapeHtml(String(item.rawId))}', ${item.done})" title="${dismissTitle}" aria-label="${dismissAriaLabel}">${dismissIconHtml}</button>`;
           deleteBtnHtml = `<button type="button" class="btn-delete" onclick="toggleTongjiojDelete('${escapeHtml(String(item.rawId))}')" title="从清单隐藏" aria-label="从清单隐藏">${trashIconHtml}</button>`;
         } else if (item.source === 'project') {
           const taskArg = item.taskId === null ? 'null' : item.taskId;
@@ -2175,7 +2233,7 @@
           : (item.source === 'custom'
             ? `<span class="ui-list-item__title item-title item-title-plain editable-title" data-id="${item.rawId}" data-field="text" tabindex="0" role="button" aria-label="编辑待办标题：${escapeHtml(item.title)}" title="点击或按回车编辑标题">${escapeHtml(item.title)}</span>`
             : (item.source === 'project'
-              ? `<button type="button" class="ui-button ui-button--text ui-list-item__title item-title action-title-button" onclick="openActionDetail('${item.taskId === null ? 'project_due:' + item.projectId : 'project:' + item.projectId + ':' + item.taskId}')">${escapeHtml(item.title)}</button>`
+              ? `<button type="button" class="ui-button ui-button--text ui-list-item__title item-title action-title-button" onclick="openActionDetail('${escapedDetailRef}')">${escapeHtml(item.title)}</button>`
               : (safeUrl ? `<a class="ui-list-item__title item-title" href="${safeUrl}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</a>` : `<span class="ui-list-item__title item-title item-title-plain">${escapeHtml(item.title)}</span>`)));
         const dueLabel = `<span class="todo-date-desktop">${escapeHtml(item.due_str || '')}</span><span class="todo-date-mobile">${escapeHtml(compactTodoDateLabel(item, todayStr))}</span>`;
         const dueHtml = (item.source === 'custom' && !item.is_recurring)
@@ -2245,8 +2303,13 @@
         if (item.is_deferred) {
           metaParts.push(item.tracking_state === 'snoozed' && item.snooze_until ? `暂缓至 ${escapeHtml(item.snooze_until)}` : '已搁置');
         }
+        const unsubmittedBadgeHtml = (item.done && item.unsubmitted_warning)
+          ? '<span class="todo-unsubmitted-warning" title="已在本地勾选完成，但平台尚未识别为已提交，请确认是否漏交">本地已勾 · 平台未交</span>'
+          : '';
         const metaText = metaParts.join(' · ');
-        const metaHtml = (tagHtml || metaText) ? `<div class="biz-todo__meta">${tagHtml}${metaText ? `<span class="biz-todo__meta-text">${metaText}</span>` : ''}</div>` : '';
+        const metaHtml = (tagHtml || unsubmittedBadgeHtml || metaText)
+          ? `<div class="biz-todo__meta">${tagHtml}${unsubmittedBadgeHtml}${metaText ? `<span class="biz-todo__meta-text">${metaText}</span>` : ''}</div>`
+          : '';
 
         const flipKey = escapeHtml(item.ref || `${item.source}:${item.rawId}`);
         const rowFlipAttr = supportsSubtasks ? '' : ` data-flip-key="${flipKey}"`;
@@ -2293,7 +2356,7 @@
       container.innerHTML = buildTodoGroups(filteredItems).map((group) => {
         const isCollapsed = collapsedTodoGroups.has(group.key);
         return `
-        <section class="todo-group ${group.key === 'overdue' ? 'is-overdue' : ''} ${group.key === 'completed' ? 'is-completed' : ''} ${isCollapsed ? 'is-collapsed' : ''}" data-group-key="${group.key}">
+        <section class="todo-group ${group.key === 'overdue' ? 'is-overdue' : ''} ${group.key === 'completed' ? 'is-completed' : ''} ${group.key === 'ignored' ? 'is-ignored' : ''} ${isCollapsed ? 'is-collapsed' : ''}" data-group-key="${group.key}">
           <div class="todo-group-heading" onclick="toggleTodoGroup('${group.key}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();toggleTodoGroup('${group.key}');}" role="button" tabindex="0" aria-expanded="${!isCollapsed}" title="${isCollapsed ? '点击展开' : '点击折叠'}">
             <div class="todo-group-heading-left">
               <span class="todo-group-chevron-wrap" aria-hidden="true">
@@ -2355,6 +2418,33 @@
 
     }
 
+    let lastStatsPendingCount = 0;
+    let lastStatsCompletedCount = 0;
+    let lastStatsTodayCount = 0;
+
+    function refreshOverviewPendingStatusHint() {
+      const pendingDiffEl = document.getElementById('stat-pending-diff');
+      if (!pendingDiffEl) return;
+      if (lastStatsPendingCount > 0) {
+        pendingDiffEl.textContent = `今日 ${lastStatsTodayCount} 项 · 已完成 ${lastStatsCompletedCount} 项`;
+        pendingDiffEl.classList.remove('is-unconfirmed', 'warn');
+        pendingDiffEl.removeAttribute('title');
+        return;
+      }
+      const hasUnconfirmed = typeof hasUnconfirmedOverviewSources === 'function'
+        ? hasUnconfirmedOverviewSources()
+        : (workspaceTodoReadErrors.size > 0);
+      const hintText = hasUnconfirmed
+        ? '暂无已确认待办，部分来源尚未更新'
+        : (lastStatsCompletedCount > 0 ? `全部清零 · 已完成 ${lastStatsCompletedCount} 项` : '全部清零');
+      pendingDiffEl.textContent = hintText;
+      pendingDiffEl.classList.toggle('is-unconfirmed', hasUnconfirmed);
+      pendingDiffEl.classList.toggle('warn', hasUnconfirmed);
+      if (hasUnconfirmed) pendingDiffEl.setAttribute('title', hintText);
+      else pendingDiffEl.removeAttribute('title');
+    }
+    window.refreshOverviewPendingStatusHint = refreshOverviewPendingStatusHint;
+
     function updateStatsBar(unified) {
       const activeItems = unified.filter(item => !item.done && !item.hidden && !item.is_deferred);
       const pending = activeItems.length;
@@ -2372,29 +2462,24 @@
           overdue++;
           due72h++;
         } else {
-          if (item.due_ts) {
-            const dueTime = new Date(item.due_ts).getTime();
-            const hoursLeft = (dueTime - now) / 3600000;
-            if (hoursLeft <= 72) due72h++;
-          }
+          if (deadline.effectiveMs !== null && deadline.effectiveMs - now <= 72 * 3600000) due72h++;
           if (deadline.day === todayStr || item.manualHighlighted) {
             todayCount++;
           }
         }
       });
 
+      lastStatsPendingCount = pending;
+      lastStatsCompletedCount = completedCount;
+      lastStatsTodayCount = todayCount;
+
       // Update Top KPI Cards
       const pendingCountEl = document.getElementById('stat-pending-count');
-      const pendingDiffEl = document.getElementById('stat-pending-diff');
       const dueCountEl = document.getElementById('stat-due-count');
       const dueOverdueEl = document.getElementById('stat-due-overdue');
 
       setAnimatedKpiNumber(pendingCountEl, pending);
-      if (pendingDiffEl) {
-        pendingDiffEl.textContent = pending > 0
-          ? `今日 ${todayCount} 项 · 已完成 ${completedCount} 项`
-          : (completedCount > 0 ? `全部清零 · 已完成 ${completedCount} 项` : '全部清零');
-      }
+      refreshOverviewPendingStatusHint();
       setAnimatedKpiNumber(dueCountEl, due72h);
       if (dueOverdueEl) {
         dueOverdueEl.textContent = overdue > 0 ? `含 ${overdue} 项已逾期` : '无逾期事项';
@@ -2491,7 +2576,7 @@
         const deleted = new Set(cfg.getDeleted ? cfg.getDeleted() : []);
         const hidden = new Set(cfg.getHidden ? cfg.getHidden() : []);
         const items = cfg.getItems ? cfg.getItems() : [];
-        return sum + items.filter((t) => !deleted.has(t.id) && (Boolean(t.done) || hidden.has(t.id))).length;
+        return sum + items.filter((t) => !deleted.has(t.id) && !hidden.has(t.id) && Boolean(t.done)).length;
       }, 0);
       const archiveCount = recurringCount + trackCount + platformCount;
       const totalCount = plainCustomCount + archiveCount;
@@ -2524,13 +2609,24 @@
     }
     window.clearCompletedTodos = clearCompletedTodos;
 
+    function applyPlatformCompletion(action) {
+      const source = action?.source;
+      if (!source || platformRequests[source] > 0 || platformSyncs[source]?.refreshing) return false;
+      const item = PLATFORM_COLLECTIONS[source]?.getItems().find(entry => String(entry.id) === String(action.id));
+      if (!item) return false;
+      for (const key of ['done', 'remote_status', 'local_completion', 'unsubmitted_warning', 'is_deferred']) {
+        item[key] = action[key];
+      }
+      flipTodoList(() => renderUnifiedListNow());
+      return true;
+    }
+
     async function togglePlatformCompletion(platform, id, done) {
       const lockKey = `${platform}:${id}`;
       const cfg = PLATFORM_COLLECTIONS[platform];
       const getItem = () => (cfg?.getItems() || []).find((entry) => String(entry.id) === String(id));
       const item = getItem();
       const targetDone = !done;
-      const wasOverdue = item ? todoDeadlineState(item).overdue : false;
       const shortTitle = shortTodoToastTitle(item?.title || '该待办');
 
       todoDesiredToggleState.set(lockKey, targetDone);
@@ -2539,7 +2635,7 @@
 
       if (todoInFlightKeys.has(lockKey)) return;
       todoInFlightKeys.add(lockKey);
-      const initialDone = Boolean(item?.done === targetDone ? done : item?.done);
+      let committedDone = done;
 
       try {
         while (todoDesiredToggleState.has(lockKey)) {
@@ -2547,11 +2643,13 @@
           const response = await fetch(`/api/${platform}/state`, {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({action: sendDone ? 'complete' : 'uncomplete', id}),
+            body: JSON.stringify({action: sendDone ? 'complete' : 'uncomplete', id, return_item: true}),
           });
-          if (!response.ok) throw new Error('state update failed');
+          const result = await response.json();
+          if (!response.ok || !result.ok) throw new Error('state update failed');
+          committedDone = result.item?.done ?? sendDone;
           if (todoDesiredToggleState.get(lockKey) !== sendDone) continue;
-          if (sendDone && cfg?.refresh) await cfg.refresh();
+          if (!applyPlatformCompletion(result.item) && cfg?.refresh) await cfg.refresh();
           if (todoDesiredToggleState.get(lockKey) === sendDone) {
             if (sendDone) {
               showUiToast(`已完成「${shortTitle}」`, {
@@ -2562,7 +2660,6 @@
             } else {
               showUiToast(`已恢复「${shortTitle}」`, { tone: 'info' });
             }
-            if (typeof loadTodaySchedule === 'function') loadTodaySchedule();
             break;
           }
           const latest = getItem();
@@ -2573,7 +2670,7 @@
         }
       } catch (error) {
         const latest = getItem();
-        if (latest) latest.done = initialDone;
+        if (latest) latest.done = committedDone;
         flipTodoList(() => renderUnifiedListNow());
         showUiToast('状态更新失败，已恢复原状', { tone: 'danger' });
       } finally {
@@ -2699,41 +2796,50 @@
       await togglePlatformHighlight('canvas', rawId, current);
     }
 
-    async function toggleHide(itemId, current) {
-      const rawId = String(itemId).startsWith('c') ? String(itemId).substring(1) : itemId;
-      const lockKey = `canvas:hide:${rawId}`;
+    async function togglePlatformHide(platform, rawId, current) {
+      const cfg = PLATFORM_COLLECTIONS[platform];
+      if (!cfg) return;
+      const lockKey = `${platform}:hide:${rawId}`;
       if (todoInFlightKeys.has(lockKey)) return;
       todoInFlightKeys.add(lockKey);
 
-      const item = canvasItems.find((entry) => String(entry.id) === String(rawId));
+      const item = (cfg.getItems() || []).find((entry) => String(entry.id) === String(rawId));
       const shortTitle = shortTodoToastTitle(item?.title || '该事项');
-      const prevHidden = [...hiddenIds];
-      hiddenIds = current
+      const prevHidden = [...(cfg.getHidden() || [])];
+      const nextHidden = current
         ? prevHidden.filter((id) => String(id) !== String(rawId))
         : (prevHidden.some((id) => String(id) === String(rawId)) ? prevHidden : [...prevHidden, rawId]);
+      cfg.setHidden(nextHidden);
       flipTodoList(() => renderUnifiedListNow());
 
       try {
-        const resp = await fetch('/api/canvas/state', {
+        const resp = await fetch(`/api/${platform}/state`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ action: current ? 'unhide' : 'hide', id: rawId }),
         });
         if (!resp.ok) throw new Error('hide update failed');
         if (!current) {
-          showUiToast(`已隐藏「${shortTitle}」`, {
+          showUiToast(`已忽略「${shortTitle}」`, {
             tone: 'neutral',
             actionLabel: '撤销',
-            onAction: () => toggleHide(itemId, true),
+            onAction: () => togglePlatformHide(platform, rawId, true),
           });
+        } else {
+          showUiToast(`已恢复「${shortTitle}」`, { tone: 'info' });
         }
       } catch (error) {
-        hiddenIds = prevHidden;
+        cfg.setHidden(prevHidden);
         flipTodoList(() => renderUnifiedListNow());
-        showUiToast('隐藏操作失败，已恢复原状', { tone: 'danger' });
+        showUiToast('忽略状态更新失败，已恢复原状', { tone: 'danger' });
       } finally {
         todoInFlightKeys.delete(lockKey);
       }
+    }
+
+    async function toggleHide(itemId, current) {
+      const rawId = String(itemId).startsWith('c') ? String(itemId).substring(1) : itemId;
+      await togglePlatformHide('canvas', rawId, current);
     }
 
     async function toggleOverviewProjectFlag(projectId, taskId, kind, current) {
@@ -2743,13 +2849,13 @@
 
       const matched = projectItems.filter((it) =>
         Number(it.project_id) === Number(projectId) &&
-        (kind === 'project_due' ? it.kind === 'project_due' : Number(it.task_id) === Number(taskId))
+        (kind === 'project_due' ? it.kind === 'project_due' : Number(it.todo_id ?? it.task_id) === Number(taskId))
       );
       const prevFlagged = matched.map((it) => Boolean(it.flagged));
       matched.forEach((it) => { it.flagged = !current; });
       flipTodoList(() => renderUnifiedListNow());
 
-      const url = kind === 'project_due' ? `/api/projects/${projectId}` : `/api/projects/${projectId}/tasks/${taskId}`;
+      const url = kind === 'project_due' ? `/api/projects/${projectId}` : projectTodoStepUrl(projectId, taskId);
       const payload = kind === 'project_due' ? { due_highlighted: !current } : { highlighted: !current };
       try {
         const resp = await fetch(url, {
@@ -2779,13 +2885,14 @@
       todoInFlightKeys.add(lockKey);
 
       const prevItems = [...projectItems];
-      const target = projectItems.find((it) => Number(it.project_id) === Number(projectId) && Number(it.task_id) === Number(taskId));
+      const target = projectItems.find((it) => Number(it.project_id) === Number(projectId) && Number(it.todo_id ?? it.task_id) === Number(taskId));
       const shortTitle = shortTodoToastTitle(target?.title || '项目步骤');
-      projectItems = projectItems.filter((it) => !(Number(it.project_id) === Number(projectId) && Number(it.task_id) === Number(taskId)));
+      const url = projectTodoStepUrl(projectId, taskId);
+      projectItems = projectItems.filter((it) => it !== target);
       flipTodoList(() => renderUnifiedListNow());
 
       try {
-        const resp = await fetch(`/api/projects/${projectId}/tasks/${taskId}`, {
+        const resp = await fetch(url, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ done: true }),
@@ -2799,7 +2906,7 @@
           actionLabel: '撤销',
           onAction: async () => {
             try {
-              const undoResp = await fetch(`/api/projects/${projectId}/tasks/${taskId}`, {
+              const undoResp = await fetch(url, {
                 method: 'PUT',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ done: false }),
@@ -3895,6 +4002,10 @@
   byId('todo-source-filters')?.addEventListener('click', (event) => {
     const button = event.target.closest('[data-todo-source]');
     if (button) setTodoSourceFilter(button.dataset.todoSource, { allowToggleOff: true });
+  });
+  byId('todo-type-filters')?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-todo-item-type]');
+    if (button) setTodoItemTypeFilter(button.dataset.todoItemType, { allowToggleOff: true });
   });
   byId('btn-add-tag')?.addEventListener('click', (event) => {
     event.stopPropagation();

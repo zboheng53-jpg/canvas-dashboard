@@ -77,6 +77,17 @@ function renderLocalClockFallback(nowDate) {
   }
 }
 
+function applyClockPayload(data) {
+  const parsedIso = Date.parse(data?.iso || '');
+  if (!Number.isFinite(parsedIso)) return false;
+  serverTime = parsedIso;
+  clockStart = Date.now();
+  clockFailures = 0;
+  nextClockRetryAt = 0;
+  updateClock(data);
+  return true;
+}
+
 async function initClock() {
   if (clockInFlight) return;
   clockInFlight = true;
@@ -86,15 +97,9 @@ async function initClock() {
       throw new Error(`HTTP ${resp.status}`);
     }
     const data = await resp.json();
-    const parsedIso = Date.parse(data?.iso || '');
-    if (!Number.isFinite(parsedIso)) {
+    if (!applyClockPayload(data)) {
       throw new Error('Invalid clock payload');
     }
-    serverTime = parsedIso;
-    clockStart = Date.now();
-    clockFailures = 0;
-    nextClockRetryAt = 0;
-    updateClock(data);
   } catch (_) {
     clockFailures += 1;
     const backoffMs = Math.min(60000, 5000 * Math.pow(2, clockFailures - 1));
@@ -124,7 +129,7 @@ function tickClock() {
     const now = new Date();
     renderLocalClockFallback(now);
     updateGreeting(now);
-    if (!clockInFlight && Date.now() >= nextClockRetryAt) {
+    if (!clockInFlight && !window.__bootstrapInFlight && Date.now() >= nextClockRetryAt) {
       initClock();
     }
     return;
@@ -217,13 +222,37 @@ function markWeatherUnavailable(descEl, detailEl) {
   weatherPollTimer = setTimeout(fetchWeather, WEATHER_RETRY_DELAY_MS);
 }
 
+function applyWeatherPayload(data) {
+  clearTimeout(weatherPollTimer);
+  const tempEl = document.getElementById('weather-temp');
+  const descEl = document.getElementById('weather-desc');
+  const detailEl = document.getElementById('weather-detail');
+  const emojiEl = document.getElementById('weather-emoji');
+
+  if (data?.pending) {
+    weatherPollTimer = setTimeout(fetchWeather, 2000);
+  }
+  if (data?.ok) {
+    if (emojiEl) {
+      window.DashboardWeatherIcons?.renderWeather(emojiEl, data.weather_desc, data.weather_emoji);
+    }
+    if (tempEl) tempEl.textContent = `${data.temperature}\u00b0C`;
+    if (descEl) {
+      clearContextRetry(descEl);
+      descEl.textContent = data.weather_desc;
+    }
+    if (detailEl) detailEl.textContent = `\u6e7f\u5ea6 ${data.humidity}%`;
+  } else if (!data?.pending) {
+    markWeatherUnavailable(descEl, detailEl);
+  }
+}
+
 async function fetchWeather() {
   clearTimeout(weatherPollTimer);
   const requestId = ++weatherRequestId;
   const tempEl = document.getElementById('weather-temp');
   const descEl = document.getElementById('weather-desc');
   const detailEl = document.getElementById('weather-detail');
-  const emojiEl = document.getElementById('weather-emoji');
   const weatherHost = tempEl?.closest('.opt1-col') || tempEl?.parentElement;
 
   weatherHost?.classList.add('is-weather-loading');
@@ -232,23 +261,7 @@ async function fetchWeather() {
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
     if (requestId !== weatherRequestId) return;
-
-    if (data.pending) {
-      weatherPollTimer = setTimeout(fetchWeather, 2000);
-    }
-    if (data.ok) {
-      if (emojiEl) {
-        window.DashboardWeatherIcons?.renderWeather(emojiEl, data.weather_desc, data.weather_emoji);
-      }
-      if (tempEl) tempEl.textContent = `${data.temperature}\u00b0C`;
-      if (descEl) {
-        clearContextRetry(descEl);
-        descEl.textContent = data.weather_desc;
-      }
-      if (detailEl) detailEl.textContent = `\u6e7f\u5ea6 ${data.humidity}%`;
-    } else if (!data.pending) {
-      markWeatherUnavailable(descEl, detailEl);
-    }
+    applyWeatherPayload(data);
   } catch (e) {
     if (requestId !== weatherRequestId) return;
     console.error('Weather fetch failed:', e);
@@ -260,6 +273,25 @@ async function fetchWeather() {
   }
 }
 
+function applyTermPayload(data) {
+  const weekBadge = document.getElementById('term-week-badge');
+  const termEl = document.getElementById('term-info');
+  if (data?.ok) {
+    const holidayHint = data.is_holiday ? ` · ${data.holiday_name}` : '';
+    if (weekBadge) {
+      clearContextRetry(weekBadge);
+      weekBadge.textContent = `第 ${data.week} 周${holidayHint}`;
+    }
+    if (termEl) {
+      clearContextRetry(termEl);
+      termEl.textContent = data.term;
+    }
+  } else {
+    if (weekBadge) markContextRetry(weekBadge, 'term', '获取失败');
+    if (termEl) markContextRetry(termEl, 'term', '学期信息获取失败 · 点击重试');
+  }
+}
+
 async function fetchTerm() {
   const weekBadge = document.getElementById('term-week-badge');
   const termEl = document.getElementById('term-info');
@@ -267,20 +299,7 @@ async function fetchTerm() {
     const resp = await fetch('/api/term');
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
-    if (data.ok) {
-      const holidayHint = data.is_holiday ? ` · ${data.holiday_name}` : '';
-      if (weekBadge) {
-        clearContextRetry(weekBadge);
-        weekBadge.textContent = `第 ${data.week} 周${holidayHint}`;
-      }
-      if (termEl) {
-        clearContextRetry(termEl);
-        termEl.textContent = data.term;
-      }
-    } else {
-      if (weekBadge) markContextRetry(weekBadge, 'term', '获取失败');
-      if (termEl) markContextRetry(termEl, 'term', '学期信息获取失败 · 点击重试');
-    }
+    applyTermPayload(data);
   } catch (_) {
     if (weekBadge) markContextRetry(weekBadge, 'term', '加载失败');
     if (termEl) markContextRetry(termEl, 'term', '学期信息加载失败 · 点击重试');

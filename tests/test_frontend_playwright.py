@@ -515,6 +515,31 @@ def test_frontend_v2_sidebar_greeting_and_calendar_subscription_page(live_app, b
     expect(page.locator("#calendar-subscription-status")).to_have_text("日历订阅已撤销")
 
 
+def test_calendar_deep_link_confirms_rotation_after_lazy_status_load(live_app, browser):
+    page = browser.new_page()
+    register_dashboard_user(page, live_app, "calendarlazy")
+    pending, writes = [], []
+
+    def intercept(route):
+        if route.request.method == "GET":
+            pending.append(route)
+        else:
+            writes.append(route.request.method)
+            route.fulfill(status=500)
+
+    page.route("**/api/apple-calendar/subscription", intercept)
+    with page.expect_request("**/api/apple-calendar/subscription"):
+        page.goto(f"{live_app}/#calendar")
+    page.locator("#calendar-subscription-create").click()
+    assert len(pending) == 1 and not writes
+    pending[0].fulfill(json={"ok": True, "active": True, "created_at": "2026-07-09T00:00:00Z"})
+    dialog = page.locator("#ui-confirm-dialog")
+    expect(dialog).to_be_visible()
+    dialog.get_by_role("button", name="保留当前").click()
+    expect(dialog).to_be_hidden()
+    assert not writes
+
+
 def test_frontend_hides_calendar_view_when_feature_is_disabled(live_app, browser, monkeypatch):
     monkeypatch.setattr(dashboard_app.settings, "APPLE_CALENDAR_ENABLED", False)
     page = browser.new_page(viewport={"width": 1440, "height": 1000})
@@ -731,14 +756,28 @@ def test_frontend_schedule_uses_one_academic_week_for_all_seven_days(live_app, b
     page = context.new_page()
     register_dashboard_user(page, live_app, "scheduleweek")
 
-    week_numbers = page.evaluate(
-        """() => Array.from(
-          {length: 7},
-          (_, day) => calculateWeekNumber(new Date(2026, 5, 22 + day), '2026-03-02')
-        )"""
+    result = page.evaluate(
+        """() => ({
+          fromDates: Array.from(
+            {length: 7},
+            (_, day) => calculateWeekNumber(new Date(2026, 5, 22 + day), '2026-03-02')
+          ),
+          fromISOStrings: Array.from(
+            {length: 7},
+            (_, day) => calculateWeekNumber(`2026-06-${String(22 + day).padStart(2, '0')}`, '2026-03-04')
+          ),
+          formattedDates: Array.from(
+            {length: 7},
+            (_, day) => formatDateISO(new Date(2026, 5, 22 + day))
+          ),
+          weekDates: getWeekDates(0).map((d) => calculateWeekNumber(d, '2026-03-02')),
+        })"""
     )
 
-    assert week_numbers == [17, 17, 17, 17, 17, 17, 17]
+    assert result["fromDates"] == [17, 17, 17, 17, 17, 17, 17]
+    assert result["fromISOStrings"] == [17, 17, 17, 17, 17, 17, 17]
+    assert result["formattedDates"] == [f"2026-06-{22 + day:02d}" for day in range(7)]
+    assert len(set(result["weekDates"])) == 1
     context.close()
 
 
@@ -940,6 +979,14 @@ def test_frontend_projects_narrow_screen_has_no_horizontal_overflow(live_app, br
 
 def test_frontend_right_rail_distinguishes_loading_failures_from_empty_states(live_app, browser):
     page = browser.new_page(viewport={"width": 1440, "height": 1000})
+    page.route(
+        "**/api/bootstrap*",
+        lambda route: route.fulfill(
+            status=503,
+            content_type="application/json",
+            body='{"ok":false,"error":"unavailable"}',
+        ),
+    )
     page.route(
         "**/api/tracks/overview",
         lambda route: route.fulfill(
@@ -1865,9 +1912,19 @@ def test_frontend_recurring_todo_creation_and_homepage_single_item(live_app, bro
 
 
 def test_frontend_connections_status_badges_distinguish_connected_and_disconnected_in_light_mode(live_app, browser):
+    from storage import write_json_file
+    from user_paths import user_dir
+
     page = browser.new_page(viewport={"width": 1440, "height": 900}, reduced_motion="reduce")
-    register_dashboard_user(page, live_app, "connstatuslight")
-    page.locator('[data-dashboard-view="connections"]').click()
+    username = "connstatuslight"
+    register_dashboard_user(page, live_app, username)
+    # The shared fixture mocks the overview reader. The config endpoint checks
+    # the actual file, so exercise both missing and present cache states.
+    assert page.request.get(f"{live_app}/api/config").json()["sync"]["error_code"] == "cache_missing"
+    write_json_file(user_dir(username) / "canvas_cache.json", dashboard_app.get_canvas_cached_todos(username)["data"])
+    with page.expect_response("**/api/config") as config:
+        page.locator('[data-dashboard-view="connections"]').click()
+    assert config.value.json()["sync"]["is_confirmed"]
     expect(page.locator("#dashboard-view-connections")).to_be_visible()
 
     connected_badge = page.locator("#card-status-canvas")

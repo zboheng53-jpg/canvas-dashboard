@@ -24,9 +24,7 @@ def fake_jwt(username: str) -> str:
 
 @pytest.fixture(autouse=True)
 def clear_token_cache():
-    zhixuemeng_client._token_cache.clear()
     yield
-    zhixuemeng_client._token_cache.clear()
 
 
 def test_fetch_courses_filters_by_jwt_username_dedupes_and_sorts(monkeypatch):
@@ -162,31 +160,49 @@ def test_incomplete_course_scan_keeps_previous_trusted_snapshot(tmp_path, monkey
     token = fake_jwt("zxm_alice")
     monkeypatch.setattr(zhixuemeng_client, "user_dir", user_dir)
     monkeypatch.setattr(zhixuemeng_client, "_get_token", lambda username: token)
-    (user_dir("alice") / "zhixuemeng_cache.json").write_text(json.dumps({
-        "_ts": 1, "_user": "zxm_alice", "items": [{"id": "old", "url": "courseCode=A01"}],
+    cache_file = user_dir("alice") / "zhixuemeng_cache.json"
+    cache_file.write_text(json.dumps({
+        "_ts": 1,
+        "_user": "zxm_alice",
+        "items": [
+            {"id": "old_a01_done", "course_id": "A01", "remote_status": "submitted", "url": "courseCode=A01"},
+            {"id": "old_b02", "course_id": "B02", "remote_status": "pending", "missing_streak": 2, "url": "courseCode=B02"},
+        ],
     }), encoding="utf-8")
 
     class Response:
         def json(self):
             return {"success": True, "result": {"records": [{"courseCode": "A01"}, {"courseCode": "B02"}]}}
     monkeypatch.setattr(zhixuemeng_client.requests, "get", lambda *args, **kwargs: Response())
+
+    # 1. Partial scan: A01 confirmed empty (updates!), B02 failed (preserved without advancing missing_streak or _ts)
     monkeypatch.setattr(zhixuemeng_client, "_scan_course", lambda token, code: [] if code == "A01" else None)
 
-    result = zhixuemeng_client.fetch_assignments("alice", "A01")
+    result = zhixuemeng_client.fetch_assignments("alice")
 
     assert result["ok"] is True
-    assert result["cached"] is True
     assert result["sync_complete"] is False
-    assert result["items"][0]["id"] == "old"
+    assert result["partial"] is True
+    assert result["sync_state"] == "partial_success"
+    assert [it["id"] for it in result["items"]] == ["old_b02"]
+    saved = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert saved["_ts"] == 1
+    assert saved["sync_complete"] is False
+    assert saved["items"][0]["missing_streak"] == 2
+
+    # 2. All courses fail (0 verified): strictly falls back to previous snapshot without mutating cache
+    before_bytes = cache_file.read_bytes()
+    monkeypatch.setattr(zhixuemeng_client, "_scan_course", lambda token, code: None)
+    all_fail = zhixuemeng_client.fetch_assignments("alice", force_fetch=True)
+    assert all_fail["cached"] is True
+    assert all_fail["sync_complete"] is False
+    assert all_fail["items"][0]["id"] == "old_b02"
+    assert cache_file.read_bytes() == before_bytes
 
 
 def test_logout_removes_credentials_but_preserves_last_assignment_snapshot(tmp_path, monkeypatch):
     user_dir = _user_dir(tmp_path)
     monkeypatch.setattr(zhixuemeng_client, "user_dir", user_dir)
-    zhixuemeng_client._token_cache["alice"] = {
-        "token": "token",
-        "expires_at": datetime.now(zhixuemeng_client.CST) + timedelta(hours=1),
-    }
     config_file = user_dir("alice") / "config.json"
     config_file.write_text(
         json.dumps(
@@ -204,7 +220,6 @@ def test_logout_removes_credentials_but_preserves_last_assignment_snapshot(tmp_p
     zhixuemeng_client.logout("alice")
 
     config = json.loads(config_file.read_text(encoding="utf-8"))
-    assert "alice" not in zhixuemeng_client._token_cache
     assert "zhixuemeng_token_encrypted" not in config
     assert "zhixuemeng_selected_course" not in config
     assert config["calendar_feed_url"] == "keep-me"

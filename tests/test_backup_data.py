@@ -26,6 +26,7 @@ def test_encrypted_backup_round_trip_and_manifest(tmp_path):
     user_dir.mkdir(parents=True)
     (user_dir / "custom_todos.json").write_text('[{"id": 1, "text": "keep me"}]', encoding="utf-8")
     (user_dir / "canvas_cache.json").write_text('[{"id": 99}]', encoding="utf-8")
+    (user_dir / ".canvas_cache.json.pending").write_text('[{"id": 100}]', encoding="utf-8")
     (user_dir / "zhihuishu_chromium_profile").mkdir()
     (user_dir / "zhihuishu_chromium_profile" / "Cookies").write_bytes(b"large disposable profile")
     (user_dir / "tongji_login_profile").mkdir()
@@ -91,6 +92,7 @@ def test_encrypted_backup_round_trip_and_manifest(tmp_path):
         (restored_dir / "data" / "users" / "alice" / "custom_todos.json").read_text(encoding="utf-8")
     )[0]["text"] == "keep me"
     assert not (restored_dir / "data" / "users" / "alice" / "canvas_cache.json").exists()
+    assert not (restored_dir / "data" / "users" / "alice" / ".canvas_cache.json.pending").exists()
     assert not (restored_dir / "data" / "users" / "alice" / "zhihuishu_chromium_profile").exists()
     assert not (restored_dir / "data" / "users" / "alice" / "tongji_login_profile").exists()
     assert not (restored_dir / "data" / "users" / "alice" / "tongji_login_session.json").exists()
@@ -215,6 +217,16 @@ def test_offsite_guard_prevents_old_snapshot_account_and_credential_revival(tmp_
     assert (restored / "data" / ".encryption_key").read_bytes() == b"preserve-platform-key"
     for filename in ("agent_token.json", "apple_calendar.json"):
         assert json.loads((restored / "data" / "users" / "bob" / filename).read_text(encoding="utf-8")) == {}
+
+
+def test_backup_refuses_unrecovered_account_transaction(tmp_path):
+    from scripts import backup_data
+    source = tmp_path / "data"
+    folder = source / "users" / "alice"
+    folder.mkdir(parents=True)
+    (folder / ".tx_wal.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="pending transaction"):
+        backup_data._included_files(source)
 
 
 def test_backup_refuses_corrupt_included_json(tmp_path):

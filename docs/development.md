@@ -69,7 +69,7 @@ worktree 不会复制未提交修改；有未合入依赖时明确指定其提�
 
 `-PytestArgs` 显式覆盖自动选择；与 `-Suite` 同用取交集。PowerShell 多参数用数组：`.\scripts\test.ps1 -PytestArgs @('tests/test_projects.py', '-q')`。默认 4 worker、`--dist loadfile`，可用 `-Workers` 或 `CANVAS_TEST_WORKERS` 调整；缺 xdist 会提示并串行。`-Suite quick` 是全部非浏览器测试，默认首个失败停止，不是固定秒数的快速检查。
 
-既有本机基线约 3 分钟全量，不能外推为 CI 承诺。看本次实际时长和最慢用例；不为追求“绿色”自动重试失败测试，不为少跑测试删除有效行为断言。新测试优先复现故障、验证接口或用户行为，避免只断言脚本中出现某段文本。
+既有本机基线约 3 分钟全量，不能外推为 CI 承诺。看本次实际时长和最慢用例；不为追求“绿色”自动重试失败测试，不为少跑测试删除有效行为断言。新测试优先复现故障、验证接口或用户行为，避免只断言脚本中出现某段文本。墙钟性能预算用例标记 `perf_budget`，仅在 GitHub Actions CI 跳过（共享 runner 时序不可靠），本机仍强制执行。
 
 ### 环境与证据
 
@@ -116,15 +116,17 @@ main 受分支保护：协作者经 PR 合入，至少一次批准，触及 `dep
 
 | 功能 | 前端入口 | 后端与存储 | 优先检查 |
 | --- | --- | --- | --- |
+| 首屏聚合与核心 I/O | `bootstrap.js` | `routes/bootstrap.py`、`storage.py`、`auth.py`、`capacity_guard.py`、`runtime_metrics.py` | `test_bootstrap_api.py`、`test_phase1_core_io.py` |
+| 时间与任务状态引擎 | `features/schedule.js`、`features/todos.js` | `time_semantics.py`、`task_state.py`、`platform_state.py`、`recurring_todo_store.py` | `test_time_semantics.py`、`test_unified_task_state.py`、`test_todo_deadlines.py` |
 | 待办 | `features/todos.js`、`dashboard/_overview.html` | `routes/planning.py`、`services/workspace.py`、`platform_state.py`、`tag_store.py` | `test_custom_todo_subtasks.py`、`test_custom_tags.py`、`test_task_tracking.py`、`test_platform_state.py`、`test_frontend_playwright.py` |
 | 长期主线 | `projects.js`、`dashboard/_long_term_projects.html`、`_projects.html` | `routes/planning.py`、`services/workspace.py`、`project_store.py` | `test_projects.py`、`test_project_todos.py`、`test_project_focus_browser.py` |
 | 事项与排程 | `features/workspace.js`、`features/schedule.js` | `action_contract.py`、`workspace_agenda.py`、`schedule_store.py` | `test_action_workspace.py`、`test_schedule.py`、`test_workspace_layout.py` |
-| 账户与数据 | 设置、认证模板 | `auth.py`、`user_paths.py`、`storage.py` | `test_account_lifecycle.py`、`test_p0_safety.py`、`test_concurrent_writes.py` |
-| 平台同步 | `features/connections.js` | 各平台 client/store/worker、`platform_sync.py` | 对应平台测试、`test_session_and_platform_sync.py` |
-| Agent | `features/agent.js`、`dashboard/_agent.html` | `routes/agent_v2.py`、`agent_auth.py`、`agent_ledger.py` | `test_agent_auth.py`、`test_agent_v2.py` |
+| 账户、SQLite 与迁移 | 设置、认证模板 | `auth.py`、`user_paths.py`、`storage.py`、`db.py`、`scripts/migrate_to_sqlite.py` | `test_account_lifecycle.py`、`test_p0_safety.py`、`test_concurrent_writes.py`、`test_sqlite_migration.py` |
+| 平台同步与凭据保险库 | `features/connections.js`、`features/integrations.js` | 各平台 client/store/worker、`platforms/`、`platform_http.py`、`platform_sync.py`、`credential_vault.py`、`sync_worker.py`、`remote_operations.py` | 对应平台测试、`test_session_and_platform_sync.py`、`test_phase3_platform_adapters.py`、`test_phase3_vault_and_worker.py`、`test_phase3_ui_reauth_and_filter.py` |
+| Agent | `features/agent.js`、`dashboard/_agent.html` | `routes/agent_v2.py`、`agent_auth.py`、`agent_ledger.py` | `test_agent_auth.py`、`test_agent_v2.py`、`test_unified_task_state.py` |
 | 新手与公开展示 | `dashboard/_guide.html`、`_auth_landing_showcase.html` | `app.py`、`login_capacity.py`、`settings.py` | `test_release_onboarding.py`、`test_login_capacity.py` |
 | 样式与响应式 | `frontend/assets/css/` | `frontend/DESIGN_SYSTEM.md` | `test_control_components.py`、`test_visual_regression.py` |
-| 开发与发布 | `scripts/dev.ps1`、`scripts/test.ps1` | `scripts/check_release.py`、`scripts/check_test_env.py`、`scripts/clean_test_artifacts.py`、`scripts/recommend_tests.py`、部署 skill 脚本 | `test_development_workflow.py`、`test_scripts.py`、`test_deploy_configs.py` |
+| 开发、部署与灾备 | `scripts/dev.ps1`、`scripts/test.ps1` | `scripts/check_release.py`、`scripts/check_test_env.py`、`scripts/clean_test_artifacts.py`、`scripts/recommend_tests.py`、`scripts/backup_data.py`、`scripts/migrate_to_sqlite.py`、`deploy/`、部署 skill 脚本 | `test_development_workflow.py`、`test_scripts.py`、`test_deploy_configs.py`、`test_github_deploy.py`、`test_backup_data.py` |
 
 表内 JS 路径相对 `frontend/assets/js/`，测试路径相对 `tests/`。变更行为时同步负责该约定的当前文档；历史计划保留，不作为新任务清单。
 
@@ -138,7 +140,7 @@ main 受分支保护：协作者经 PR 合入，至少一次批准，触及 `dep
 
 Canvas、好课、智学盟、课堂派和同济 OJ 的冷缓存也立即返回 pending/refreshing，共用 `http_sync.py` 的有界执行器（`HTTP_SYNC_MAX_WORKERS=6`、`HTTP_SYNC_MAX_JOBS=96`；任务上限包括排队和运行）。按 `(username, platform, job_type)` 去重，平台内部按顺序抓取。发布缓存和错误状态前复核账户不可变身份及连接版本，断开后重连不会接收旧任务结果。浏览器隐藏时暂停缓存轮询和周期刷新，回前台按需恢复；轮询使用 `cache_only=1`，失败结束后不重新发起同步。
 
-第三方短信、验证码、登录及临时浏览器启动／读取通过同一预算提交后台操作，原接口返回 202 与 `status_url`，`GET /api/operations/<token>` 只供原账户身份读取。网页 `csrf.js` 等待任务结果，接口本身不占着 Waitress 线程等外网。队列满或同类任务已有返回带 Retry-After 的 429。天气也采用缓存优先；节假日只读本地缓存，普通页面不再通过 CDP 创建浏览器标签。旧 `POST /api/schedule/refresh` 返回 410，不接收密码或启动浏览器。
+第三方短信、验证码、登录及临时浏览器启动／读取通过 `remote_operations.py` 物理隔离的交互泳道线程池（`interactive_lane`，默认 16 线程，与 `http_sync.py` 6 线程后台刷新池解耦）提交异步操作，原接口返回 202 与 `status_url`，`GET /api/operations/<token>` 只供原账户身份读取。网页 `csrf.js` 等待任务结果，接口本身不占着 Web 请求线程等外网。队列满或同类任务已有返回带 Retry-After 的 429。生产 Gunicorn 主服务在进程内异步任务表与 IAM 会话未外部化前默认锁定单 Worker 多线程（`--workers 1 --threads 16`），防止 `/api/operations/<token>` 跨进程 404。天气也采用缓存优先；节假日只读本地缓存，普通页面不再通过 CDP 创建浏览器标签。旧 `POST /api/schedule/refresh` 返回 410，不接收密码或启动浏览器。
 
 普通请求绑定不可变账户身份，读取不持有账户独占锁；`storage.py` 的关键写入短暂获取账户锁并复核身份，锁顺序为账户锁后文件锁。删除、身份变化仍在账户锁中完成。跨模块验证包括旧后台任务遇到删除重注册不回写，以及同用户慢请求期间本地接口正常响应。
 
@@ -146,7 +148,7 @@ Canvas、好课、智学盟、课堂派和同济 OJ 的冷缓存也立即返回 
 
 完成后的待办进入已完成区并可撤销。平台作业的最小快照保存在独立状态文件，供上游列表移出后显示及撤销。尚未完成的逾期事项继续保留和标识。
 
-待办清单的分组与标色只有一套规则，与事项来自哪个平台无关：常规活跃事项固定按「已逾期 → 今天 → 近三天（明天至第三天）→ 以后 → 无日期」排列，不设「明天」「此前未完成」分段；设为 `snoozed`（且 `snooze_until` 晚于今天）或 `someday` 的事项折叠在底部「暂缓与搁置」桶，完成项折叠在「已完成」区。截止日期始终是同一枚胶囊标签（淡底色 + 圆角），只换字色与底色深浅：逾期与今天红色，3 天内（含今天之后第 1–3 天）截止黄色，其余灰蓝；行底色只区分逾期（红底）与今天（白底），近三天不铺黄底。分组与颜色共用同一个有效截止判断。
+待办清单的分组与标色只有一套规则，与事项来自哪个平台无关：常规活跃事项固定按「已逾期 → 今天 → 近三天（明天至第三天）→ 以后 → 无日期」排列，不设「明天」「此前未完成」分段；其后依次折叠展示「已完成」、「已忽略」与「暂缓与搁置」（`snoozed` 且 `snooze_until` 晚于今天，或 `someday`）。截止日期始终是同一枚胶囊标签（淡底色 + 圆角），只换字色与底色深浅：逾期与今天红色，3 天内（含今天之后第 1–3 天）截止黄色，其余灰蓝；行底色只区分逾期（红底）与今天（白底），近三天不铺黄底。分组与颜色共用同一个有效截止判断。
 
 静态资源以 `frontend/assets/css`、`js` 为源；`scripts/build_assets.py` 展开分层 CSS import 并生成内容指纹与 manifest 到忽略的 `frontend/assets/built/`。开发启动和发布安装会构建。直接运行 app 或导出预览前若修改了 CSS/JS，应先运行构建脚本并重启进程，使加载的 manifest 与源码一致。源文件结构和普通脚本依赖顺序不变。
 
@@ -154,7 +156,7 @@ Agent v2 的连接支持 `read`（仅查看）、`academic_collaborate`（学业
 
 ## 长期主线与 Agent v2 的当前交互
 
-今日总览主列保留普通事项的待办清单（按逾期、今天、近三天、以后、无日期分桶，底部折叠「暂缓与搁置」与「已完成」，支持来源芯片与自定义标签条筛选）；右侧上方是轻量化「长期主线」卡片（展示进行中主线、目标与进度、最多 2 个待办下一步、行内快速添加与「排进日程」快捷按钮，点击标题或管理入口打开轻量管理抽屉，不设独立侧栏项目页），右下是包含当日安排与「明日预告」的时间线。
+今日总览主列保留普通事项的待办清单（按逾期、今天、近三天、以后、无日期分桶，底部依次折叠「已完成」「已忽略」与「暂缓与搁置」，支持来源/自定义标签单行筛选及内容类型筛选）；右侧上方是轻量化「长期主线」卡片（展示进行中主线、目标与进度、最多 2 个待办下一步、行内快速添加与「排进日程」快捷按钮，点击标题或管理入口打开轻量管理抽屉，不设独立侧栏项目页），右下是包含当日安排与「明日预告」的时间线。
 
 `project_store.py` v4 只保存轻量主线容器与元数据，步骤实体统一存入 `custom_todos.json` 并通过 `track_id` 关联（自动从 v1–v3 迁移并保留 `projects.json.v3.bak`）。`/api/projects/todos` 以真实截止和星标判断进行中主线任务是否进入首页；统一事项保留主线内所有任务，日历订阅使用实际截止并保留稳定 UID。日程时间块继续独立于主线和待办状态。
 

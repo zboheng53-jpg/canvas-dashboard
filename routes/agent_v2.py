@@ -1,4 +1,6 @@
 """Remote Agent v2: unified MCP + self-discoverable Skill guide, conversational onboarding, and change polling."""
+import copy
+import hashlib
 import inspect
 import json
 import re
@@ -17,25 +19,25 @@ import platform_sync
 import project_store
 import recurring_todo_store
 import schedule_store
+import sync_credibility
+import tag_store
+import tx_wal
 import user_paths
+from services.academic import get_term_info
 from action_contract import (
     ActionConflictError,
     ActionValidationError,
     action_fields,
-    check_version,
-    migrate_plan,
     normalize_subtasks,
     short_title,
 )
 from platform_state import PlatformStateStore
+from platforms.base import ITEM_TYPES, normalize_item_type
 from services import workspace
-from storage import locked_json_update, read_json_file
+from storage import JsonFileCorruptionError, locked_json_update, read_json_file
+from task_state import personal_task_fields
+from time_semantics import parse_due
 from web_common import CST, _get_external_base_url, api_error, require_agent_auth
-
-try:
-    import tag_store as _tag_store
-except ImportError:
-    _tag_store = None
 
 bp = Blueprint("agent_v2", __name__)
 
@@ -75,12 +77,12 @@ PLATFORM_STALE_HOURS = {
     "zhihuishu": (12, 24),
 }
 
-TAG_COLORS = (
-    tuple(_tag_store.ALLOWED_COLORS)
-    if _tag_store and hasattr(_tag_store, "ALLOWED_COLORS")
-    else ("slate", "blue", "indigo", "emerald", "amber", "rose", "violet", "teal", "orange", "pink")
-)
+TAG_COLORS = tag_store.ALLOWED_COLORS
 VALID_TRACKING_STATES = ("active", "snoozed", "someday")
+VALID_ITEM_TYPES = tuple(
+    t for t in ("assignment", "exam", "quiz", "checkin", "material", "notice", "discussion", "other")
+    if t in ITEM_TYPES
+)
 _CLOCK_RE = re.compile(r"(?:[01]\d|2[0-3]):[0-5]\d")
 
 TEXT = {"type": "string"}
@@ -113,10 +115,11 @@ TOOLS = {
         {"cursor": TEXT, "limit": {"type": "integer", "minimum": 1, "maximum": 100}},
     ),
     "list_tasks": _tool(
-        "按课程、来源、状态或截止日期范围查询标准化任务列表（含客观时间信号、跟踪状态、标签与所属主线）。",
+        "按课程、来源、类型、状态或截止日期范围查询标准化任务列表（含客观时间信号、跟踪状态、标签与所属主线）。",
         {
             "course": TEXT,
             "source": TEXT,
+            "item_type": {"type": "string", "enum": list(VALID_ITEM_TYPES)},
             "status": {"type": "string", "enum": ["pending", "completed", "ignored", "all"]},
             "start": TEXT,
             "end": TEXT,
@@ -389,6 +392,16 @@ def _can_access_personal(prefs):
     return _can_full_write() or bool(prefs.get("include_personal"))
 
 
+def _academic_change_visible(event):
+    entity_type = event.get("entity_type")
+    if entity_type is not None:
+        return entity_type in {"platform_assignment", "timetable", "preferences"}
+    # Older events have no entity_type. Accept the known academic/setting sources.
+    return event.get("source") in {*platform_sync.PLATFORMS, "timetable"} or (
+        event.get("source") == "system" and event.get("type") == "preferences_updated"
+    )
+
+
 def _visible_tools_for_tier(tier=None):
     active_tier = tier or _current_tier()
     level = _TIER_LEVEL.get(active_tier, 0)
@@ -434,236 +447,12 @@ def _known_courses(username):
     return sorted(courses)
 
 
-# --- Safe Tag & Track integration helpers (compatible before & after backend-core merge) ---
-
-def _tags_file(username):
-    return user_paths.user_dir(username) / "custom_tags.json"
-
-
-def _normalize_tag_name(name):
-    return " ".join(unicodedata.normalize("NFKC", name or "").casefold().split())
-
-
-def _tags_list(username):
-    if _tag_store and hasattr(_tag_store, "load_tags"):
-        return list(_tag_store.load_tags(username))
-    data = read_json_file(_tags_file(username), {"next_id": 1, "tags": []})
-    tags = data.get("tags", []) if isinstance(data, dict) else []
-    return [dict(t) for t in tags if isinstance(t, dict)]
-
-
-def _tags_by_id(username):
-    return {t["id"]: t for t in _tags_list(username) if "id" in t}
-
-
-def _tag_create(username, name, color=None, *, actor="web"):
-    clean_name = str(name or "").strip()
-    if not clean_name or len(clean_name) > 24:
-        raise ValueError("标签名称须为 1–24 字")
-    if color is not None and color not in TAG_COLORS:
-        raise ValueError("无效的标签颜色")
-    if _tag_store and hasattr(_tag_store, "create_tag"):
-        return _tag_store.create_tag(username, clean_name, color=color or "indigo", actor=actor)
-    created = {}
-    now_iso = datetime.now(CST).isoformat()
-    norm = _normalize_tag_name(clean_name)
-
-    def mutate(data):
-        if not isinstance(data, dict):
-            data = {"next_id": 1, "tags": []}
-        tags = list(data.get("tags") or [])
-        if any(_normalize_tag_name(t.get("name")) == norm for t in tags):
-            raise ValueError("已存在同名标签")
-        next_id = max(int(data.get("next_id", 1)), max((int(t.get("id", 0)) for t in tags), default=0) + 1)
-        entry = {
-            "id": next_id,
-            "name": clean_name,
-            "color": color or "indigo",
-            "sort_order": len(tags),
-            "created_at": now_iso,
-            "updated_at": now_iso,
-        }
-        tags.append(entry)
-        data["next_id"] = next_id + 1
-        data["tags"] = tags
-        created.update(entry)
-        return data
-
-    locked_json_update(_tags_file(username), {"next_id": 1, "tags": []}, mutate)
-    agent_ledger.record_entity_event(username, "tag", "created", str(created["id"]), {"name": created["name"], "color": created.get("color")}, actor=actor)
-    return created
-
-
-def _tag_get_or_create(username, name, color=None, *, actor="web"):
-    clean_name = str(name or "").strip()
-    if not clean_name or len(clean_name) > 24:
-        raise ValueError("标签名称须为 1–24 字")
-    if _tag_store and hasattr(_tag_store, "get_or_create_tag"):
-        return _tag_store.get_or_create_tag(username, clean_name, color=color or "indigo", actor=actor)
-    norm = _normalize_tag_name(clean_name)
-    existing = next((t for t in _tags_list(username) if _normalize_tag_name(t.get("name")) == norm), None)
-    if existing:
-        return existing
-    return _tag_create(username, clean_name, color=color, actor=actor)
-
-
-def _tag_rename(username, tag_id, name, color=None, *, actor="web"):
-    clean_name = str(name or "").strip()
-    if not clean_name or len(clean_name) > 24:
-        raise ValueError("标签名称须为 1–24 字")
-    if color is not None and color not in TAG_COLORS:
-        raise ValueError("无效的标签颜色")
-    if _tag_store and hasattr(_tag_store, "rename_tag"):
-        fn = _tag_store.rename_tag
-        sig = inspect.signature(fn)
-        kwargs = {"actor": actor} if "actor" in sig.parameters else {}
-        if "color" in sig.parameters:
-            tag = fn(username, tag_id, clean_name, color=color, **kwargs)
-        else:
-            tag = fn(username, tag_id, clean_name, **kwargs)
-        if tag is None:
-            raise LookupError("未找到指定标签")
-        return tag
-    updated = {}
-    now_iso = datetime.now(CST).isoformat()
-    norm = _normalize_tag_name(clean_name)
-
-    def mutate(data):
-        tags = list((data or {}).get("tags") or [])
-        target = next((t for t in tags if t.get("id") == tag_id), None)
-        if target is None:
-            return data
-        if any(t.get("id") != tag_id and _normalize_tag_name(t.get("name")) == norm for t in tags):
-            raise ValueError("已存在同名标签")
-        target["name"] = clean_name
-        if color is not None:
-            target["color"] = color
-        target["updated_at"] = now_iso
-        data["tags"] = tags
-        updated.update(target)
-        return data
-
-    locked_json_update(_tags_file(username), {"next_id": 1, "tags": []}, mutate)
-    if not updated:
-        raise LookupError("未找到指定标签")
-    agent_ledger.record_entity_event(username, "tag", "updated", str(updated["id"]), {"name": updated["name"], "color": updated.get("color")}, actor=actor)
-    return updated
-
-
-def _tag_delete(username, tag_id, *, actor="web"):
-    if _tag_store and hasattr(_tag_store, "delete_tag"):
-        deleted = _tag_store.delete_tag(username, tag_id, actor=actor)
-        if not deleted:
-            raise LookupError("未找到指定标签")
-        return True
-    found = {"value": False}
-
-    def mutate(data):
-        tags = list((data or {}).get("tags") or [])
-        remaining = [t for t in tags if t.get("id") != tag_id]
-        found["value"] = len(remaining) != len(tags)
-        data["tags"] = remaining
-        return data
-
-    locked_json_update(_tags_file(username), {"next_id": 1, "tags": []}, mutate)
-    if not found["value"]:
-        raise LookupError("未找到指定标签")
-
-    def clear_todos(todos):
-        if not isinstance(todos, list):
-            return todos
-        for todo in todos:
-            if isinstance(todo, dict) and todo.get("tag_id") == tag_id:
-                todo["tag_id"] = None
-        return todos
-
-    if workspace._todos_file(username).exists():
-        locked_json_update(workspace._todos_file(username), [], clear_todos)
-    series_path = recurring_todo_store._store_file(username)
-    if series_path.exists():
-        def clear_series(store):
-            for s in (store or {}).get("series", []):
-                if s.get("tag_id") == tag_id:
-                    s["tag_id"] = None
-            return store
-        locked_json_update(series_path, recurring_todo_store._empty_store(), clear_series)
-    agent_ledger.record_entity_event(username, "tag", "deleted", str(tag_id), {}, actor=actor)
-    return True
-
-
-def _load_tracks(username):
-    if hasattr(project_store, "load_tracks"):
-        return list(project_store.load_tracks(username))
-    return list(project_store.load_projects(username))
+def _tag_get_or_create(username, name, *, actor="web"):
+    return tag_store.get_or_create_tag(username, name, color="indigo", actor=actor)
 
 
 def _tracks_by_id(username):
-    return {t["id"]: t for t in _load_tracks(username) if "id" in t}
-
-
-def _track_create(username, payload, *, actor="web"):
-    if hasattr(project_store, "create_track"):
-        return project_store.create_track(username, payload, actor=actor)
-    track = project_store.create_project(username, payload)
-    agent_ledger.record_entity_event(username, "track", "created", str(track["id"]), {"name": track.get("name"), "status": track.get("status")}, actor=actor)
-    return track
-
-
-def _track_update(username, track_id, changes, *, actor="web"):
-    if hasattr(project_store, "update_track"):
-        return project_store.update_track(username, track_id, changes, actor=actor)
-    track = project_store.update_project(username, track_id, changes)
-    if track is not None:
-        agent_ledger.record_entity_event(username, "track", "updated", str(track["id"]), {"name": track.get("name"), "status": track.get("status")}, actor=actor)
-    return track
-
-
-def _track_pause(username, track_id, *, actor="web"):
-    if hasattr(project_store, "pause_track"):
-        return project_store.pause_track(username, track_id, actor=actor)
-    track = project_store.archive_project(username, track_id)
-    if track is not None:
-        agent_ledger.record_entity_event(username, "track", "paused", str(track["id"]), {"name": track.get("name"), "status": track.get("status")}, actor=actor)
-    return track
-
-
-def _track_complete(username, track_id, *, actor="web"):
-    if hasattr(project_store, "complete_track"):
-        return project_store.complete_track(username, track_id, actor=actor)
-    track = project_store.complete_project(username, track_id)
-    if track is not None:
-        agent_ledger.record_entity_event(username, "track", "completed", str(track["id"]), {"name": track.get("name"), "status": track.get("status")}, actor=actor)
-    return track
-
-
-def _track_reopen(username, track_id, *, actor="web"):
-    if hasattr(project_store, "reopen_track"):
-        return project_store.reopen_track(username, track_id, actor=actor)
-    track = project_store.reopen_project(username, track_id)
-    if track is not None:
-        agent_ledger.record_entity_event(username, "track", "reopened", str(track["id"]), {"name": track.get("name"), "status": track.get("status")}, actor=actor)
-    return track
-
-
-def _track_reviews_fallback_path(username):
-    return user_paths.user_dir(username) / "track_reviews_fallback.json"
-
-
-def _track_review(username, track_id, *, actor="web"):
-    if hasattr(project_store, "review_track"):
-        return project_store.review_track(username, track_id, actor=actor)
-    now_iso = datetime.now(CST).isoformat()
-    track = next((t for t in _load_tracks(username) if t.get("id") == track_id and not t.get("deleted_at")), None)
-    if track is None:
-        return None
-    locked_json_update(
-        _track_reviews_fallback_path(username),
-        {},
-        lambda data: {**(data if isinstance(data, dict) else {}), str(track_id): now_iso},
-    )
-    track["last_reviewed_at"] = now_iso
-    agent_ledger.record_entity_event(username, "track", "reviewed", str(track["id"]), {"name": track.get("name"), "status": track.get("status")}, actor=actor)
-    return track
+    return {track["id"]: track for track in project_store.load_tracks(username)}
 
 
 def _days_since(iso_str, today):
@@ -678,68 +467,118 @@ def _days_since(iso_str, today):
         return None
 
 
+def _prefs_hash(doc: dict) -> str:
+    return hashlib.sha256(
+        json.dumps(doc, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _apply_agent_prefs_primary(ctx: tx_wal.TxContext):
+    prev_hash = ctx.payload["prev_hash"]
+    post_prefs = copy.deepcopy(ctx.payload["post_prefs"])
+    post_hash = ctx.payload["post_hash"]
+
+    def apply(old):
+        cur = old if isinstance(old, dict) else {}
+        cur_hash = _prefs_hash(cur)
+        if cur_hash == post_hash:
+            return cur
+        if cur_hash != prev_hash:
+            return cur
+        return copy.deepcopy(post_prefs)
+
+    locked_json_update(_preferences_path(ctx.username), {}, apply)
+    return ctx.result
+
+
+def _is_agent_prefs_applied(ctx: tx_wal.TxContext) -> bool:
+    cur = read_json_file(_preferences_path(ctx.username), {})
+    return isinstance(cur, dict) and _prefs_hash(cur) == ctx.payload["post_hash"]
+
+
+def _apply_agent_prefs_ledger(ctx: tx_wal.TxContext):
+    if not ctx.ledger_events:
+        return
+    ev = ctx.ledger_events[0]
+    kwargs = {"actor": ev.get("actor", "web")}
+    try:
+        params = inspect.signature(agent_ledger.record_preferences_updated).parameters
+        accepts_tx = "tx_id" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        accepts_tx = True
+    if accepts_tx:
+        kwargs["tx_id"] = ctx.tx_id
+        kwargs["event_id"] = ev.get("event_id")
+    ver = agent_ledger.emit_preferences_updated(
+        ctx.username,
+        ev.get("changed_fields"),
+        **kwargs,
+    )
+    if isinstance(ctx.result, dict):
+        ctx.result["preferences_version"] = ver
+
+
+tx_wal.register_handler(
+    "agent_preferences_update",
+    tx_wal.TxHandler(
+        apply_primary=_apply_agent_prefs_primary,
+        is_primary_applied=_is_agent_prefs_applied,
+        apply_ledger=_apply_agent_prefs_ledger,
+    ),
+)
+
+
+def _update_agent_preferences_tx(username: str, transform_fn, changed_fields, *, actor: str = "web") -> dict:
+    fields = sorted(str(f) for f in (changed_fields or ()))
+
+    def plan():
+        old = read_json_file(_preferences_path(username), {})
+        if not isinstance(old, dict):
+            old = {}
+        post_prefs = transform_fn(dict(old))
+        merged = {**DEFAULTS, **{k: v for k, v in post_prefs.items() if k in DEFAULTS}}
+        return tx_wal.TxPlan(
+            payload={
+                "prev_hash": _prefs_hash(old),
+                "post_prefs": post_prefs,
+                "post_hash": _prefs_hash(post_prefs),
+            },
+            ledger_events=[{
+                "kind": "preferences",
+                "changed_fields": fields,
+                "actor": actor,
+            }] if fields else [],
+            recovery_info={
+                "primary_file": "agent_preferences.json",
+                "secondary_files": [],
+                "ledger_required": bool(fields),
+            },
+            result={"preferences": merged, "preferences_version": None},
+        )
+
+    return tx_wal.execute_tx(username, "agent_preferences_update", plan_fn=plan)
+
+
 def _active_tracks_summary(username, prefs, today):
     if not _can_access_personal(prefs):
         return []
-    raw_track_meta = {}
-    fallback_reviews = {}
-    if not hasattr(project_store, "load_tracks"):
-        raw_state = read_json_file(project_store._file(username), {})
-        for raw_p in (raw_state.get("projects") or []) if isinstance(raw_state, dict) else []:
-            if isinstance(raw_p, dict) and "id" in raw_p:
-                raw_track_meta[raw_p["id"]] = raw_p
-        fallback_reviews = read_json_file(_track_reviews_fallback_path(username), {}) or {}
-    tracks = [t for t in _load_tracks(username) if t.get("status") == "active" and not t.get("deleted_at")]
-    custom_todos = workspace._load_todos(username)
+    state = project_store.load_state(username)
+    raw_by_id = {track["id"]: track for track in state["projects"]}
+    tracks = project_store.load_tracks(username, state=state)
     summary = []
     for track in tracks:
+        if track["status"] != "active":
+            continue
         tid = track["id"]
-        raw_meta = raw_track_meta.get(tid, {})
-        steps = [t for t in custom_todos if t.get("track_id") == tid]
-        # Pre-merge compatibility: include embedded legacy project tasks if present
-        if not steps and track.get("tasks"):
-            steps = [
-                {
-                    "id": f"legacy:{tid}:{st['id']}",
-                    "ref": f"project:{tid}:{st['id']}",
-                    "text": st.get("name", ""),
-                    "done": bool(st.get("done")),
-                    "due_date": st.get("due_date"),
-                    "highlighted": bool(st.get("highlighted")),
-                    "track_order": st.get("sort_order", 0),
-                    "completed_at": st.get("completed_at"),
-                    "updated_at": st.get("updated_at"),
-                    "tracking_state": "active",
-                    "snooze_until": None,
-                    "last_reviewed_at": None,
-                }
-                for st in track.get("tasks", [])
-                if not st.get("deleted_at")
-            ]
-        completed_steps = [s for s in steps if s.get("done")]
-        pending_steps = [s for s in steps if not s.get("done")]
-        completed_count = len(completed_steps) if steps else int(track.get("completed_count", 0))
-        pending_count = len(pending_steps) if steps else int(track.get("pending_count", 0))
-
-        last_progress_at = track.get("last_progress_at") or raw_meta.get("last_progress_at")
-        if not last_progress_at and completed_steps:
-            progress_candidates = [
-                s.get("completed_at") or s.get("updated_at")
-                for s in completed_steps
-                if s.get("completed_at") or s.get("updated_at")
-            ]
-            if progress_candidates:
-                last_progress_at = max(progress_candidates)
-
+        steps = track["tasks"]
+        last_progress_at = project_store.derive_track_last_progress_at(raw_by_id[tid], steps)
         progress_ref = last_progress_at or track.get("created_at")
-        last_reviewed_at = track.get("last_reviewed_at") or raw_meta.get("last_reviewed_at") or fallback_reviews.get(str(tid))
+        last_reviewed_at = track.get("last_reviewed_at")
 
-        def _is_step_deferred(step):
-            ts = step.get("tracking_state") or "active"
-            su = step.get("snooze_until")
-            return ts == "someday" or (ts == "snoozed" and bool(su) and su > today.isoformat())
-
-        active_pending = [s for s in pending_steps if not _is_step_deferred(s)]
+        active_pending = [
+            step for step in steps
+            if not step["done"] and not personal_task_fields(step, today_iso=today.isoformat())["is_deferred"]
+        ]
         active_pending.sort(key=lambda s: (
             not bool(s.get("highlighted")),
             s.get("due_date") is None,
@@ -749,9 +588,8 @@ def _active_tracks_summary(username, prefs, today):
         ))
         next_tasks = []
         for s in active_pending[:2]:
-            ref = s.get("ref") or (workspace._custom_action_ref(s) if isinstance(s.get("id"), int) else str(s.get("id")))
             next_tasks.append({
-                "id": ref,
+                "id": s["canonical_ref"],
                 "title": s.get("text") or s.get("title") or "",
                 "due_at": s.get("due_date"),
                 "highlighted": bool(s.get("highlighted")),
@@ -764,8 +602,8 @@ def _active_tracks_summary(username, prefs, today):
             "name": track.get("name", ""),
             "objective": track.get("objective", ""),
             "due_date": track.get("due_date"),
-            "completed_count": completed_count,
-            "pending_count": pending_count,
+            "completed_count": track["completed_count"],
+            "pending_count": track["pending_count"],
             "last_progress_at": last_progress_at,
             "days_since_progress": _days_since(progress_ref, today),
             "last_reviewed_at": last_reviewed_at,
@@ -842,7 +680,7 @@ def _build_instructions(prefs, tier="read", courses=None):
     lines = [
         "1. 职责边界：本连接提供确定性的学校课表、6 平台作业事实、个人待办/日程/长期主线与变动小账本。",
         "2. 准实时轮询：首次调用 get_overview 建立基线并保存 cursor；后续定时巡检只调 list_changes(cursor=...)。当 has_changes=false 时保持完全静默；遇到 resync_required=true 时重调 get_overview。",
-        "3. 掉线与陈旧告警：只要 degraded_sources 非空或收到 platform_offline，必须明确提醒用户对应平台掉线/过期，绝不可误报“无作业”。",
+        "3. 掉线、部分未确认与陈旧告警：只要 sync_credibility.has_unconfirmed 为 true、degraded_sources/unconfirmed_sources 非空或收到 platform_offline，必须明确提醒用户对应平台异常/部分课程未确认/数据较旧；若同时活跃待办为 0，必须表述为“暂无已确认待办，部分来源尚未更新”，绝不可误报“无作业”或“全部清零”。",
         _tier_instruction_line(tier, prefs),
         _onboarding_block(prefs, courses or []),
     ]
@@ -955,13 +793,10 @@ def _parse_due_date_input(value):
         return None
     if len(cleaned) == 10:
         return _parse_iso_date_str(cleaned, "截止日期")
-    try:
-        dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
-    except ValueError:
-        raise ValueError("截止日期须使用 YYYY-MM-DD 或 ISO8601 格式") from None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=CST)
-    return dt.astimezone(CST).date().isoformat()
+    spec = parse_due(cleaned)
+    if spec.original_dt is None:
+        raise ValueError("截止日期须使用 YYYY-MM-DD 或 ISO8601 格式")
+    return spec.original_dt.date().isoformat()
 
 
 def _preferences_patch(data, *, allowed_keys=None):
@@ -1011,47 +846,13 @@ def _priority(prefs, course):
     return "high" if raw == "high" else "normal"
 
 
-def _platform_health(username):
-    now = datetime.now(CST)
-    raw = platform_sync.load(username)["platforms"]
-    states = {}
-    degraded = []
-    for source, status in raw.items():
-        aging_h, stale_h = PLATFORM_STALE_HOURS.get(source, (2, 6))
-        conn = status["connection_state"]
-        data_state = status["data_state"]
-        freshness = data_state
-        last = status["last_success_at"]
-        if conn == "connected" and last:
-            try:
-                observed = datetime.fromisoformat(last)
-                if observed.tzinfo is None:
-                    observed = observed.replace(tzinfo=CST)
-                age = now - observed.astimezone(CST)
-                if age > timedelta(hours=stale_h):
-                    freshness = "stale"
-                    data_state = "stale"
-                elif age > timedelta(hours=aging_h):
-                    freshness = "aging"
-                else:
-                    freshness = "fresh"
-            except (ValueError, TypeError):
-                pass
-        if conn in {"needs_reauth", "disconnected"} or status["consecutive_failures"] >= 2 or freshness == "stale":
-            if conn != "unconfigured":
-                degraded.append(source)
-        states[source] = {
-            "connection_state": conn,
-            "data_state": data_state,
-            "freshness": freshness,
-            "last_success_at": last,
-            "last_attempt_at": status.get("last_attempt_at"),
-            "consecutive_failures": status["consecutive_failures"],
-            "error_code": status["error_code"],
-            "error_message": status.get("error_message"),
-            "reauth_required": conn == "needs_reauth",
-        }
-    return states, degraded
+def _platform_credibility(username, *, now=None):
+    return sync_credibility.evaluate_user(username, now=now)
+
+
+def _platform_health(username, *, now=None):
+    evaluation = _platform_credibility(username, now=now)
+    return evaluation["platforms"], evaluation["degraded_sources"]
 
 
 def _platform_store_for(source):
@@ -1062,40 +863,23 @@ def _platform_store_for(source):
     )
 
 
-def _platform_tracking_maps(username):
-    maps = {}
-    for source in platform_sync.PLATFORMS:
-        state_path = user_paths.user_dir(username) / f"{source}_state.json"
-        if not state_path.exists():
-            maps[source] = {}
-            continue
-        maps[source] = _platform_store_for(source).load(username).get("tracking") or {}
-    return maps
+def _platform_tasks(username, *, today_iso=None):
+    return workspace.platform_todos(username, include_ignored=True, today_iso=today_iso)
 
 
-def _platform_tasks(username):
-    return [task for task in workspace._aggregate_agent_todos(
-        username, status="all", _include_focus=False, include_ignored=True
-    ) if task["source"] in platform_sync.PLATFORMS]
-
-
-def _public_task(task, prefs, username=None, *, now=None, today=None, platform_tracking=None, tags_map=None, tracks_map=None):
+def _public_task(task, prefs, username=None, *, now=None, today=None, tags_map=None, tracks_map=None, read_subtasks=None):
     now = now or datetime.now(CST)
     today = today or now.date()
     source = task["source"]
-    identifier = task.get("ref") if source not in platform_sync.PLATFORMS else agent_ledger.assignment_id(source, task["id"])
-    status_str = "ignored" if task.get("ignored") or task.get("skipped") else "completed" if task["done"] else "pending"
+    is_platform = source in platform_sync.PLATFORMS
+    identifier = task.get("ref") if not is_platform else agent_ledger.assignment_id(source, task["id"])
+    fields = task if is_platform else personal_task_fields(task, today_iso=today.isoformat())
+    status_str = fields["task_status"]
     due_at = task.get("due_date")
-
-    tracking_state = task.get("tracking_state") or "active"
-    snooze_until = task.get("snooze_until")
+    deadline = fields["deadline"]
+    remote_status = task.get("remote_status", "unknown")
+    unsubmitted_warning = bool(task.get("unsubmitted_warning"))
     last_reviewed_at = task.get("last_reviewed_at")
-    if source in platform_sync.PLATFORMS and platform_tracking is not None:
-        t_entry = (platform_tracking.get(source) or {}).get(str(task["id"]))
-        if isinstance(t_entry, dict):
-            tracking_state = t_entry.get("tracking_state") or "active"
-            snooze_until = t_entry.get("snooze_until")
-            last_reviewed_at = t_entry.get("last_reviewed_at")
 
     tag_id = task.get("tag_id")
     tag_name = task.get("tag_name")
@@ -1112,22 +896,25 @@ def _public_task(task, prefs, username=None, *, now=None, today=None, platform_t
             track_name = track_obj.get("name")
 
     days_overdue = None
-    if status_str == "pending" and due_at:
-        due_dt = workspace._parse_calendar_due(due_at)
-        if due_dt is not None and due_dt < now:
-            days_overdue = max(0, (today - due_dt.date()).days)
+    if status_str == "pending" and deadline and now > datetime.fromisoformat(deadline["effective_at"]):
+        days_overdue = max(0, (today - date.fromisoformat(deadline["day"])).days)
 
     created_at = task.get("created_at") or task.get("series_created_at")
     updated_at = task.get("updated_at") or created_at
 
     row = {
         "id": identifier,
+        "canonical_ref": task.get("canonical_ref") or identifier,
         "source": source,
+        "item_type": normalize_item_type(task.get("item_type")),
         "title": task["title"],
         "course": task.get("course"),
         "due_at": due_at,
+        "deadline": deadline,
         "url": task.get("url"),
         "status": status_str,
+        "remote_status": remote_status,
+        "unsubmitted_warning": unsubmitted_warning,
         "priority": _priority(prefs, task.get("course")),
         "note": task.get("note", ""),
         "created_at": created_at,
@@ -1135,15 +922,18 @@ def _public_task(task, prefs, username=None, *, now=None, today=None, platform_t
         "last_reviewed_at": last_reviewed_at,
         "days_since_review": _days_since(last_reviewed_at, today),
         "days_overdue": days_overdue,
-        "tracking_state": tracking_state,
-        "snooze_until": snooze_until,
+        "tracking_state": fields["tracking_state"],
+        "snooze_until": fields["snooze_until"],
+        "is_deferred": fields["is_deferred"],
+        "surfaced_from_snooze": fields["surfaced_from_snooze"],
         "tag_id": tag_id,
         "tag_name": tag_name,
         "track_id": track_id,
         "track_name": track_name,
     }
-    if username and source in platform_sync.PLATFORMS:
-        row["subtask_count"] = len(external_subtasks.load_subtasks(username, source, task["id"]))
+    if username and is_platform:
+        lookup = read_subtasks or external_subtasks.subtask_reader(username)
+        row["subtask_count"] = len(lookup(source, task["id"]))
     elif "subtasks" in task:
         row["subtask_count"] = len(task.get("subtasks") or [])
     return row
@@ -1154,52 +944,56 @@ def _matches(public, args):
         return False
     if args.get("source") and args["source"] != public["source"]:
         return False
+    if args.get("item_type") and args["item_type"] != public.get("item_type"):
+        return False
     if args.get("course") and _course_key(args["course"]) not in _course_key(public.get("course")):
         return False
     has_bounds = "start" in args or "end" in args
     if has_bounds:
-        due = workspace._parse_calendar_due(public["due_at"])
-        if due is None:
+        deadline = public["deadline"]
+        if not deadline:
             return bool(args.get("include_undated", False))
-        target = due.date().isoformat()
+        target = deadline["day"]
         if not args.get("start", "") <= target <= args.get("end", "9999-12-31"):
             return False
-    elif args.get("include_undated") is False and public["due_at"] is None:
+    elif args.get("include_undated") is False and not public["deadline"]:
         return False
     return True
 
 
-def _all_compact_tasks(username, prefs):
-    now = datetime.now(CST)
+def _all_compact_tasks(username, prefs, *, now=None):
+    now = now or datetime.now(CST)
     today = now.date()
-    rows = _platform_tasks(username)
+    rows = _platform_tasks(username, today_iso=today.isoformat())
+    read_subtasks = external_subtasks.subtask_reader(username) if rows else None
     include_personal = _can_access_personal(prefs)
+    tags_map = tag_store.tag_map(username) if include_personal else {}
+    tracks_map = _tracks_by_id(username) if include_personal else {}
     if include_personal:
-        rows += [
-            {**task, "ref": workspace._custom_action_ref(task), "title": task["text"], "source": "custom"}
-            for task in workspace._load_todos(username)
-        ]
+        for task in workspace._load_todos(username):
+            fields = workspace._project_todo_fields(
+                username, task, tags_by_id=tags_map, tracks_by_id=tracks_map, today_iso=today.isoformat()
+            )
+            if fields["active"]:
+                rows.append({**fields, "ref": workspace._custom_action_ref(task), "title": task["text"], "source": "custom"})
         rows += [
             {**task, "ref": task["action_ref"], "source": "recurring"}
-            for task in recurring_todo_store.get_homepage_items(username, include_completed=True)
+            for task in recurring_todo_store.get_homepage_items(username, today=today, include_completed=True)
         ]
-    platform_tracking = _platform_tracking_maps(username)
-    tags_map = _tags_by_id(username) if include_personal else {}
-    tracks_map = _tracks_by_id(username) if include_personal else {}
     compact = [
         _public_task(
             row,
             prefs,
             username=username,
+            read_subtasks=read_subtasks,
             now=now,
             today=today,
-            platform_tracking=platform_tracking,
             tags_map=tags_map,
             tracks_map=tracks_map,
         )
         for row in rows
     ]
-    compact.sort(key=lambda row: (row["due_at"] is None, row["due_at"] or "", row["id"]))
+    compact.sort(key=lambda row: ((row["deadline"] or {}).get("effective_at", "9999-99-99"), row["id"]))
     return compact
 
 
@@ -1215,8 +1009,9 @@ def _find_task(username, prefs, identifier):
         return None
     source = identifier.split(":", 1)[0]
     if source in platform_sync.PLATFORMS:
+        canonical_ref = workspace.resolve_platform_task_ref(username, identifier)
         return next((task for task in _platform_tasks(username)
-                     if agent_ledger.assignment_id(task["source"], task["id"]) == identifier), None)
+                     if task["canonical_ref"] == canonical_ref), None)
     if _can_access_personal(prefs) and source in ("custom", "recurring", "project"):
         return workspace._get_workspace_action(username, identifier)
     return None
@@ -1265,10 +1060,13 @@ def _calendar(username, prefs, args):
         end = date.fromisoformat(args.get("end", start.isoformat()))
     if not 0 <= (end - start).days <= 62:
         raise ValueError("时间表日期范围最多 63 天")
+    semester_start = course_cache.get("semester_start")
+    if not semester_start and course_cache.get("courses"):
+        _, _, semester_start = get_term_info()
     days = []
     for offset in range((end - start).days + 1):
         day = start + timedelta(days=offset)
-        timed = schedule_store.today_entries(username, day, course_cache.get("semester_start"), course_cache, items)["timed"]
+        timed = schedule_store.today_entries(username, day, semester_start, course_cache, items)["timed"]
         public = [_public_timetable_event(event) for event in timed]
         days.append({"date": day.isoformat(), "time_blocks": public})
     return {"days": days, "term": course_cache["term"]}
@@ -1328,30 +1126,29 @@ def _build_overview(username, prefs, horizon_days=7):
     tomorrow_iso = (today + timedelta(days=1)).isoformat()
     horizon_end = today + timedelta(days=horizon_days)
     ledger_meta = agent_ledger.changes(username)
-    states, degraded = _platform_health(username)
-    pending = [t for t in _all_compact_tasks(username, prefs) if t["status"] == "pending"]
+    credibility = _platform_credibility(username, now=now)
+    states = credibility["platforms"]
+    degraded = credibility["degraded_sources"]
+    pending = [t for t in _all_compact_tasks(username, prefs, now=now) if t["status"] == "pending"]
     courses = _known_courses(username)
 
     overdue, due_today, upcoming, undated, deferred, surfaced_from_snooze = [], [], [], [], [], []
     active_pending_count = 0
     for task in pending:
-        t_state = task.get("tracking_state") or "active"
-        snooze_until = task.get("snooze_until")
-        is_deferred = t_state == "someday" or (t_state == "snoozed" and bool(snooze_until) and snooze_until > today_iso)
-        if is_deferred:
+        if task["is_deferred"]:
             deferred.append(task)
             continue
         active_pending_count += 1
-        if t_state == "snoozed" and (not snooze_until or snooze_until <= today_iso):
+        if task["surfaced_from_snooze"]:
             surfaced_from_snooze.append(task)
-        due_dt = workspace._parse_calendar_due(task["due_at"])
-        if due_dt is None:
+        deadline = task["deadline"]
+        if deadline is None:
             undated.append(task)
-        elif due_dt < now:
+        elif task["days_overdue"] is not None:
             overdue.append(task)
-        elif due_dt.date() == today:
+        elif deadline["day"] == today_iso:
             due_today.append(task)
-        elif due_dt.date() <= horizon_end:
+        elif deadline["day"] <= horizon_end.isoformat():
             upcoming.append(task)
 
     cal = _calendar(username, prefs, {"start": today_iso, "end": tomorrow_iso})
@@ -1361,7 +1158,7 @@ def _build_overview(username, prefs, horizon_days=7):
     tier = _current_tier()
     can_personal = _can_access_personal(prefs)
     custom_tags = (
-        [{"id": t["id"], "name": t["name"], "color": t.get("color", "indigo")} for t in _tags_list(username)]
+        [{"id": t["id"], "name": t["name"], "color": t.get("color", "indigo")} for t in tag_store.load_tags(username)]
         if can_personal
         else []
     )
@@ -1390,6 +1187,8 @@ def _build_overview(username, prefs, horizon_days=7):
         "custom_tags": custom_tags,
         "platforms": states,
         "degraded_sources": degraded,
+        "unconfirmed_sources": credibility["unconfirmed_sources"],
+        "sync_credibility": credibility,
         "preferences": prefs,
         "preferences_version": ledger_meta["preferences_version"],
         "needs_onboarding": not bool(prefs.get("onboarded")),
@@ -1404,13 +1203,24 @@ def _build_overview(username, prefs, horizon_days=7):
 def _summarize_tool_output(name, output):
     if name == "get_overview":
         s = output["tasks_summary"]
+        cred = output.get("sync_credibility") or {}
+        has_unconfirmed = bool(cred.get("has_unconfirmed") or output.get("degraded_sources"))
+        issues = cred.get("issues") or []
         lines = [
             f"今日课程/日程 {len(output['today_schedule'])} 项 | 明日 {len(output.get('tomorrow_schedule', []))} 项 | 活跃待办 {s['total_pending']} 项（逾期 {len(s['overdue'])} / 今日 {len(s['due_today'])} / 近{s['horizon_days']}天 {len(s['upcoming'])} / 无截止 {len(s['undated'])} / 暂缓搁置 {len(s['deferred'])}） | 长期主线 {len(output.get('tracks_summary', []))} 条",
             f"当前游标: {output['cursor']} | 约定状态: {'已建档' if not output['needs_onboarding'] else '待首次破冰提问'}",
         ]
+        if s["total_pending"] == 0:
+            if has_unconfirmed:
+                lines.append(f"⚠️ {sync_credibility.COPY_UNCONFIRMED_EMPTY}（请勿误报为无作业或全部清零）")
+            else:
+                lines.append(f"✅ {sync_credibility.COPY_ALL_CLEAR}")
         if output["needs_onboarding"]:
             lines.append("💡 尚未完成个人约定：请结合课程列表向用户问 4 个简短问题，更新你的本地 Skill/定时任务后调用 save_preferences 备份。")
-        if output["degraded_sources"]:
+        if issues:
+            summary_text = "；".join(item["message"] for item in issues if item.get("message"))
+            lines.append(f"⚠️ 同步可信度提醒：{summary_text}")
+        elif output["degraded_sources"]:
             lines.append(f"⚠️ 平台异常/陈旧（需提醒用户）: {', '.join(output['degraded_sources'])}")
         for label, bucket in (("逾期", s["overdue"]), ("今日截止", s["due_today"]), ("今日唤醒", s["surfaced_from_snooze"]), ("近期截止", s["upcoming"][:10]), ("无截止", s["undated"][:5])):
             for item in bucket:
@@ -1422,8 +1232,16 @@ def _summarize_tool_output(name, output):
         if output.get("resync_required"):
             return f"游标已失效，请重新调用 get_overview 建立基线（最新游标: {output['cursor']}）。"
         if not output.get("has_changes"):
+            cred = output.get("sync_credibility") or {}
+            issues = cred.get("issues") or []
             degraded = output.get("degraded_sources") or []
-            suffix = f"（注意：以下平台异常/过期: {', '.join(degraded)}）" if degraded else ""
+            if issues:
+                issue_text = "；".join(item["message"] for item in issues if item.get("message"))
+                suffix = f"（注意：{issue_text}）"
+            elif degraded:
+                suffix = f"（注意：以下平台异常/过期: {', '.join(degraded)}）"
+            else:
+                suffix = ""
             return f"无新变化，保持静默。cursor={output['cursor']}{suffix}"
         lines = [f"共 {len(output['events'])} 条变动（cursor={output['cursor']}）:"]
         for ev in output["events"]:
@@ -1435,89 +1253,6 @@ def _summarize_tool_output(name, output):
 
 
 # --- Schedule & Task & Track & Tag mutation helpers ---
-
-def _schedule_conflicts(username, kind, payload, ignore_id=None):
-    conflicts = []
-    items = schedule_store.load_items(username)
-    weekday = payload.get("weekday") if kind == "recurring" else date.fromisoformat(payload["date"]).weekday()
-    candidate_date = date.fromisoformat(payload["date"]) if kind == "one_off" else None
-    courses = schedule_store.load_courses(username)
-    sem_start = courses.get("semester_start")
-    week_num = None
-    if candidate_date and sem_start:
-        try:
-            week_num = ((candidate_date - date.fromisoformat(sem_start)).days // 7) + 1
-        except ValueError:
-            week_num = None
-
-    for course in courses.get("courses", []):
-        for meeting in course.get("sessions", []):
-            if candidate_date is None:
-                same_day = meeting.get("weekday") == weekday
-            elif meeting.get("date_start") and meeting.get("date_end"):
-                same_day = meeting["date_start"] <= candidate_date.isoformat() <= meeting["date_end"]
-            else:
-                same_day = meeting.get("weekday") == weekday
-                if same_day and week_num is not None:
-                    if meeting.get("weeks") and week_num not in meeting["weeks"]:
-                        same_day = False
-                    if meeting.get("parity") == "odd" and (week_num <= 0 or week_num % 2 == 0):
-                        same_day = False
-                    if meeting.get("parity") == "even" and (week_num <= 0 or week_num % 2 != 0):
-                        same_day = False
-                if same_day and sem_start and week_num is not None and week_num <= 0:
-                    same_day = False
-            if same_day and payload["start_time"] < meeting.get("end_time", "") and meeting.get("start_time", "") < payload["end_time"]:
-                conflicts.append({
-                    "kind": "course",
-                    "title": course.get("name", "课程"),
-                    "start_time": meeting.get("start_time"),
-                    "end_time": meeting.get("end_time"),
-                    "location": meeting.get("location") or course.get("location", ""),
-                })
-
-    for item in items.get("recurring", []):
-        if kind == "recurring" and item.get("id") == ignore_id:
-            continue
-        if not item.get("enabled", True) or item.get("weekday") != weekday:
-            continue
-        if candidate_date is not None:
-            c_iso = candidate_date.isoformat()
-            if (item.get("start_date") and c_iso < item["start_date"]) or (item.get("end_date") and c_iso > item["end_date"]):
-                continue
-            if c_iso in (item.get("skipped_dates") or []):
-                continue
-        if payload["start_time"] < item.get("end_time", "") and item.get("start_time", "") < payload["end_time"]:
-            conflicts.append({
-                "kind": "recurring",
-                "id": item.get("id"),
-                "title": item.get("title"),
-                "start_time": item.get("start_time"),
-                "end_time": item.get("end_time"),
-                "location": item.get("location", ""),
-            })
-
-    for item in items.get("one_off", []):
-        if kind == "one_off" and item.get("id") == ignore_id:
-            continue
-        if not item.get("date"):
-            continue
-        if kind == "one_off":
-            same_day = item.get("date") == payload.get("date")
-        else:
-            same_day = date.fromisoformat(item["date"]).weekday() == weekday
-        if same_day and payload["start_time"] < item.get("end_time", "") and item.get("start_time", "") < payload["end_time"]:
-            conflicts.append({
-                "kind": "one_off",
-                "id": item.get("id"),
-                "title": item.get("title"),
-                "date": item.get("date"),
-                "start_time": item.get("start_time"),
-                "end_time": item.get("end_time"),
-                "location": item.get("location", ""),
-            })
-    return conflicts
-
 
 def _upsert_schedule(username, args, actor):
     kind = args["kind"]
@@ -1594,7 +1329,7 @@ def _upsert_schedule(username, args, actor):
         if item is None:
             raise LookupError("未找到指定日程")
 
-    conflicts = _schedule_conflicts(username, kind, payload, ignore_id=item["id"])
+    conflicts = workspace.schedule_conflicts(username, kind, payload, ignore_id=item["id"])
     return {
         "ok": True,
         "item": item,
@@ -1608,7 +1343,7 @@ def _resolve_task_tag_id(username, args, *, actor="web"):
         tid = args["tag_id"]
         if tid is None or tid == 0:
             return None
-        if tid not in _tags_by_id(username):
+        if tid not in tag_store.tag_map(username):
             raise LookupError("未找到指定标签")
         return tid
     if "tag" in args:
@@ -1658,72 +1393,26 @@ def _create_custom_task(username, prefs, args, actor):
 
     fields = action_fields(create_payload)
     payload = {"text": title, **fields, "labels": []}
-    created = {}
-    was_created = {"value": False}
-
-    def add(current):
-        current = workspace._normalize_todos(current)
-        from action_contract import fingerprint, replay
-        existing = replay(current, payload)
-        if existing:
-            created.update(existing)
-            return current
-        now_iso = workspace._todo_timestamp()
-        todo_id = workspace._next_todo_id(username, current)
-        track_order = None
-        extra_track = {}
-        if track_id is not None:
-            existing_orders = [
-                t.get("track_order") or 0
-                for t in current
-                if t.get("track_id") == track_id and t.get("track_order") is not None
-            ]
-            track_order = max(existing_orders, default=-1) + 1
-            extra_track = {
-                "uid": f"project-task-{track_id}-{todo_id}@canvas-dashboard",
-                "legacy_ref": f"project:{track_id}:{todo_id}",
-            }
-        todo = {
-            "id": todo_id,
-            "done": False,
-            "created_at": now_iso,
-            "updated_at": now_iso,
-            "due_date": None,
-            "details": "",
-            "highlighted": False,
-            "subtasks": [],
-            "tag_id": tag_id,
-            "track_id": track_id,
-            "track_order": track_order,
-            "tracking_state": "active",
-            "snooze_until": None,
-            "last_reviewed_at": None,
-            **extra_track,
-            **payload,
-            "request_fingerprint": fingerprint(payload),
-        }
-        current.append(todo)
-        created.update(migrate_plan(todo))
-        was_created["value"] = True
-        return current
-
-    locked_json_update(workspace._todos_file(username), [], add)
+    request_payload = {**payload}
+    if tag_id is not None:
+        request_payload["tag_id"] = tag_id
+    if track_id is not None:
+        request_payload["track_id"] = track_id
+    created, _ = workspace.create_custom_record(
+        username,
+        request_payload,
+        legacy_agent_payload=payload,
+        actor=actor,
+        ledger_entity_id_fn=workspace._custom_action_ref,
+        ledger_payload_fn=lambda todo: {
+            "title": todo.get("text"),
+            "due_at": todo.get("due_date"),
+            "tag_id": todo.get("tag_id"),
+            "track_id": todo.get("track_id"),
+        },
+    )
     created["ref"] = workspace._custom_action_ref(created)
-    if was_created["value"]:
-        agent_ledger.record_entity_event(
-            username,
-            "custom_todo",
-            "created",
-            created["ref"],
-            {
-                "title": created.get("text"),
-                "due_at": created.get("due_date"),
-                "tag_id": created.get("tag_id"),
-                "track_id": created.get("track_id"),
-            },
-            actor=actor,
-        )
-    tags_map = _tags_by_id(username)
+    tags_map = tag_store.tag_map(username)
     tracks_map = _tracks_by_id(username)
     row = {**created, "title": created["text"], "source": "custom"}
     return _public_task(row, prefs, username=username, tags_map=tags_map, tracks_map=tracks_map)
@@ -1759,24 +1448,54 @@ def _update_task_record(username, prefs, args, actor):
         if "status" not in args and "note" not in args and t_state is None and snooze_clean is ... and not review:
             raise ValueError("请至少提供一项要更新的字段")
         store = _platform_store_for(source)
-        if "status" in args or "note" in args:
-            action = {"completed": "complete", "pending": "uncomplete", "ignored": "hide"}.get(args.get("status"))
-            store.update(username, action, task["id"], note=args.get("note"), exclusive=True, actor=actor)
-        if t_state is not None or snooze_clean is not ... or review:
-            store.set_tracking(
-                username,
-                task["id"],
-                tracking_state=t_state,
-                snooze_until=None if snooze_clean is ... else snooze_clean,
-                review=review,
-                actor=actor,
-            )
+        has_status_or_note = "status" in args or "note" in args
+        has_tracking = t_state is not None or snooze_clean is not ... or review
+        coalesced = False
+        if (
+            has_status_or_note
+            and has_tracking
+            and callable(getattr(store, "update_and_track", None))
+        ):
+            sig = inspect.signature(store.update_and_track)
+            params = sig.parameters
+            if "completed" in params and "hidden" in params and "tracking_state" in params and ("note" not in args or "note" in params):
+                st = args.get("status")
+                kw = {
+                    "completed": True if st == "completed" else (False if st == "pending" else None),
+                    "hidden": True if st == "ignored" else (False if st in ("completed", "pending") else None),
+                    "tracking_state": t_state,
+                    "reviewed": review,
+                    "actor": actor,
+                }
+                if "note" in args and "note" in params:
+                    kw["note"] = args.get("note")
+                if "exclusive" in params:
+                    kw["exclusive"] = True
+                if snooze_clean is not ...:
+                    kw["snooze_until"] = snooze_clean
+                if "username" in params:
+                    store.update_and_track(username, task["id"], **kw)
+                else:
+                    store.update_and_track(task["id"], **kw)
+                coalesced = True
+        if not coalesced:
+            if has_status_or_note:
+                action = {"completed": "complete", "pending": "uncomplete", "ignored": "hide"}.get(args.get("status"))
+                store.update(username, action, task["id"], note=args.get("note"), exclusive=True, actor=actor)
+            if has_tracking:
+                store.set_tracking(
+                    username,
+                    task["id"],
+                    tracking_state=t_state,
+                    snooze_until=None if snooze_clean is ... else snooze_clean,
+                    review=review,
+                    actor=actor,
+                )
         refreshed = _find_task(username, prefs, identifier)
         return _public_task(
             refreshed,
             prefs,
             username=username,
-            platform_tracking=_platform_tracking_maps(username),
         )
 
     if source in ("custom", "project"):
@@ -1807,73 +1526,36 @@ def _update_task_record(username, prefs, args, actor):
         if not changes and t_state is None and snooze_clean is ... and not review:
             raise ValueError("请至少提供一项要更新的字段")
 
-        updated_todo = {}
+        if t_state is not None:
+            changes["tracking_state"] = t_state
+        if snooze_clean is not ...:
+            changes["snooze_until"] = snooze_clean
+        if review:
+            changes["review"] = True
+
         custom_ref = task.get("alt_ref") or identifier
-
-        def update_todos(current):
-            current = workspace._normalize_todos(current)
-            for todo in current:
-                if workspace._custom_action_ref(todo) == custom_ref or todo.get("legacy_ref") == identifier:
-                    check_version(todo, changes)
-                    prev_track_id = todo.get("track_id")
-                    for k, v in changes.items():
-                        if k != "expected_updated_at":
-                            todo[k] = v
-                    if "track_id" in changes:
-                        new_track_id = changes["track_id"]
-                        if new_track_id is not None and new_track_id != prev_track_id:
-                            existing_orders = [
-                                t.get("track_order") or 0
-                                for t in current
-                                if t.get("id") != todo.get("id") and t.get("track_id") == new_track_id and t.get("track_order") is not None
-                            ]
-                            todo["track_order"] = max(existing_orders, default=-1) + 1
-                            todo.setdefault("uid", f"project-task-{new_track_id}-{todo['id']}@canvas-dashboard")
-                            todo.setdefault("legacy_ref", f"project:{new_track_id}:{todo['id']}")
-                        elif new_track_id is None:
-                            todo["track_order"] = None
-                    if "done" in changes:
-                        todo["completed_at"] = workspace._todo_timestamp() if changes["done"] else None
-                        todo.pop("completed_archived", None)
-                    if t_state is not None:
-                        todo["tracking_state"] = t_state
-                    elif snooze_clean is not ... and snooze_clean is not None:
-                        todo["tracking_state"] = "snoozed"
-                    if snooze_clean is not ...:
-                        todo["snooze_until"] = snooze_clean
-                    if todo.get("tracking_state") in ("active", "someday"):
-                        todo["snooze_until"] = None
-                    if review:
-                        todo["last_reviewed_at"] = now_iso
-                    migrate_plan(todo)
-                    todo["updated_at"] = workspace._todo_timestamp()
-                    updated_todo.update(todo)
-                    break
-            return current
-
-        locked_json_update(workspace._todos_file(username), [], update_todos)
-        if not updated_todo:
-            raise LookupError("未找到此个人待办")
-        if changes.get("done") is True and updated_todo.get("track_id") and hasattr(project_store, "touch_track_progress"):
-            project_store.touch_track_progress(username, updated_todo["track_id"], updated_todo.get("completed_at"))
-        canon_ref = workspace._custom_action_ref(updated_todo)
-        agent_ledger.record_entity_event(
+        updated_todo, _ = workspace.update_custom_record(
             username,
-            "custom_todo",
-            "updated",
-            canon_ref,
-            {
-                "title": updated_todo.get("text"),
-                "due_at": updated_todo.get("due_date"),
-                "status": "completed" if updated_todo.get("done") else "pending",
-                "tracking_state": updated_todo.get("tracking_state") or "active",
-                "snooze_until": updated_todo.get("snooze_until"),
-                "tag_id": updated_todo.get("tag_id"),
-                "track_id": updated_todo.get("track_id"),
-            },
+            custom_ref,
+            changes,
+            agent=True,
             actor=actor,
+            ledger_action="updated",
+            ledger_entity_id_fn=workspace._custom_action_ref,
+            ledger_payload_fn=lambda todo: {
+                "title": todo.get("text"),
+                "due_at": todo.get("due_date"),
+                "status": "completed" if todo.get("done") else "pending",
+                "tracking_state": todo.get("tracking_state") or "active",
+                "snooze_until": todo.get("snooze_until"),
+                "tag_id": todo.get("tag_id"),
+                "track_id": todo.get("track_id"),
+            },
         )
-        tags_map = _tags_by_id(username)
+        if updated_todo is None:
+            raise LookupError("未找到此个人待办")
+        canon_ref = workspace._custom_action_ref(updated_todo)
+        tags_map = tag_store.tag_map(username)
         tracks_map = _tracks_by_id(username)
         return _public_task(
             {**updated_todo, "ref": canon_ref, "title": updated_todo.get("text", ""), "source": "custom"},
@@ -1886,14 +1568,16 @@ def _update_task_record(username, prefs, args, actor):
     if source == "recurring":
         series_id = task["series_id"]
         orig_due = task["original_due_date"]
+        done_arg = recurring_todo_store._UNSET
+        skipped_arg = recurring_todo_store._UNSET
         if "status" in args:
             if args["status"] == "completed":
-                recurring_todo_store.complete_occurrence(username, series_id, orig_due, True, actor=actor)
+                done_arg = True
             elif args["status"] == "pending":
-                recurring_todo_store.complete_occurrence(username, series_id, orig_due, False, actor=actor)
-                recurring_todo_store.skip_occurrence(username, series_id, orig_due, False, actor=actor)
+                done_arg = False
+                skipped_arg = False
             elif args["status"] == "ignored":
-                recurring_todo_store.skip_occurrence(username, series_id, orig_due, True, actor=actor)
+                skipped_arg = True
         occ_changes = {}
         if "title" in args:
             occ_changes["title"] = short_title(args["title"])
@@ -1912,10 +1596,18 @@ def _update_task_record(username, prefs, args, actor):
             occ_changes["snooze_until"] = snooze_clean
         if review:
             occ_changes["review"] = True
-        if occ_changes:
-            recurring_todo_store.update_occurrence(username, series_id, orig_due, occ_changes, actor=actor)
+        if done_arg is not recurring_todo_store._UNSET or skipped_arg is not recurring_todo_store._UNSET or occ_changes:
+            recurring_todo_store.mutate_occurrence(
+                username,
+                series_id,
+                orig_due,
+                done=done_arg,
+                skipped=skipped_arg,
+                changes=occ_changes or None,
+                actor=actor,
+            )
         refreshed = _find_task(username, prefs, identifier)
-        return _public_task(refreshed, prefs, username=username, tags_map=_tags_by_id(username), tracks_map=_tracks_by_id(username))
+        return _public_task(refreshed, prefs, username=username, tags_map=tag_store.tag_map(username), tracks_map=_tracks_by_id(username))
 
     raise ValueError("不支持更新此类型任务")
 
@@ -1930,31 +1622,16 @@ def _delete_custom_task(username, prefs, identifier, actor):
     if source not in ("custom", "project"):
         raise ValueError("仅支持删除个人待办；重复待办请使用 update_task 设置 status='ignored' 跳过本期")
 
-    removed = {}
     custom_ref = task.get("alt_ref") or identifier
-
-    def mutate(current):
-        current = workspace._normalize_todos(current)
-        kept = []
-        for todo in current:
-            if (workspace._custom_action_ref(todo) == custom_ref or todo.get("legacy_ref") == identifier) and not removed:
-                removed.update(todo)
-                continue
-            kept.append(todo)
-        return kept
-
-    locked_json_update(workspace._todos_file(username), [], mutate)
+    removed = workspace.delete_custom_record(
+        username,
+        custom_ref,
+        actor=actor,
+        ledger_payload_fn=lambda todo: {"title": todo.get("text")},
+    )
     if not removed:
         raise LookupError("未找到此个人待办")
     canon_ref = workspace._custom_action_ref(removed)
-    agent_ledger.record_entity_event(
-        username,
-        "custom_todo",
-        "deleted",
-        canon_ref,
-        {"title": removed.get("text")},
-        actor=actor,
-    )
     return {"ok": True, "deleted": True, "id": canon_ref}
 
 
@@ -1967,7 +1644,7 @@ def _manage_track(username, args, actor):
         payload = {"name": name, "objective": (args.get("objective") or "").strip()[:240]}
         if "due_date" in args:
             payload["due_date"] = _parse_iso_date_str(args["due_date"], "due_date") if args["due_date"] else None
-        track = _track_create(username, payload, actor=actor)
+        track = project_store.create_track(username, payload, actor=actor)
     else:
         track_id = args.get("id")
         if not isinstance(track_id, int):
@@ -1987,21 +1664,21 @@ def _manage_track(username, args, actor):
                 changes["expected_updated_at"] = args["expected_updated_at"]
             if not changes:
                 raise ValueError("请提供要更新的主线字段")
-            track = _track_update(username, track_id, changes, actor=actor)
+            track = project_store.update_track(username, track_id, changes, actor=actor)
         elif action == "pause":
-            track = _track_pause(username, track_id, actor=actor)
+            track = project_store.pause_track(username, track_id, actor=actor)
         elif action == "complete":
-            track = _track_complete(username, track_id, actor=actor)
+            track = project_store.complete_track(username, track_id, actor=actor)
         elif action == "reopen":
-            track = _track_reopen(username, track_id, actor=actor)
+            track = project_store.reopen_track(username, track_id, actor=actor)
         elif action == "review":
-            track = _track_review(username, track_id, actor=actor)
+            track = project_store.review_track(username, track_id, actor=actor)
         else:
             raise ValueError("未知主线操作")
         if track is None:
             raise LookupError("未找到指定主线")
 
-    active_count = sum(1 for t in _load_tracks(username) if t.get("status") == "active" and not t.get("deleted_at"))
+    active_count = sum(t["status"] == "active" for t in project_store.load_state(username)["projects"])
     result = {"ok": True, "action": action, "track": track, "active_track_count": active_count}
     if active_count > 5:
         result["soft_limit_warning"] = f"当前进行中的长期主线已有 {active_count} 条（建议不超过 5 条），可考虑暂停或完成部分主线以保持聚焦。"
@@ -2013,7 +1690,7 @@ def _manage_tag(username, args, actor):
     if action == "create":
         if "name" not in args:
             raise ValueError("创建标签必须提供 name")
-        tag = _tag_create(username, args["name"], color=args.get("color"), actor=actor)
+        tag = tag_store.create_tag(username, args["name"], color=args.get("color") or "indigo", actor=actor)
         return {"ok": True, "action": "create", "tag": tag}
     tag_id = args.get("id")
     if not isinstance(tag_id, int):
@@ -2021,10 +1698,13 @@ def _manage_tag(username, args, actor):
     if action == "rename":
         if "name" not in args:
             raise ValueError("重命名标签必须提供 name")
-        tag = _tag_rename(username, tag_id, args["name"], color=args.get("color"), actor=actor)
+        tag = tag_store.rename_tag(username, tag_id, name=args["name"], color=args.get("color"), actor=actor)
+        if tag is None:
+            raise LookupError("未找到指定标签")
         return {"ok": True, "action": "rename", "tag": tag}
     if action == "delete":
-        _tag_delete(username, tag_id, actor=actor)
+        if not tag_store.delete_tag(username, tag_id, actor=actor):
+            raise LookupError("未找到指定标签")
         return {"ok": True, "action": "delete", "id": tag_id}
     raise ValueError("未知标签操作")
 
@@ -2040,21 +1720,36 @@ def _run_tool(name, args):
         raise PermissionError("当前连接权限不足；此操作仅在「全协作」模式下可用，请在网页生成「全协作」连接口令。")
 
     username = request.agent_username
-    prefs = _prefs(username)
     actor = _actor_id()
-
-    if name == "get_overview":
-        return _build_overview(username, prefs, horizon_days=args.get("horizon_days", 7))
 
     if name == "list_changes":
         cursor = args.get("cursor")
-        result = agent_ledger.changes(username, cursor, args.get("limit", 100))
-        _, degraded = _platform_health(username)
+        recovered = tx_wal.ensure_recovered(username, suppress_ledger_error=True)
+        if recovered:
+            prefs = _prefs(username)
+            can_access_personal = _can_access_personal(prefs)
+            result = agent_ledger.changes(
+                username, cursor, args.get("limit", 100),
+                visible=None if can_access_personal else _academic_change_visible,
+            )
+            credibility = _platform_credibility(username)
+        else:
+            with tx_wal.skip_wal_recovery(user_paths.user_dir(username)):
+                prefs = _prefs(username)
+                can_access_personal = _can_access_personal(prefs)
+                credibility = _platform_credibility(username)
+            result = agent_ledger.changes(
+                username, cursor, args.get("limit", 100),
+                visible=None if can_access_personal else _academic_change_visible,
+            )
+        degraded = credibility["degraded_sources"]
         enriched = [{**event, "priority": _priority(prefs, event.get("course"))} for event in result["events"]]
         payload = {
             **result,
             "events": enriched,
             "degraded_sources": degraded,
+            "unconfirmed_sources": credibility["unconfirmed_sources"],
+            "sync_credibility": credibility,
             "needs_onboarding": not bool(prefs.get("onboarded")),
             "token_id": getattr(request, "agent_token_id", None),
             "active_rules": {
@@ -2066,13 +1761,18 @@ def _run_tool(name, args):
                 "poll_interval_minutes": prefs["poll_interval_minutes"],
                 "notify_channels": prefs["notify_channels"],
                 "habit": prefs["habit"],
-                "include_personal": _can_access_personal(prefs),
+                "include_personal": can_access_personal,
                 "course_priorities": prefs["course_priorities"],
             },
         }
         if cursor is None:
             payload["hint"] = "已返回当前最新游标；首次接入请先调用 get_overview 建立基线，之后定时传此 cursor 调用 list_changes。"
         return payload
+
+    prefs = _prefs(username)
+
+    if name == "get_overview":
+        return _build_overview(username, prefs, horizon_days=args.get("horizon_days", 7))
 
     if name == "list_tasks":
         return _tasks(username, prefs, args)
@@ -2086,17 +1786,16 @@ def _run_tool(name, args):
     if name == "save_preferences":
         patch = _preferences_patch(args, allowed_keys=AGENT_WRITABLE_PREF_KEYS)
         patch["onboarded"] = True
-        updated_prefs = locked_json_update(
-            _preferences_path(username),
-            {},
+        res = _update_agent_preferences_tx(
+            username,
             lambda old: {**old, **patch},
+            patch.keys(),
+            actor=actor,
         )
-        ver = agent_ledger.record_preferences_updated(username, patch.keys(), actor=actor)
-        merged = {**DEFAULTS, **{k: v for k, v in updated_prefs.items() if k in DEFAULTS}}
         return {
             "ok": True,
-            "preferences": merged,
-            "preferences_version": ver,
+            "preferences": res["preferences"],
+            "preferences_version": res["preferences_version"],
         }
 
     if name == "upsert_schedule":
@@ -2134,8 +1833,7 @@ def _run_tool(name, args):
             task,
             prefs,
             username=username,
-            platform_tracking=_platform_tracking_maps(username),
-            tags_map=_tags_by_id(username) if _can_access_personal(prefs) else {},
+            tags_map=tag_store.tag_map(username) if _can_access_personal(prefs) else {},
             tracks_map=_tracks_by_id(username) if _can_access_personal(prefs) else {},
         )
         return {
@@ -2152,10 +1850,15 @@ def _run_tool(name, args):
     store = _platform_store_for(source)
     action = {"completed": "complete", "pending": "uncomplete", "ignored": "hide"}.get(args.get("status"))
     store.update(username, action, task["id"], note=args.get("note"), exclusive=True, actor=actor)
+    refreshed = _find_task(username, prefs, args["id"]) or task
+    public = _public_task(refreshed, prefs)
     return {
         "id": args["id"],
-        "status": args.get("status", _public_task(task, prefs)["status"]),
-        "note": args.get("note", task.get("note", "")),
+        "status": args.get("status", public["status"]),
+        "item_type": public["item_type"],
+        "remote_status": public["remote_status"],
+        "unsubmitted_warning": public["unsubmitted_warning"],
+        "note": args.get("note", refreshed.get("note", "")),
     }
 
 
@@ -2209,9 +1912,13 @@ def preferences():
             patch = _preferences_patch(data)
         except ValueError as exc:
             return api_error("invalid_preferences", str(exc))
-        locked_json_update(_preferences_path(username), {}, lambda old: {**old, **patch})
         if patch:
-            agent_ledger.record_preferences_updated(username, patch.keys(), actor="web")
+            _update_agent_preferences_tx(
+                username,
+                lambda old: {**old, **patch},
+                patch.keys(),
+                actor="web",
+            )
     tokens, _ = _serialize_v2_tokens(username)
     base_url = _get_external_base_url()
     return jsonify({
@@ -2233,8 +1940,7 @@ def reset_preferences():
         keep_personal = bool((old or {}).get("include_personal", False))
         return {**DEFAULTS, "include_personal": keep_personal, "onboarded": False}
 
-    locked_json_update(_preferences_path(username), {}, reset)
-    agent_ledger.record_preferences_updated(username, ("onboarded",), actor="web")
+    _update_agent_preferences_tx(username, reset, ("onboarded",), actor="web")
     return jsonify({"ok": True, "preferences": _prefs(username)})
 
 
@@ -2354,6 +2060,8 @@ def call_tool(name):
         return api_error("conflict", str(exc), 409)
     except (ActionValidationError, ValueError) as exc:
         return api_error("tool_error", str(exc), 400)
+    except agent_ledger.LedgerWriteError:
+        return api_error("ledger_write_failed", "变更记录写入失败，请重试", 503)
 
 
 def _rpc_error(rpc_id, code, message, status=200, data=None):
@@ -2393,8 +2101,13 @@ def _read_mcp_resource(uri):
             "tier": tier,
         }
     elif uri == "canvas://health":
-        states, degraded = _platform_health(username)
-        data = {"platforms": states, "degraded_sources": degraded}
+        credibility = _platform_credibility(username)
+        data = {
+            "platforms": credibility["platforms"],
+            "degraded_sources": credibility["degraded_sources"],
+            "unconfirmed_sources": credibility["unconfirmed_sources"],
+            "sync_credibility": credibility,
+        }
     else:
         raise LookupError(f"未找到资源：{uri}")
     _mark_verified_if_needed()
@@ -2464,63 +2177,68 @@ def mcp():
         return _rpc_error(rpc_id if type(rpc_id) in (str, int) else None, -32600, "Invalid Request", 400)
 
     username = request.agent_username
-    prefs = _prefs(username)
     tier = _current_tier()
-    courses = _known_courses(username)
-    instructions = _build_instructions(prefs, tier=tier, courses=courses)
 
-    if method == "initialize":
-        requested = params.get("protocolVersion")
-        negotiated = requested if requested in SUPPORTED_MCP_VERSIONS else SUPPORTED_MCP_VERSIONS[0]
-        result = {
-            "protocolVersion": negotiated,
-            "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
-            "serverInfo": {"name": "canvas-dashboard", "version": "2.3.0"},
-            "instructions": instructions,
-        }
-    elif method == "ping":
-        result = {}
-    elif method == "tools/list":
-        tools_list = [
-            {"name": name, **definition}
-            for name, definition in _visible_tools_for_tier(tier).items()
-        ]
-        result = {"tools": tools_list}
-    elif method == "tools/call":
-        try:
-            name = params.get("name")
-            if not isinstance(name, str):
-                raise ValueError("工具名称无效")
-            output = _call(name, params.get("arguments") or {})
+    try:
+        if method == "initialize":
+            prefs = _prefs(username)
+            courses = _known_courses(username)
+            instructions = _build_instructions(prefs, tier=tier, courses=courses)
+            requested = params.get("protocolVersion")
+            negotiated = requested if requested in SUPPORTED_MCP_VERSIONS else SUPPORTED_MCP_VERSIONS[0]
             result = {
-                "content": [{"type": "text", "text": _summarize_tool_output(name, output)}],
-                "structuredContent": output,
-                "isError": False,
+                "protocolVersion": negotiated,
+                "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
+                "serverInfo": {"name": "canvas-dashboard", "version": "2.3.0"},
+                "instructions": instructions,
             }
-        except (PermissionError, LookupError, ValueError) as exc:
-            result = {"content": [{"type": "text", "text": str(exc)}], "isError": True}
-    elif method == "resources/list":
-        result = {"resources": RESOURCES}
-    elif method == "resources/read":
-        try:
-            uri = params.get("uri")
-            if not isinstance(uri, str):
-                raise ValueError("资源 URI 无效")
-            result = _read_mcp_resource(uri)
-        except (PermissionError, LookupError, ValueError) as exc:
-            return _rpc_error(rpc_id, -32002, str(exc), 200)
-    elif method == "prompts/list":
-        result = {"prompts": PROMPTS}
-    elif method == "prompts/get":
-        try:
-            name = params.get("name")
-            if not isinstance(name, str):
-                raise ValueError("提示词名称无效")
-            result = _get_mcp_prompt(name, params.get("arguments"))
-        except (LookupError, ValueError) as exc:
-            return _rpc_error(rpc_id, -32602, str(exc), 200)
-    else:
-        return _rpc_error(rpc_id, -32601, f"Method '{method}' not found", 200)
+        elif method == "ping":
+            result = {}
+        elif method == "tools/list":
+            tools_list = [
+                {"name": name, **definition}
+                for name, definition in _visible_tools_for_tier(tier).items()
+            ]
+            result = {"tools": tools_list}
+        elif method == "tools/call":
+            try:
+                name = params.get("name")
+                if not isinstance(name, str):
+                    raise ValueError("工具名称无效")
+                output = _call(name, params.get("arguments") or {})
+                result = {
+                    "content": [{"type": "text", "text": _summarize_tool_output(name, output)}],
+                    "structuredContent": output,
+                    "isError": False,
+                }
+            except (PermissionError, LookupError, ValueError, ActionValidationError, ActionConflictError) as exc:
+                result = {"content": [{"type": "text", "text": str(exc)}], "isError": True}
+        elif method == "resources/list":
+            result = {"resources": RESOURCES}
+        elif method == "resources/read":
+            try:
+                uri = params.get("uri")
+                if not isinstance(uri, str):
+                    raise ValueError("资源 URI 无效")
+                result = _read_mcp_resource(uri)
+            except (PermissionError, LookupError, ValueError) as exc:
+                return _rpc_error(rpc_id, -32002, str(exc), 200)
+        elif method == "prompts/list":
+            result = {"prompts": PROMPTS}
+        elif method == "prompts/get":
+            try:
+                name = params.get("name")
+                if not isinstance(name, str):
+                    raise ValueError("提示词名称无效")
+                result = _get_mcp_prompt(name, params.get("arguments"))
+            except (LookupError, ValueError) as exc:
+                return _rpc_error(rpc_id, -32602, str(exc), 200)
+        else:
+            return _rpc_error(rpc_id, -32601, f"Method '{method}' not found", 200)
+    except agent_ledger.LedgerWriteError:
+        return _rpc_error(rpc_id, -32000, "变更记录写入失败，请重试", 503, data={"code": "ledger_write_failed"})
+    except JsonFileCorruptionError:
+        return _rpc_error(rpc_id, -32000, "变更记录文件损坏，暂不可用", 503, data={"code": "ledger_corrupt"})
 
     response = jsonify({"jsonrpc": "2.0", "id": rpc_id, "result": result})
     response.headers["Cache-Control"] = "no-store"

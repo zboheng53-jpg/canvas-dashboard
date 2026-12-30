@@ -7,41 +7,44 @@ Canvas Dashboard is a single-process Flask/Waitress application for a small grou
 ## Runtime Topology
 
 ```text
-Browser / Apple Calendar / AI Agent (MCP / Skill / REST API)
+Browser / Apple Calendar / AI Agent (MCP / HTTP Tool API)
         |
         v
 nginx :80/:443
         |
-        +--> Waitress 127.0.0.1:5000
-        |      +--> account/session and platform APIs
-        |      +--> local JSON data under data/
+        +--> Gunicorn (1 worker x 16 gthreads) / Waitress 127.0.0.1:5000
+        |      +--> account/session, /api/bootstrap (ETag/304) and platform APIs
+        |      +--> authoritative account and application data in local JSON
+        |      +--> bounded HTTP refresh queue and separate interactive operations
         |      +--> private token-authenticated ICS feed
-        |      +--> Bearer token-authenticated /api/agent/v1/...
+        |      +--> Bearer token-authenticated /mcp & /api/agent/v2/tools/<name>
         |
         +--> token-gated noVNC login containers
                +--> persistent per-user 智慧树 profile
                +--> ephemeral per-user Tongji profile
 
 zhihuishu-worker.service
-        +--> one isolated child process per user refresh
-        +--> per-user Chromium profile
-        +--> cache/status JSON consumed by Flask
+        +--> API fast path + pooled/child Chromium fallback for 智慧树
 ```
 
 The 智慧树 todo request path reads caches; interactive authentication explicitly starts a short-lived browser. Platform caches let the dashboard keep serving local data when an upstream service is slow or unavailable.
+
+The SQLite migration and backup tools and the opt-in `canvas-sync-worker.service` sit outside the normal Web, calendar, and Agent request paths. The service is gated by `CANVAS_SYNC_WORKER_ENABLED`. JSON is the sole authoritative application store.
 
 ## Main Components
 
 | Component | Responsibility |
 | --- | --- |
 | `app.py` | Application composition, global session/CSRF/rate-limit boundary, account/platform routes, health check, and ICS HTTP export |
-| `routes/planning.py`, `routes/agent.py` | Blueprints for browser planning APIs and Bearer-authenticated Agent workspace APIs; existing URLs are preserved |
-| `services/workspace.py`, `services/academic.py` | Shared workspace operations/projections and academic context; workspace still uses Flask request context where needed |
+| `routes/planning.py`, `routes/agent_v2.py`, `routes/bootstrap.py` | Blueprints for browser planning APIs, Agent v2 MCP/HTTP APIs, and the `/api/bootstrap` first-screen aggregator |
+| `services/workspace.py`, `services/academic.py` | Shared workspace operations/projections and academic context |
+| `time_semantics.py`, `task_state.py` | Single `Asia/Shanghai` time/week engine and 4-dimensional binary-completion task state resolver |
 | `web_common.py`, `login_capacity.py` | Shared HTTP validation/auth helpers and the process-wide interactive browser startup budget |
-| `auth.py`, `user_paths.py` | Site accounts, password hashes, persistent session key, and per-user paths |
-| `storage.py` | Locked JSON reads/updates, atomic replacement, and fail-closed corruption handling |
-| `agent_auth.py` | Cryptographic Agent Token lifecycle (high-entropy key generation, SHA-256 hashed storage, per-user isolation, constant-time validation, and instant revocation) |
-| `agent_mcp.py` | Zero-dependency MCP server implementing JSON-RPC 2.0 stdio over Python standard library |
+| `auth.py`, `user_paths.py` | Site accounts, password hashes, persistent session key, mtime-cached identity lookup, and per-user paths |
+| `storage.py` | Locked JSON reads and atomic updates with fail-closed corruption handling |
+| `platforms/` | Shared platform item and cache retention rules plus adapters for the optional worker |
+| `db.py`, `credential_vault.py`, `sync_worker.py` | SQLite migration and backup support, credential vault, and opt-in queue consumer |
+| `agent_auth.py`, `agent_ledger.py` | Agent v2 Bearer token lifecycle (SHA-256 hashed, 3 permission tiers, multi-connection coexistence) and decoupled event ledger (`agent_changes.json` + `agent_snapshots.json`) |
 | `canvas_auth.py` | Canvas iCalendar validation, fetch, parse, cache, and item state |
 | `haoke_client.py` | Encrypted credentials, cache-first assignment fetch, and guarded background refresh |
 | `zhixuemeng_client.py` | Token login, course selection, assignment fetch, cache, and logout cleanup |
@@ -52,7 +55,7 @@ The 智慧树 todo request path reads caches; interactive authentication explici
 | `tongji_login_sessions.py` | Short tokenized Docker/noVNC enhanced-auth windows with ephemeral per-user profiles |
 | `apple_calendar.py` | Hashed subscription-token lifecycle and RFC 5545 serialization |
 | `tongji_timetable.py`, `schedule_store.py` | Authenticated CDP timetable parsing plus per-user course and schedule-item storage |
-| `project_store.py` | Atomic per-user long-term projects, task groups, current next action, and materials |
+| `project_store.py` | Per-user long-term tracks, legacy project migration and references, step ordering, and materials |
 | `recurring_todo_store.py` | Atomic per-user native recurring todo series, range expansion, and occurrence state (skip/complete) |
 | `frontend/templates/index.html` | Dashboard shell, view includes, and explicit script loading order |
 | `frontend/templates/dashboard/*.html`, `frontend/assets/css/dashboard-shell.css` | Separate overview, projects, schedule, connections, calendar, Agent, settings and guide views; shared sidebar and right rail |
@@ -97,7 +100,7 @@ Malformed or non-UTF-8 JSON is fail-closed:
 3. `JsonFileCorruptionError` stops the operation.
 4. Flask returns HTTP 503 for API requests instead of writing an empty default.
 
-These locks are process-local. A future multi-process application deployment must add a cross-process lock or move runtime state to a database. The interactive login budget is also process-local: one Web process admits at most `CANVAS_DASHBOARD_LOGIN_MAX_SESSIONS` (default 1) total Tongji/智慧树 windows. Concurrent starts return 429; existing containers count until stopped and cleaned up.
+These locks and the operation, IAM, sync, and bootstrap registries are process-local. Production Gunicorn runs one Web worker (`CANVAS_DASHBOARD_WEB_WORKERS=1`, `--threads 16`). One Web process admits at most `CANVAS_DASHBOARD_LOGIN_MAX_SESSIONS` (default 3) total Tongji/智慧树 windows. Concurrent starts return 429. Existing containers count until stopped and cleaned up.
 
 ## Refresh Paths
 
@@ -114,7 +117,7 @@ Imported platform items retain their upstream fields in each platform cache. Per
 
 The optional local title and deadline overlay uses `POST /api/platform/<platform>/override` for Canvas, 好课, 智学盟, and 智慧树. The response keeps the upstream values in `platform_title` and `platform_due_ts`; `DELETE` on the same route removes the overlay and restores the upstream display values. Only a non-empty title of at most 240 characters and a valid ISO deadline are accepted.
 
-Completed ordinary todos are permanently removed once their effective deadline has passed; undated completed todos remain. Date-only deadlines end at the close of that day in Shanghai. The dashboard groups items as overdue, today, the next rolling seven days, undated, later, and completed. See module-contracts.md for the shared deadline and recurring-todo rules.
+Completed items stay in the collapsible **已完成** section and are cleaned up according to `completed_retention_days` (default 7 days; ordinary custom todos are deleted while track steps, recurring items, and platform items are archived from the home list). Ignored platform items live in a separate **已忽略** section. The dashboard groups items as overdue, today, next 3 days, later, undated, completed, ignored, and deferred (`snoozed`/`someday`). See `module-contracts.md` for the shared deadline, retention, and recurring-todo rules.
 
 ## Custom Todos And Calendar
 
@@ -132,22 +135,18 @@ All six imported platforms support local subtasks via `external_subtasks.py` and
 
 ## AI Agent Integration
 
-The dashboard serves six versioned tools over `/mcp` (Streamable HTTP) and `/api/agent/v2/tools/<name>`. They share the same per-account preferences, change cursor, and permission checks. The dedicated account sync loop uses the existing bounded HTTP executor and the separate Zhihuishu worker.
+The dashboard serves versioned tools over `/mcp` (Streamable HTTP) and `/api/agent/v2/tools/<name>`. They share the same per-account preferences, decoupled change ledger (`agent_changes.json` + `agent_snapshots.json`), canonical `entity_id`s, and three-tier permission checks (`read` / `academic_collaborate` / `full_collaborate`).
 
-Agent tokens are stored as SHA-256 hashes. A newly issued v2 token can perform reads to verify the connection. The first successful read activates the token and invalidates the account's older credentials. The download bundles provide legacy stdio and Skill clients until that account switches.
+Agent tokens are stored as SHA-256 hashes. Multiple named v2 connections coexist independently without revoking each other; each can be revoked on its own. Legacy `/api/agent/v1/*`, `agent_mcp.py`, and downloadable Skill bundles have been removed.
 
-## Dashboard V2 Schedule And Projects
+## Dashboard Schedule And Tracks
 
-Dashboard V2 keeps unified todos in the central column. Today/overdue project actions are projected into that same list and deduplicated through unified action references; there is no extra focus card above it. `/api/actions/focus` remains a data endpoint, also available under `/api/agent/v1`. The independent right-rail modules read per-user data through:
+The central column holds the unified todo list (with source/custom-tag single-row filtering and `item_type` filtering). The independent right-rail modules read per-user data through:
 
-- `/api/projects` and `/api/projects/overview` for active, paused (`archived`), and completed projects with one current next action;
-- `/api/schedule`, `/api/schedule/refresh`, and `/api/schedule/today` for courses, recurring items, one-off items, and today's deadlines.
+- `/api/tracks/overview` (with `/api/projects/*` compatibility routes) for lightweight long-term tracks backed by `projects.json` v4 metadata and `custom_todos.json` steps;
+- `/api/schedule` and `/api/schedule/today` for courses, recurring items, and independent one-off/weekly time blocks (legacy `POST /api/schedule/refresh` returns 410).
 
-`project_store.py` writes `projects.json`; `schedule_store.py` writes `course_schedule.json` and `schedule_items.json`. All three files live under `data/users/<username>/`, use the shared locked/atomic JSON helpers, and fail closed on corruption. Mutating routes remain behind the site session and global CSRF boundary.
-
-The timetable button creates a short-lived, site-session-bound noVNC browser and opens the Tongji personal-timetable URL directly. The user completes WeChat QR or SMS enhanced authentication inside that window. On confirmation, Flask connects to that container's loopback-only CDP endpoint, waits for the personal timetable, and parses only rendered `table:visible` elements. Browser-side normalization expands `rowspan` and `colspan`; the selected-course list remains authoritative for weekday, periods, weeks, and locations, while the visible timetable grid filters out stale or hidden-term course codes.
-
-The flow never persists a Tongji password. Its temporary profile is removed when the session completes, expires, or is cancelled. A failed or unauthenticated refresh leaves the previous successful course cache untouched. Frontend academic-week calculations use local calendar-day components so every Monday-through-Sunday row maps to the same week. The homepage today endpoint reads existing platform caches for deadlines; it does not issue a second upstream task refresh.
+`project_store.py` writes `projects.json`; `schedule_store.py` writes `course_schedule.json` and `schedule_items.json`. Frontend academic-week calculations use pure `Asia/Shanghai` calendar-day math (`time_semantics.py` / `schedule.js`) so every Monday-through-Sunday row maps to the same week regardless of host or browser timezone.
 
 The two right-rail components keep separate DOM, state, rendering functions, and manager views. At desktop width they share the fixed-height rail; narrower layouts move the rail below the central todo column, and mobile stacks the project and schedule cards vertically.
 

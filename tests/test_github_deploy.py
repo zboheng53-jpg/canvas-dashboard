@@ -52,6 +52,7 @@ def test_deploy_wrapper_validates_input_and_runs_the_ubuntu_installer():
     assert "rollback-release.sh" in wrapper
     assert 'name=${target#"$root/releases/"}' in wrapper
     assert 'target="$root/releases/$name"' in wrapper
+    assert "canvas-sync-worker.service" in wrapper
 
 
 def test_deploy_user_setup_grants_only_the_wrapper():

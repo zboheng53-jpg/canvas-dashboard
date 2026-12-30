@@ -7,10 +7,14 @@ from icalendar import Calendar
 
 import app as dashboard_app
 import apple_calendar
+import canvas_auth
+import haoke_client
+import http_sync
 import project_store
 import schedule_store
 import user_paths
 import zhihuishu_store
+import zhixuemeng_client
 
 
 @pytest.fixture
@@ -113,9 +117,10 @@ def test_calendar_subscription_reads_only_active_cached_tasks(calendar_client, m
         {"name": "NumPy 数组练习", "due_date": "2099-08-02"},
     )
 
-    monkeypatch.setattr(dashboard_app, "fetch_canvas_planner", lambda username: pytest.fail("calendar subscription must not fetch Canvas"))
-    monkeypatch.setattr(dashboard_app, "fetch_haoke_todos", lambda username: pytest.fail("calendar subscription must not fetch 好课"))
-    monkeypatch.setattr(dashboard_app, "fetch_zxm_assignments", lambda username: pytest.fail("calendar subscription must not fetch 智学盟"))
+    monkeypatch.setattr(http_sync, "submit_http_sync", lambda *args, **kwargs: pytest.fail("calendar subscription must not queue a refresh"))
+    monkeypatch.setattr(canvas_auth, "fetch_canvas_planner", lambda *args, **kwargs: pytest.fail("calendar subscription must not fetch Canvas"))
+    monkeypatch.setattr(haoke_client, "fetch_haoke_todos", lambda *args, **kwargs: pytest.fail("calendar subscription must not fetch 好课"))
+    monkeypatch.setattr(zhixuemeng_client, "fetch_assignments", lambda *args, **kwargs: pytest.fail("calendar subscription must not fetch 智学盟"))
 
     created = client.post("/api/apple-calendar/subscription", headers=client.csrf_headers)
 
@@ -509,7 +514,13 @@ def test_calendar_subscription_get_status_lifecycle(calendar_client, monkeypatch
 
     initial = client.get("/api/apple-calendar/subscription")
     assert initial.status_code == 200
-    assert initial.get_json() == {"ok": True, "active": False, "created_at": None}
+    initial_data = initial.get_json()
+    assert {k: initial_data[k] for k in ("ok", "active", "created_at")} == {
+        "ok": True,
+        "active": False,
+        "created_at": None,
+    }
+    assert isinstance(initial_data.get("sync_credibility"), dict)
 
     created = client.post("/api/apple-calendar/subscription", headers=client.csrf_headers)
     assert created.status_code == 200
@@ -530,7 +541,13 @@ def test_calendar_subscription_get_status_lifecycle(calendar_client, monkeypatch
 
     after_revoke = client.get("/api/apple-calendar/subscription")
     assert after_revoke.status_code == 200
-    assert after_revoke.get_json() == {"ok": True, "active": False, "created_at": None}
+    after_revoke_data = after_revoke.get_json()
+    assert {k: after_revoke_data[k] for k in ("ok", "active", "created_at")} == {
+        "ok": True,
+        "active": False,
+        "created_at": None,
+    }
+    assert isinstance(after_revoke_data.get("sync_credibility"), dict)
 
     monkeypatch.setattr(dashboard_app.settings, "APPLE_CALENDAR_ENABLED", False)
     assert client.get("/api/apple-calendar/subscription").status_code == 404

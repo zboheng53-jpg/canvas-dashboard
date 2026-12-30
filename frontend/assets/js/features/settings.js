@@ -38,6 +38,9 @@ async function revokeOtherSessions() {
 }
 
 let lastSessionActivityRequestAt = 0;
+function markSessionActivityRefreshed() {
+  lastSessionActivityRequestAt = Date.now();
+}
 function refreshSessionActivity() {
   const now = Date.now();
   if (now - lastSessionActivityRequestAt < 12 * 60 * 60 * 1000) return;

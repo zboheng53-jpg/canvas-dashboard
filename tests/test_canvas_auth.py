@@ -37,6 +37,8 @@ END:VCALENDAR
     assert items[0]["due_str"] == "2099-07-10 09:00"
     assert items[0]["due_ts"] == "2099-07-10T09:00:00+08:00"
     assert items[0]["type_raw"] == "assignment"
+    assert items[0]["item_type"] == "assignment"
+    assert items[0]["remote_status"] == "unknown"
     assert items[0]["url"] == "https://canvas.example/courses/1/assignments/123#assignment_123"
 
 
@@ -161,3 +163,98 @@ def test_feed_does_not_follow_redirects_or_log_secret_urls(tmp_path, monkeypatch
     canvas_auth.fetch_canvas_planner('alice')
     assert 'private-test-secret' not in caplog.text
     assert 'Timeout' in caplog.text
+
+
+@pytest.mark.parametrize("status_code", [401, 403])
+def test_background_refresh_marks_needs_reauth_on_401_and_403(isolated_data, monkeypatch, status_code):
+    import auth
+    import platform_sync
+
+    auth.register("alice", "password123")
+    monkeypatch.setattr(canvas_auth, "validate_feed_url", lambda _: (True, None))
+    ok, _ = canvas_auth.save_feed_url("alice", "https://canvas.tongji.edu.cn/feeds/expired.ics")
+    assert ok is True
+
+    class AuthFailResponse:
+        text = "Unauthorized"
+
+    AuthFailResponse.status_code = status_code
+    monkeypatch.setattr(canvas_auth.requests, "get", lambda *a, **kw: AuthFailResponse())
+
+    res = canvas_auth._run_background_refresh("alice")
+    assert res["ok"] is False
+    assert res["needs_reauth"] is True
+    st = platform_sync.get("alice", "canvas")
+    assert st["connection_state"] == "needs_reauth"
+    assert st["error_code"] == "needs_reauth"
+
+
+def test_background_refresh_non_auth_http_error_does_not_mark_needs_reauth(isolated_data, monkeypatch):
+    import auth
+    import platform_sync
+
+    auth.register("alice", "password123")
+    monkeypatch.setattr(canvas_auth, "validate_feed_url", lambda _: (True, None))
+    assert canvas_auth.save_feed_url("alice", "https://canvas.tongji.edu.cn/feeds/ok.ics")[0] is True
+    platform_sync.mark_connected("alice", "canvas")
+
+    class ServerErrResponse:
+        status_code = 502
+        text = "Bad Gateway"
+
+    monkeypatch.setattr(canvas_auth.requests, "get", lambda *a, **kw: ServerErrResponse())
+    res = canvas_auth._run_background_refresh("alice")
+    assert res["ok"] is False
+    assert "needs_reauth" not in res
+    st = platform_sync.get("alice", "canvas")
+    assert st["connection_state"] == "connected"
+
+
+def test_fetch_canvas_planner_retains_unfinished_within_30_days_and_excludes_local_done(tmp_path, monkeypatch):
+    from datetime import timedelta
+    from storage import read_json_file, write_json_file
+    from time_semantics import now_shanghai
+
+    ud = _user_dir(tmp_path)
+    monkeypatch.setattr(canvas_auth, "user_dir", ud)
+    monkeypatch.setattr(canvas_auth, "validate_feed_url", lambda _: (True, None))
+    write_json_file(ud("alice") / "config.json", {"calendar_feed_url": "https://canvas.example/feed.ics"})
+
+    now_dt = now_shanghai()
+    within_10d = (now_dt - timedelta(days=10)).isoformat()
+    expired_45d = (now_dt - timedelta(days=45)).isoformat()
+    write_json_file(ud("alice") / "canvas_cache.json", [
+        {"id": "canvas:assignment:keep", "title": "未完成留存", "due_ts": within_10d, "item_type": "assignment", "remote_status": "unknown"},
+        {"id": "canvas:assignment:done", "title": "本地已完成", "due_ts": within_10d, "item_type": "assignment", "remote_status": "unknown"},
+        {"id": "canvas:assignment:hidden", "title": "本地已忽略", "due_ts": within_10d, "item_type": "assignment", "remote_status": "unknown"},
+        {"id": "canvas:assignment:old", "title": "超30天", "due_ts": expired_45d, "item_type": "assignment", "remote_status": "unknown"},
+    ])
+    canvas_auth.save_state("alice", {
+        "completed": ["canvas:assignment:done"],
+        "hidden": ["canvas:assignment:hidden"],
+        "deleted": [],
+        "highlighted": [],
+        "overrides": {},
+    })
+
+    class Response:
+        status_code = 200
+        text = """BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:fresh-uid
+SUMMARY:Fresh Canvas Task
+URL:https://canvas.example/#assignment_999
+DTSTART:20990710T010000Z
+END:VEVENT
+END:VCALENDAR
+"""
+
+    monkeypatch.setattr(canvas_auth.requests, "get", lambda *a, **kw: Response())
+    res = canvas_auth.fetch_canvas_planner("alice")
+    assert res["ok"] is True
+    by_id = {it["id"]: it for it in read_json_file(ud("alice") / "canvas_cache.json", [])}
+    assert set(by_id) == {"canvas:assignment:keep", "canvas:assignment:999"}
+    assert by_id["canvas:assignment:keep"]["retained_after_upstream_drop"] is True
+    assert by_id["canvas:assignment:999"]["item_type"] == "assignment"
+    assert by_id["canvas:assignment:999"]["remote_status"] == "unknown"

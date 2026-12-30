@@ -86,7 +86,7 @@ function normalizeTrackStep(step, trackId, isLegacy = false) {
     highlighted: Boolean(step.highlighted ?? step.flagged),
     track_id: step.track_id ?? trackId,
     track_order: step.track_order ?? step.sort_order ?? 0,
-    ref: step.ref || (id != null ? (isLegacy ? `project:${trackId}:${id}` : `custom:${id}`) : ""),
+    ref: step.canonical_ref || step.alt_ref || step.ref || (id != null ? (isLegacy ? `project:${trackId}:${id}` : `custom:${id}`) : ""),
   };
 }
 
@@ -265,14 +265,16 @@ async function fetchProjectTodos() {
   try {
     const data = await trackRequest("/api/projects/todos");
     if (requestId !== projectTodosRequest) return;
-    const items = data.items || [];
+    if (!Array.isArray(data.items)) throw new Error('主线待办读取失败');
+    const items = data.items;
+    setWorkspaceTodoReadError('project', false);
     if (typeof projectItems !== "undefined") {
       if (JSON.stringify(items) === JSON.stringify(projectItems)) return;
       projectItems = items;
     }
   } catch (error) {
     if (requestId !== projectTodosRequest) return;
-    if (typeof projectItems !== "undefined") projectItems = [];
+    setWorkspaceTodoReadError('project', true);
     console.error("Failed to fetch project todos:", error);
   }
   if (typeof renderUnifiedList === "function") renderUnifiedList();
@@ -855,8 +857,16 @@ async function saveTrackEditor(event) {
 }
 
 // Legacy compatibility helpers called from todos.js for project-sourced items
+function projectTodoStepUrl(projectId, taskId) {
+  const url = `/api/projects/${projectId}/tasks/${taskId}`;
+  const canonical = typeof projectItems !== 'undefined' && projectItems.some(item =>
+    Number(item.project_id) === Number(projectId) && item.todo_id != null && Number(item.todo_id) === Number(taskId)
+  );
+  return canonical ? `${url}?by=todo_id` : url;
+}
+
 async function toggleProjectTodoFlag(projectId, taskId, kind, current) {
-  const url = kind === "project_due" ? `/api/tracks/${projectId}` : `/api/projects/${projectId}/tasks/${taskId}`;
+  const url = kind === "project_due" ? `/api/tracks/${projectId}` : projectTodoStepUrl(projectId, taskId);
   const fallback = kind === "project_due" ? `/api/projects/${projectId}` : null;
   const payload = kind === "project_due" ? { due_highlighted: !current } : { highlighted: !current };
   try {
@@ -896,7 +906,8 @@ async function deleteProjectTodo(projectId, taskId, kind) {
     }
     return;
   }
-  await deleteTrackStep(projectId, taskId, "", `project:${projectId}:${taskId}`);
+  const step = projectItems.find(item => Number(item.project_id) === Number(projectId) && Number(item.todo_id ?? item.task_id) === Number(taskId));
+  await deleteTrackStep(projectId, taskId, "", step?.alt_ref || `project:${projectId}:${taskId}`);
 }
 
 function startProjectTodoDueEdit(button) {
@@ -922,7 +933,7 @@ function startProjectTodoDueEdit(button) {
           body: JSON.stringify({ due_date: input.value || null }),
         });
       } else {
-        await trackRequest(`/api/projects/${projectId}/tasks/${taskId}`, {
+        await trackRequest(projectTodoStepUrl(projectId, taskId), {
           method: "PUT",
           body: JSON.stringify({ due_date: input.value || null }),
         });
@@ -959,7 +970,12 @@ if (trackEditorEl && window.uiDialog?.bindDialog) {
   });
 }
 
-if (!(window.location.protocol === "file:" || window.location.hostname === "") || window.__OPEN_DESIGN_PREVIEW__) {
-  loadProjectOverview();
-  fetchProjectTodos();
+function applyProjectBootstrap(projectsBundle) {
+  if (!projectsBundle) return;
+  if (projectsBundle.overview) {
+    renderProjectOverview(projectsBundle.overview, false);
+  }
+  if (Array.isArray(projectsBundle.todos) && typeof projectItems !== "undefined") {
+    projectItems = projectsBundle.todos;
+  }
 }

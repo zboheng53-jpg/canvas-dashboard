@@ -3,6 +3,7 @@ from services import workspace as workspace_service
 import pytest
 
 import app as dashboard_app
+import haoke_client
 
 
 @pytest.fixture
@@ -36,11 +37,11 @@ def test_haoke_todos_returns_stale_cache_and_starts_refresh(client_with_user, mo
             "stale": True,
         },
     )
-    monkeypatch.setattr(dashboard_app, "start_haoke_background_refresh", lambda username: refreshed.append(username) or True)
+    monkeypatch.setattr(dashboard_app, "start_haoke_background_refresh", lambda username, **kwargs: refreshed.append(username) or True)
     # The endpoint reports the polling flag from the live refresh registry, not
     # from the cache snapshot it read before submitting the job.
     monkeypatch.setattr(dashboard_app, "is_haoke_refreshing", lambda username: bool(refreshed))
-    monkeypatch.setattr(dashboard_app, "fetch_haoke_todos", lambda username: fetched.append(username) or {"ok": True, "data": []})
+    monkeypatch.setattr(haoke_client, "fetch_haoke_todos", lambda username, **kwargs: fetched.append(username) or {"ok": True, "data": []})
     monkeypatch.setattr(dashboard_app, "load_haoke_state", lambda username: {"hidden": [], "highlighted": [], "deleted": []})
     monkeypatch.setattr(dashboard_app, "save_haoke_state", lambda username, state: None)
 
@@ -72,9 +73,9 @@ def test_haoke_todos_reports_refreshing_when_stale_refresh_already_active(client
             "refreshing": True,
         },
     )
-    monkeypatch.setattr(dashboard_app, "start_haoke_background_refresh", lambda username: False)
+    monkeypatch.setattr(dashboard_app, "start_haoke_background_refresh", lambda username, **kwargs: False)
     monkeypatch.setattr(dashboard_app, "is_haoke_refreshing", lambda username: True)
-    monkeypatch.setattr(dashboard_app, "fetch_haoke_todos", lambda username: pytest.fail("stale cache should not fetch"))
+    monkeypatch.setattr(haoke_client, "fetch_haoke_todos", lambda username, **kwargs: pytest.fail("stale cache should not fetch"))
     monkeypatch.setattr(dashboard_app, "load_haoke_state", lambda username: {"hidden": [], "highlighted": [], "deleted": []})
 
     resp = client_with_user.get("/api/haoke/todos")
@@ -91,7 +92,7 @@ def test_haoke_cache_only_reports_stopped_job_without_restarting_stale_refresh(c
     monkeypatch.setattr(dashboard_app, "get_haoke_cached_todos", lambda username: {
         "ok": True, "data": [], "cached": True, "stale": True, "refreshing": False})
     monkeypatch.setattr(dashboard_app, "start_haoke_background_refresh", lambda username: pytest.fail("poll must not restart a failed job"))
-    monkeypatch.setattr(dashboard_app, "fetch_haoke_todos", lambda username: pytest.fail("poll must not contact upstream"))
+    monkeypatch.setattr(haoke_client, "fetch_haoke_todos", lambda username, **kwargs: pytest.fail("poll must not contact upstream"))
     monkeypatch.setattr(dashboard_app, "load_haoke_state", lambda username: {"hidden": [], "highlighted": [], "deleted": []})
     result = client_with_user.get("/api/haoke/todos?cache_only=1").get_json()
     assert result["stale"] is True
@@ -113,8 +114,8 @@ def test_haoke_todos_returns_fresh_cache_without_refresh(client_with_user, monke
             "stale": False,
         },
     )
-    monkeypatch.setattr(dashboard_app, "start_haoke_background_refresh", lambda username: refreshed.append(username) or True)
-    monkeypatch.setattr(dashboard_app, "fetch_haoke_todos", lambda username: pytest.fail("fresh cache should not fetch"))
+    monkeypatch.setattr(dashboard_app, "start_haoke_background_refresh", lambda username, **kwargs: refreshed.append(username) or True)
+    monkeypatch.setattr(haoke_client, "fetch_haoke_todos", lambda username, **kwargs: pytest.fail("fresh cache should not fetch"))
     monkeypatch.setattr(dashboard_app, "load_haoke_state", lambda username: {"hidden": [], "highlighted": [], "deleted": []})
 
     resp = client_with_user.get("/api/haoke/todos")
@@ -131,9 +132,9 @@ def test_haoke_todos_returns_pending_when_cache_missing(client_with_user, monkey
     refreshed = []
     monkeypatch.setattr(dashboard_app, "has_haoke_credentials", lambda username: True)
     monkeypatch.setattr(dashboard_app, "get_haoke_cached_todos", lambda username: None)
-    monkeypatch.setattr(dashboard_app, "start_haoke_background_refresh", lambda username: refreshed.append(username) or True)
+    monkeypatch.setattr(dashboard_app, "start_haoke_background_refresh", lambda username, **kwargs: refreshed.append(username) or True)
     monkeypatch.setattr(dashboard_app, "is_haoke_refreshing", lambda username: bool(refreshed))
-    monkeypatch.setattr(dashboard_app, "fetch_haoke_todos", lambda username: pytest.fail("cold cache must not fetch synchronously"))
+    monkeypatch.setattr(haoke_client, "fetch_haoke_todos", lambda username, **kwargs: pytest.fail("cold cache must not fetch synchronously"))
     monkeypatch.setattr(dashboard_app, "load_haoke_state", lambda username: {"hidden": [], "highlighted": [], "deleted": []})
 
     resp = client_with_user.get("/api/haoke/todos")
@@ -165,11 +166,7 @@ def test_haoke_todos_adds_error_code_when_fetch_fails(client_with_user, monkeypa
 
 def test_haoke_todos_uses_setup_error_code_when_credentials_missing(client_with_user, monkeypatch):
     monkeypatch.setattr(dashboard_app, "has_haoke_credentials", lambda username: False)
-    monkeypatch.setattr(
-        dashboard_app,
-        "fetch_haoke_todos",
-        lambda username: {"ok": False, "error": "setup required", "data": [], "need_setup": True},
-    )
+    monkeypatch.setattr(haoke_client, "fetch_haoke_todos", lambda username, **kwargs: pytest.fail("setup must use local state"))
     monkeypatch.setattr(dashboard_app, "load_haoke_state", lambda username: {"hidden": [], "highlighted": [], "deleted": []})
 
     resp = client_with_user.get("/api/haoke/todos")

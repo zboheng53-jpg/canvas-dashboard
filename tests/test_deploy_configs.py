@@ -223,3 +223,92 @@ def test_https_enable_script_gates_dns_certificate_and_secure_cookie():
     assert "nginx -t" in script
     assert "--resolve \"$domain:443:127.0.0.1\"" in script
     assert "--resolve \"$domain:80:127.0.0.1\"" in script
+
+
+def test_phase4_gunicorn_and_sync_worker_systemd_units():
+    repo_root = Path(__file__).parents[1]
+    web = (repo_root / "deploy" / "canvas-dashboard.service").read_text(encoding="utf-8")
+    sync_worker = (repo_root / "deploy" / "canvas-sync-worker.service").read_text(encoding="utf-8")
+    reqs = (repo_root / "requirements.txt").read_text(encoding="utf-8")
+
+    # Safe single-worker default (1 worker x 16 gthreads) configurable via env vars;
+    # Environment= defaults must precede EnvironmentFile= so /etc/canvas-dashboard/canvas-dashboard.env can override.
+    assert "-m gunicorn" in web
+    assert "Environment=CANVAS_DASHBOARD_WEB_WORKERS=1" in web
+    assert "Environment=CANVAS_DASHBOARD_WEB_THREADS=16" in web
+    assert web.index("Environment=CANVAS_DASHBOARD_WEB_WORKERS=1") < web.index(
+        "EnvironmentFile=-/etc/canvas-dashboard/canvas-dashboard.env"
+    )
+    assert web.index("Environment=CANVAS_DASHBOARD_WEB_THREADS=16") < web.index(
+        "EnvironmentFile=-/etc/canvas-dashboard/canvas-dashboard.env"
+    )
+    assert "--workers ${CANVAS_DASHBOARD_WEB_WORKERS}" in web
+    assert "--threads ${CANVAS_DASHBOARD_WEB_THREADS}" in web
+    assert "--workers 2" not in web
+    # Systemd ExecStart does not support POSIX ':-' default expansion syntax.
+    assert ":-" not in web
+    assert "--worker-class gthread" in web
+    assert "app:app" in web
+    # Comment documents SQLite migration prerequisite for enabling multi-worker mode
+    assert "_tasks" in web and "_pending_iam_sessions" in web and "SQLite" in web
+
+    # Standalone async sync worker aligned with main service security, graceful SIGTERM & logging
+    assert "WorkingDirectory=/home/ubuntu/canvas-dashboard/current" in sync_worker
+    assert "Environment=CANVAS_SYNC_WORKER_POLL_INTERVAL=2.0" in sync_worker
+    assert sync_worker.index("Environment=CANVAS_SYNC_WORKER_POLL_INTERVAL=2.0") < sync_worker.index(
+        "EnvironmentFile=-/etc/canvas-dashboard/canvas-dashboard.env"
+    )
+    assert "EnvironmentFile=-/etc/canvas-dashboard/canvas-dashboard.env" in sync_worker
+    assert "EnvironmentFile=-/home/ubuntu/canvas-dashboard/current/release.env" in sync_worker
+    assert (
+        "ExecStart=/home/ubuntu/canvas-dashboard/current/.venv/bin/python sync_worker.py "
+        "--poll-interval ${CANVAS_SYNC_WORKER_POLL_INTERVAL}"
+    ) in sync_worker
+    assert "KillSignal=SIGTERM" in sync_worker
+    assert "TimeoutStopSec=30" in sync_worker
+    assert "SyslogIdentifier=canvas-sync-worker" in sync_worker
+    for hardening in (
+        "UMask=0077",
+        "PrivateTmp=true",
+        "ProtectKernelTunables=true",
+        "ProtectKernelModules=true",
+        "ProtectControlGroups=true",
+        "RestrictSUIDSGID=true",
+        "LockPersonality=true",
+        "NoNewPrivileges=true",
+    ):
+        assert hardening in web
+        assert hardening in sync_worker
+
+    assert "gunicorn" in reqs
+    assert "httpx" in reqs
+
+
+def test_phase4_install_and_rollback_manage_sync_worker_controllably():
+    repo_root = Path(__file__).parents[1]
+    install = (repo_root / "deploy" / "install-release.sh").read_text(encoding="utf-8")
+    rollback = (repo_root / "deploy" / "rollback-release.sh").read_text(encoding="utf-8")
+
+    for script in (install, rollback):
+        assert "canvas-sync-worker.service" in script
+        assert "CANVAS_SYNC_WORKER_ENABLED" in script
+        assert "systemctl enable canvas-sync-worker.service" in script
+        assert "systemctl restart canvas-sync-worker.service" in script
+        assert "systemctl disable --now canvas-sync-worker.service" in script
+    assert "systemctl is-active --quiet canvas-sync-worker.service" in install
+
+
+def test_phase4_run_backup_uses_sqlite_online_hot_backup_when_app_db_exists():
+    repo_root = Path(__file__).parents[1]
+    runner = (repo_root / "deploy" / "run-backup.sh").read_text(encoding="utf-8")
+
+    assert '[ -f "$root/data/app.db" ]' in runner
+    assert "sqlite3" in runner
+    assert ".backup(" in runner
+    # Hot backup path must not stop services before staging; legacy else branch still stops services.
+    hot_branch = runner.split('[ -f "$root/data/app.db" ]', 1)[1].split("\nelse\n", 1)[0]
+    legacy_branch = runner.split("\nelse\n", 1)[1]
+    assert "systemctl stop" not in hot_branch
+    assert "systemctl stop canvas-dashboard.service zhihuishu-worker.service" in legacy_branch
+    assert "--data-dir \"$staging_dir\"" in hot_branch
+    assert "create-recovery-guard" in runner

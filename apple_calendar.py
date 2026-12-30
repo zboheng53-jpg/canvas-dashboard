@@ -2,13 +2,14 @@
 import hmac
 import hashlib
 import secrets
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from storage import locked_json_update, read_json_file
+from time_semantics import SHANGHAI_TZ, now_shanghai, parse_due, to_shanghai
 from user_paths import DATA_DIR, user_dir
 
-CST = timezone(timedelta(hours=8))
+CST = SHANGHAI_TZ
 
 
 def _token_file(username: str) -> Path:
@@ -21,7 +22,7 @@ def _token_hash(token: str) -> str:
 
 def create_token(username: str) -> str:
     token = secrets.token_urlsafe(32)
-    created_at = datetime.now(CST).isoformat()
+    created_at = now_shanghai().isoformat()
 
     def replace_token(_data):
         return {"token_hash": _token_hash(token), "created_at": created_at}
@@ -113,12 +114,40 @@ SOURCE_CATEGORIES = {
 }
 
 
+def _calendar_credibility_desc(credibility: dict | None, category: str = "all") -> str | None:
+    if not isinstance(credibility, dict) or category not in ("all", "assignments"):
+        return None
+    evaluation = credibility.get("evaluation") if isinstance(credibility.get("evaluation"), dict) else credibility
+    if not isinstance(evaluation, dict):
+        return None
+    ineligible = list(credibility.get("ineligible_sources") or [])
+    issues = list(evaluation.get("issues") or [])
+    if evaluation.get("has_unconfirmed") or ineligible:
+        parts = [str(issue["message"]) for issue in issues if isinstance(issue, dict) and issue.get("message")]
+        covered = {issue.get("platform") for issue in issues if isinstance(issue, dict)}
+        if ineligible:
+            import sync_credibility
+
+            for src in ineligible:
+                if src not in covered:
+                    label = sync_credibility.PLATFORM_LABELS.get(src, src)
+                    parts.append(f"{label}暂未纳入日历")
+        if parts:
+            return "部分平台尚未确认：" + "；".join(dict.fromkeys(parts))
+    if evaluation.get("configured_sources"):
+        return "所有已连接平台均已完整同步"
+    return "Canvas Dashboard 日历订阅"
+
+
 def build_calendar(
     username: str,
     items: list[dict],
     now: datetime,
     cal_name: str | None = None,
     cal_color: str | None = None,
+    *,
+    credibility: dict | None = None,
+    category: str = "all",
 ) -> str:
     del username
     now_utc = now.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -134,6 +163,9 @@ def build_calendar(
     resolved_calname = cal_name or "Canvas Dashboard"
     lines.append(f"X-WR-CALNAME:{_escape_ics(resolved_calname)}")
     lines.append(f"NAME:{_escape_ics(resolved_calname)}")
+    cal_desc = _calendar_credibility_desc(credibility, category=category)
+    if cal_desc:
+        lines.append(f"X-WR-CALDESC:{_escape_ics(cal_desc)}")
     if cal_color:
         lines.append(f"X-APPLE-CALENDAR-COLOR:{cal_color}")
 
@@ -160,27 +192,21 @@ def build_calendar(
         end_dt = item.get("end_dt")
         due_ts = item.get("due_ts")
         due_date = item.get("due_date")
+        due_date_only = bool(item.get("due_date_only"))
         deadline_at = None
-        # A date without a clock is an all-day deadline, not midnight.
-        if isinstance(due_ts, str) and len(due_ts) == 10:
-            due_date, due_ts = due_ts, None
         if start_dt:
             try:
                 if isinstance(start_dt, str):
                     start_at = datetime.fromisoformat(start_dt.replace("Z", "+00:00"))
                 else:
                     start_at = start_dt
-                if start_at.tzinfo is None:
-                    start_at = start_at.replace(tzinfo=CST)
-                start_at = start_at.astimezone(CST)
+                start_at = to_shanghai(start_at)
                 if end_dt:
                     if isinstance(end_dt, str):
                         end_at = datetime.fromisoformat(end_dt.replace("Z", "+00:00"))
                     else:
                         end_at = end_dt
-                    if end_at.tzinfo is None:
-                        end_at = end_at.replace(tzinfo=CST)
-                    end_at = end_at.astimezone(CST)
+                    end_at = to_shanghai(end_at)
                 else:
                     end_at = start_at + timedelta(hours=1)
             except (ValueError, TypeError):
@@ -189,34 +215,32 @@ def build_calendar(
                 f"DTSTART;TZID=Asia/Shanghai:{start_at.strftime('%Y%m%dT%H%M%S')}",
                 f"DTEND;TZID=Asia/Shanghai:{end_at.strftime('%Y%m%dT%H%M%S')}",
             ])
-        elif due_ts:
-            try:
-                due_at = datetime.fromisoformat(str(due_ts).replace("Z", "+00:00"))
-            except ValueError:
-                continue
-            if due_at.tzinfo is None:
-                due_at = due_at.replace(tzinfo=CST)
-            due_at = due_at.astimezone(CST)
-            deadline_at = due_at
-            # DTEND is exclusive: ending at midnight belongs to the previous day.
-            marker_end = due_at.replace(second=0, microsecond=0)
-            marker_start = marker_end - timedelta(minutes=1)
-            event_lines.extend([
-                f"DTSTART;TZID=Asia/Shanghai:{marker_start.strftime('%Y%m%dT%H%M%S')}",
-                f"DTEND;TZID=Asia/Shanghai:{marker_end.strftime('%Y%m%dT%H%M%S')}",
-                "TRANSP:TRANSPARENT",
-            ])
-        elif due_date:
-            try:
-                due_day = date.fromisoformat(str(due_date))
-            except ValueError:
-                continue
-            event_lines.extend([
-                f"DTSTART;VALUE=DATE:{due_day.strftime('%Y%m%d')}",
-                f"DTEND;VALUE=DATE:{(due_day + timedelta(days=1)).strftime('%Y%m%d')}",
-            ])
         else:
-            continue
+            if due_ts is not None:
+                spec = parse_due(due_ts, kind_hint="date_only" if due_date_only else None)
+            elif due_date is not None:
+                spec = parse_due(due_date, kind_hint="date_only")
+            else:
+                continue
+
+            if spec.kind == "date_only" and spec.due_day is not None:
+                due_day = spec.due_day
+                event_lines.extend([
+                    f"DTSTART;VALUE=DATE:{due_day.strftime('%Y%m%d')}",
+                    f"DTEND;VALUE=DATE:{(due_day + timedelta(days=1)).strftime('%Y%m%d')}",
+                ])
+            elif spec.kind == "exact_dt" and spec.effective_dt is not None:
+                deadline_at = spec.original_dt or spec.effective_dt
+                # DTEND is exclusive: ending at midnight belongs to the previous day.
+                marker_end = deadline_at.replace(second=0, microsecond=0)
+                marker_start = marker_end - timedelta(minutes=1)
+                event_lines.extend([
+                    f"DTSTART;TZID=Asia/Shanghai:{marker_start.strftime('%Y%m%dT%H%M%S')}",
+                    f"DTEND;TZID=Asia/Shanghai:{marker_end.strftime('%Y%m%dT%H%M%S')}",
+                    "TRANSP:TRANSPARENT",
+                ])
+            else:
+                continue
 
         event_lines.append(f"SUMMARY:{_escape_ics(str(item.get('title') or 'Untitled task'))}")
         if item.get("location"):
@@ -228,6 +252,10 @@ def build_calendar(
                 "日历显示为截止前一分钟，提醒设在截止前一小时。"
             )
             description = f"{deadline_note}\n{description}" if description else deadline_note
+        sync_warning = item.get("_sync_warning")
+        if sync_warning:
+            warning_line = f"同步提醒：{sync_warning}"
+            description = f"{description}\n{warning_line}" if description else warning_line
         if description:
             event_lines.append(f"DESCRIPTION:{_escape_ics(description)}")
         if deadline_at is not None:

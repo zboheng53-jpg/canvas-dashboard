@@ -1,11 +1,14 @@
 """One bounded HTTP budget for all accounts and platforms (one Web process)."""
+from contextvars import ContextVar
 import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 import auth
+import platform_sync
 import settings
+import sync_credibility
 from runtime_metrics import event
 from storage import write_json_file
 from user_paths import DATA_DIR
@@ -13,14 +16,54 @@ from user_paths import DATA_DIR
 logger = logging.getLogger(__name__)
 HTTP_SYNC_MAX_WORKERS = settings.HTTP_SYNC_MAX_WORKERS
 HTTP_SYNC_MAX_JOBS = settings.HTTP_SYNC_MAX_JOBS
+SNAPSHOT_PERSIST_INTERVAL_SECONDS = 5.0
 _executor = ThreadPoolExecutor(max_workers=HTTP_SYNC_MAX_WORKERS, thread_name_prefix="http-sync")
 _lock = threading.Lock()
 _active_jobs = {}
 _platforms = {}
+_current_attempt: ContextVar[tuple[int, str] | None] = ContextVar("_http_sync_attempt", default=None)
+_snapshot_lock = threading.Lock()
+_latest_snapshot = None
+_last_persist_at = 0.0
+_pending_persist = None
+_snapshot_event = threading.Event()
+_snapshot_thread = None
+
+
+def _snapshot_writer_loop():
+    while True:
+        _snapshot_event.wait()
+        _snapshot_event.clear()
+        with _snapshot_lock:
+            item = _pending_persist
+            globals()["_pending_persist"] = None
+        if item is None:
+            continue
+        target_path, payload = item
+        try:
+            write_json_file(target_path, payload, fsync=False)
+        except OSError:
+            logger.warning("Could not save HTTP queue metrics")
+
+
+def _ensure_snapshot_writer():
+    global _snapshot_thread
+    if _snapshot_thread is None or not _snapshot_thread.is_alive():
+        _snapshot_thread = threading.Thread(
+            target=_snapshot_writer_loop,
+            name="http-sync-snapshot",
+            daemon=True,
+        )
+        _snapshot_thread.start()
 
 
 def get_account_identity(username):
     return auth.session_identity(username)
+
+
+def current_sync_attempt() -> tuple[int, str] | None:
+    """Return ``(attempt_seq, attempt_started_at)`` for the active http_sync worker job, if any."""
+    return _current_attempt.get()
 
 
 def is_refreshing(username, platform, job_type="refresh"):
@@ -48,16 +91,40 @@ def snapshot():
         }
 
 
-def _record_snapshot():
-    # The independent monitor can inspect this without importing a Web executor.
-    try:
-        write_json_file(DATA_DIR / "runtime_sync_snapshot.json", {"at": time.time(), **snapshot()})
-    except OSError:
-        logger.warning("Could not save HTTP queue metrics")
+get_snapshot = snapshot
+
+
+def _record_snapshot(*, force: bool = False):
+    """Keep live snapshot in memory and throttle non-blocking disk persistence."""
+    global _latest_snapshot, _last_persist_at, _pending_persist
+    payload = {"at": time.time(), **snapshot()}
+    now = time.monotonic()
+    should_persist = False
+    with _snapshot_lock:
+        _latest_snapshot = payload
+        if force or (now - _last_persist_at) >= SNAPSHOT_PERSIST_INTERVAL_SECONDS:
+            _last_persist_at = now
+            should_persist = True
+            if not force:
+                _pending_persist = (DATA_DIR / "runtime_sync_snapshot.json", payload)
+                _ensure_snapshot_writer()
+    if force:
+        try:
+            write_json_file(DATA_DIR / "runtime_sync_snapshot.json", payload, fsync=False)
+        except OSError:
+            logger.warning("Could not save HTTP queue metrics")
+    elif should_persist:
+        _snapshot_event.set()
+
+
+def flush_snapshot():
+    """Synchronously persist the latest sync snapshot without fsync."""
+    _record_snapshot(force=True)
 
 
 def submit_http_sync(username, platform, sync_fn, is_connected_fn=None, *,
-                     job_type="refresh", write_check=None, system=False, on_finished=None):
+                     job_type="refresh", write_check=None, system=False, on_finished=None,
+                     retry_reauth=False, attempt_seq=None, attempt_started_at=None):
     if not system:
         auth.check_operation_identity(username)
     identity = None if system else get_account_identity(username)
@@ -65,8 +132,20 @@ def submit_http_sync(username, platform, sync_fn, is_connected_fn=None, *,
         auth.check_operation_identity(username)
     if identity is None and not system:
         return False
+    check_reauth = not system and job_type == "refresh" and platform in platform_sync.PLATFORMS and not retry_reauth
+    if check_reauth and platform_sync.get(username, platform)["connection_state"] == "needs_reauth":
+        return False
+    if attempt_seq is None or attempt_started_at is None:
+        alloc_seq, alloc_started = platform_sync.begin_sync_attempt()
+        attempt_seq = alloc_seq if attempt_seq is None else attempt_seq
+        attempt_started_at = alloc_started if attempt_started_at is None else attempt_started_at
     key = (username, platform, job_type)
-    job = {"state": "queued", "at": time.monotonic()}
+    job = {
+        "state": "queued",
+        "at": time.monotonic(),
+        "attempt_seq": attempt_seq,
+        "attempt_started_at": attempt_started_at,
+    }
     with _lock:
         if key in _active_jobs or len(_active_jobs) >= HTTP_SYNC_MAX_JOBS:
             return False
@@ -79,10 +158,13 @@ def submit_http_sync(username, platform, sync_fn, is_connected_fn=None, *,
     def worker():
         started = time.monotonic()
         state = "cancelled"
+        attempt_token = _current_attempt.set((attempt_seq, attempt_started_at))
         try:
             with auth.identity_scope(username, identity, write_check):
                 if not system:
                     auth.check_operation_identity(username)
+                if check_reauth and platform_sync.get(username, platform)["connection_state"] == "needs_reauth":
+                    return
                 if is_connected_fn and not is_connected_fn(username):
                     return
                 if write_check and not write_check():
@@ -93,16 +175,26 @@ def submit_http_sync(username, platform, sync_fn, is_connected_fn=None, *,
                       queue_seconds=round(started - job["at"], 3))
                 _record_snapshot()
                 result = sync_fn()
-                state = "failed" if isinstance(result, dict) and (
-                    result.get("ok") is False or result.get("sync_complete") is False
-                    or result.get("stale") or result.get("cached")
-                ) else "success"
+                if isinstance(result, sync_credibility.SyncOutcome):
+                    state = "success" if result.is_complete else "failed"
+                elif isinstance(result, dict):
+                    if result.get("committed") is False and result.get("reason") in (
+                        "stale_attempt",
+                        "identity_changed",
+                        "revision_changed",
+                    ):
+                        state = "cancelled"
+                    else:
+                        state = "failed" if not platform_sync.is_complete_result(result) else "success"
+                else:
+                    state = "success"
         except auth.AccountIdentityChanged:
             state = "cancelled"
         except Exception as exc:
             state = "failed"
             logger.warning("HTTP sync failed: platform=%s error_type=%s", platform, type(exc).__name__)
         finally:
+            _current_attempt.reset(attempt_token)
             if on_finished:
                 try:
                     on_finished()

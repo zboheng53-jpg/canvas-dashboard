@@ -18,6 +18,7 @@ assuming there is room left.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -54,15 +55,142 @@ _CAPACITY_REASONS = frozenset(
 )
 
 _CACHE_TTL_SECONDS = 2.0
+_LOGIN_SLOTS_TTL_SECONDS = 5.0
+_PLATFORM_FULL_RESCAN_INTERVAL_SECONDS = 30.0
 _TOUCH_MIN_INTERVAL_SECONDS = 60 * 60
 _PRESENCE_RETENTION_DAYS = 90
+_MAX_CACHED_ROOTS = 16
 
 _cache_lock = threading.Lock()
 _cache = {"key": None, "at": 0.0, "value": None}
+_mutation_seq = 0
+_index_lock = threading.Lock()
+# root_key -> {"users_dir_mtime_ns": int | None, "per_user": dict[str, int], "total": int,
+#              "dirty_users": set[str], "last_full_scan_at": float}
+_platform_index: dict[str, dict] = {}
+# root_key -> {"sig": tuple | None, "seen": dict}
+_presence_cache: dict[str, dict] = {}
+# root_key -> {"sig": tuple, "total_users": int, "active_timestamps": list[datetime]}
+_users_activity_cache: dict[str, dict] = {}
+# root_key -> {"at": float, "max_sessions": int, "value": dict}
+_login_slots_cache: dict[str, dict] = {}
 _touch_lock = threading.Lock()
 _last_touch: dict[tuple[str, str], float] = {}
 _latch_lock = threading.Lock()
 _last_latch: dict[str, tuple] = {}
+
+
+def _root_key(root: Path) -> str:
+    return os.path.normcase(os.path.abspath(root))
+
+
+def _stat_sig(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
+
+def _count_connected_in_data(data) -> int:
+    platforms = data.get("platforms", {}) if isinstance(data, dict) else {}
+    if not isinstance(platforms, dict):
+        return 0
+    return sum(
+        1
+        for value in platforms.values()
+        if isinstance(value, dict) and value.get("connection_state") == "connected"
+    )
+
+
+def _bump_mutation_seq() -> None:
+    global _mutation_seq
+    with _cache_lock:
+        _mutation_seq += 1
+
+
+def notify_users_changed(root: Path | None = None) -> None:
+    """Called when users.json is written or deleted."""
+    if root is not None:
+        key = _root_key(root)
+        with _index_lock:
+            _users_activity_cache.pop(key, None)
+    else:
+        with _index_lock:
+            _users_activity_cache.clear()
+    _bump_mutation_seq()
+
+
+def notify_presence_changed(root: Path | None = None) -> None:
+    """Called when .capacity_presence.json is written or deleted."""
+    if root is not None:
+        key = _root_key(root)
+        with _index_lock:
+            _presence_cache.pop(key, None)
+            _users_activity_cache.pop(key, None)
+    else:
+        with _index_lock:
+            _presence_cache.clear()
+            _users_activity_cache.clear()
+    _bump_mutation_seq()
+
+
+def notify_user_changed(root: Path, username: str) -> None:
+    """Called when a user directory is added, removed, or isolated."""
+    key = _root_key(root)
+    with _index_lock:
+        entry = _platform_index.get(key)
+        if entry is not None:
+            entry["dirty_users"].add(username)
+            entry["users_dir_mtime_ns"] = None
+        _users_activity_cache.pop(key, None)
+        _login_slots_cache.pop(key, None)
+    _bump_mutation_seq()
+
+
+def notify_platform_status_changed(path: Path, *, data=None, deleted: bool = False) -> None:
+    """Incrementally update connected platform count when platform_sync_status.json changes."""
+    path = Path(path)
+    # Expected layout: <root>/users/<username>/platform_sync_status.json
+    try:
+        user_folder = path.parent
+        users_dir = user_folder.parent
+        if users_dir.name != "users":
+            return
+        root = users_dir.parent
+        username = user_folder.name
+    except Exception:
+        return
+    key = _root_key(root)
+    with _index_lock:
+        entry = _platform_index.get(key)
+        if entry is not None:
+            if deleted:
+                old = entry["per_user"].pop(username, 0)
+                entry["total"] = max(0, entry["total"] - old)
+                entry["dirty_users"].discard(username)
+            elif data is not None:
+                new_count = _count_connected_in_data(data)
+                old = entry["per_user"].get(username, 0)
+                entry["per_user"][username] = new_count
+                entry["total"] = max(0, entry["total"] + (new_count - old))
+                entry["dirty_users"].discard(username)
+            else:
+                entry["dirty_users"].add(username)
+    _bump_mutation_seq()
+
+
+def notify_login_slots_changed(path: Path | None = None) -> None:
+    """Invalidate cached informational login_slots snapshot."""
+    with _index_lock:
+        if path is None:
+            _login_slots_cache.clear()
+        else:
+            p = Path(path)
+            if p.parent.parent.name == "users":
+                _login_slots_cache.pop(_root_key(p.parent.parent.parent), None)
+            else:
+                _login_slots_cache.pop(_root_key(p.parent), None)
 
 
 @dataclass(frozen=True)
@@ -155,10 +283,26 @@ def thresholds() -> dict:
     }
 
 
-def _presence(root: Path) -> dict:
-    data = read_json_file(root / PRESENCE_FILE, {})
+def _presence(root: Path) -> tuple[tuple[int, int, int] | None, dict]:
+    path = root / PRESENCE_FILE
+    sig = _stat_sig(path)
+    key = _root_key(root)
+    if sig is None:
+        with _index_lock:
+            _presence_cache.pop(key, None)
+        return None, {}
+    with _index_lock:
+        cached = _presence_cache.get(key)
+        if cached is not None and cached["sig"] == sig:
+            return sig, cached["seen"]
+    data = read_json_file(path, {})
     seen = data.get("seen", {}) if isinstance(data, dict) else {}
-    return seen if isinstance(seen, dict) else {}
+    seen = seen if isinstance(seen, dict) else {}
+    with _index_lock:
+        if len(_presence_cache) >= _MAX_CACHED_ROOTS and key not in _presence_cache:
+            _presence_cache.clear()
+        _presence_cache[key] = {"sig": sig, "seen": seen}
+    return sig, seen
 
 
 def _latest_activity(record: dict, seen_at) -> datetime | None:
@@ -170,53 +314,191 @@ def _latest_activity(record: dict, seen_at) -> datetime | None:
     return max(known) if known else None
 
 
+def _read_user_connected_count(users_dir: Path, username: str) -> int:
+    status_path = users_dir / username / "platform_sync_status.json"
+    if not status_path.exists():
+        return 0
+    data = read_json_file(status_path, {})
+    return _count_connected_in_data(data)
+
+
+def _full_scan_connected_platforms(users_dir: Path) -> tuple[int | None, dict[str, int], int]:
+    try:
+        dir_mtime_ns = os.stat(users_dir).st_mtime_ns
+    except OSError:
+        return None, {}, 0
+    per_user: dict[str, int] = {}
+    total = 0
+    with os.scandir(users_dir) as entries:
+        for entry in entries:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            status_path = Path(entry.path) / "platform_sync_status.json"
+            if not status_path.exists():
+                per_user[entry.name] = 0
+                continue
+            count = _count_connected_in_data(read_json_file(status_path, {}))
+            per_user[entry.name] = count
+            total += count
+    return dir_mtime_ns, per_user, total
+
+
 def _connected_platforms(root: Path) -> int:
     users_dir = root / "users"
-    if not users_dir.is_dir():
+    key = _root_key(root)
+    try:
+        dir_st = os.stat(users_dir)
+    except OSError:
+        with _index_lock:
+            _platform_index.pop(key, None)
         return 0
-    total = 0
-    for path in sorted(users_dir.glob("*/platform_sync_status.json")):
-        data = read_json_file(path, {})
-        platforms = data.get("platforms", {}) if isinstance(data, dict) else {}
-        if not isinstance(platforms, dict):
-            continue
-        total += sum(
-            1
-            for value in platforms.values()
-            if isinstance(value, dict) and value.get("connection_state") == "connected"
-        )
-    return total
+    dir_mtime_ns = dir_st.st_mtime_ns
+    now_mono = time.monotonic()
+
+    with _index_lock:
+        cached = _platform_index.get(key)
+        if cached is not None:
+            needs_full = (now_mono - cached["last_full_scan_at"]) >= _PLATFORM_FULL_RESCAN_INTERVAL_SECONDS
+            dir_changed = cached["users_dir_mtime_ns"] != dir_mtime_ns
+            dirty = set(cached["dirty_users"])
+            cached["dirty_users"].clear()
+            if not needs_full and not dir_changed and not dirty:
+                return cached["total"]
+        else:
+            needs_full = True
+            dir_changed = False
+            dirty = set()
+
+    if needs_full:
+        scanned_mtime, per_user, total = _full_scan_connected_platforms(users_dir)
+        with _index_lock:
+            if len(_platform_index) >= _MAX_CACHED_ROOTS and key not in _platform_index:
+                _platform_index.clear()
+            _platform_index[key] = {
+                "users_dir_mtime_ns": scanned_mtime,
+                "per_user": per_user,
+                "total": total,
+                "dirty_users": set(),
+                "last_full_scan_at": now_mono,
+            }
+        return total
+
+    # Incremental update: only check added/removed dirs or explicitly dirty users.
+    added_users: list[str] = []
+    removed_users: list[str] = []
+    if dir_changed:
+        try:
+            with os.scandir(users_dir) as entries:
+                current_names = {e.name for e in entries if e.is_dir(follow_symlinks=False)}
+        except OSError:
+            with _index_lock:
+                _platform_index.pop(key, None)
+            return 0
+        with _index_lock:
+            entry = _platform_index.get(key)
+            if entry is None:
+                return _connected_platforms(root)
+            existing_names = set(entry["per_user"].keys())
+        added_users = list(current_names - existing_names)
+        removed_users = list(existing_names - current_names)
+
+    to_read = set(added_users) | (dirty - set(removed_users))
+    updated_counts = {name: _read_user_connected_count(users_dir, name) for name in to_read}
+
+    with _index_lock:
+        entry = _platform_index.get(key)
+        if entry is None:
+            return sum(updated_counts.values())
+        per_user = entry["per_user"]
+        total = entry["total"]
+        for name in removed_users:
+            total -= per_user.pop(name, 0)
+        for name, count in updated_counts.items():
+            old = per_user.get(name, 0)
+            per_user[name] = count
+            total += count - old
+        entry["total"] = max(0, total)
+        entry["users_dir_mtime_ns"] = dir_mtime_ns
+        return entry["total"]
 
 
 def _login_slots(root: Path) -> dict:
     """Informational only: browser/login occupation never gates registration by itself."""
+    key = _root_key(root)
+    now_mono = time.monotonic()
+    max_sessions = settings.LOGIN_MAX_SESSIONS
+    with _index_lock:
+        cached = _login_slots_cache.get(key)
+        if (
+            cached is not None
+            and cached["max_sessions"] == max_sessions
+            and (now_mono - cached["at"]) < _LOGIN_SLOTS_TTL_SECONDS
+        ):
+            return dict(cached["value"])
     try:
-        return dict(login_capacity.capacity_snapshot(root))
+        snapshot = dict(login_capacity.capacity_snapshot(root))
     except Exception:
         logger.warning("容量快照中的浏览器会话状态不可读", exc_info=True)
         return {"unavailable": True}
+    with _index_lock:
+        if len(_login_slots_cache) >= _MAX_CACHED_ROOTS and key not in _login_slots_cache:
+            _login_slots_cache.clear()
+        _login_slots_cache[key] = {
+            "at": now_mono,
+            "max_sessions": max_sessions,
+            "value": snapshot,
+        }
+    return dict(snapshot)
 
 
 def collect_metrics(root: Path | None = None, *, now: datetime | None = None) -> dict:
     """Aggregate the admission metrics. Raises when a gating file cannot be read."""
     base = Path(root) if root else data_root()
     moment = now or _now()
+    key = _root_key(base)
     with auth.identity_scope(None, None):
-        users = read_json_file(base / "users.json", {})
-        if not isinstance(users, dict):
-            users = {}
-        records = {name: value for name, value in users.items() if isinstance(value, dict)}
-        seen = _presence(base)
+        users_file = base / "users.json"
+        users_sig = _stat_sig(users_file)
+        presence_sig, seen = _presence(base)
+        combined_sig = (users_sig, presence_sig)
+
+        activity_entry = None
+        if users_sig is not None:
+            with _index_lock:
+                cached_act = _users_activity_cache.get(key)
+                if cached_act is not None and cached_act["sig"] == combined_sig:
+                    activity_entry = cached_act
+
+        if activity_entry is None:
+            users = auth._load_users(data_dir=base)
+            if not isinstance(users, dict):
+                users = {}
+            records = {name: value for name, value in users.items() if isinstance(value, dict)}
+            total_users = 0
+            active_timestamps: list[datetime] = []
+            for name, record in records.items():
+                status = record.get("status")
+                if status != "deleting":
+                    total_users += 1
+                if status == "active":
+                    latest = _latest_activity(record, seen.get(name))
+                    if latest is not None:
+                        active_timestamps.append(latest)
+            activity_entry = {
+                "sig": combined_sig,
+                "total_users": total_users,
+                "active_timestamps": active_timestamps,
+            }
+            if users_sig is not None:
+                with _index_lock:
+                    if len(_users_activity_cache) >= _MAX_CACHED_ROOTS and key not in _users_activity_cache:
+                        _users_activity_cache.clear()
+                    _users_activity_cache[key] = activity_entry
+
         window = timedelta(days=settings.CAPACITY_ACTIVE_WINDOW_DAYS)
-        active_users = 0
-        for name, record in records.items():
-            if record.get("status") != "active":
-                continue
-            latest = _latest_activity(record, seen.get(name))
-            if latest is not None and moment - latest <= window:
-                active_users += 1
+        active_users = sum(1 for ts in activity_entry["active_timestamps"] if moment - ts <= window)
         metrics = {
-            "total_users": sum(1 for value in records.values() if value.get("status") != "deleting"),
+            "total_users": activity_entry["total_users"],
             "active_users": active_users,
             "connected_platforms": _connected_platforms(base),
             "active_window_days": settings.CAPACITY_ACTIVE_WINDOW_DAYS,
@@ -285,8 +567,28 @@ def _record_state(base: Path, decision: CapacityDecision) -> None:
 
 
 def reset_cache() -> None:
+    global _mutation_seq
     with _cache_lock:
+        _mutation_seq += 1
         _cache.update(key=None, at=0.0, value=None)
+    with _index_lock:
+        _platform_index.clear()
+        _presence_cache.clear()
+        _users_activity_cache.clear()
+        _login_slots_cache.clear()
+
+
+def _decision_cache_key(base: Path) -> tuple:
+    return (
+        _root_key(base),
+        bool(settings.REGISTRATION_ENABLED),
+        bool(settings.CAPACITY_GUARD_ENABLED),
+        settings.CAPACITY_MAX_TOTAL_USERS,
+        settings.CAPACITY_MAX_ACTIVE_USERS,
+        settings.CAPACITY_MAX_CONNECTED_PLATFORMS,
+        settings.CAPACITY_ACTIVE_WINDOW_DAYS,
+        _mutation_seq,
+    )
 
 
 def evaluate(root: Path | None = None, *, now: datetime | None = None, force: bool = False) -> CapacityDecision:
@@ -297,14 +599,15 @@ def evaluate(root: Path | None = None, *, now: datetime | None = None, force: bo
     """
     base = Path(root) if root else data_root()
     moment = now or _now()
-    key = str(base)
-    if not force:
+    key = _decision_cache_key(base)
+    if not force and now is None:
         with _cache_lock:
             if _cache["key"] == key and (time.monotonic() - _cache["at"]) < _CACHE_TTL_SECONDS:
                 return _cache["value"]
     decision = _compute(base, moment)
-    with _cache_lock:
-        _cache.update(key=key, at=time.monotonic(), value=decision)
+    if now is None:
+        with _cache_lock:
+            _cache.update(key=_decision_cache_key(base), at=time.monotonic(), value=decision)
     _record_state(base, decision)
     return decision
 

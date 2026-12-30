@@ -129,6 +129,7 @@ def test_overview_keeps_undated_tasks_and_realistic_staleness(workspace):
          "due_ts": (datetime.now(platform_sync.CST) + timedelta(days=2)).isoformat()},
     ])
     # Zhihuishu synced 16 hours ago should be aging (not stale!)
+    write_json_file(path.parent / "zhihuishu_cache.json", {"items": []})
     platform_sync.record_result("alice", "zhihuishu", ok=True, has_cache=True)
     sixteen_hours_ago = (datetime.now(platform_sync.CST) - timedelta(hours=16)).isoformat()
     platform_sync.update("alice", "zhihuishu", lambda v: {**v, "last_success_at": sixteen_hours_ago})
@@ -139,6 +140,44 @@ def test_overview_keeps_undated_tasks_and_realistic_staleness(workspace):
     assert "无截止阅读任务" in undated_titles
     assert ov["platforms"]["zhihuishu"]["freshness"] == "aging"
     assert "zhihuishu" not in ov["degraded_sources"]
+
+
+def test_agent_reads_subtasks_and_canvas_aliases_once_per_overview(workspace, monkeypatch):
+    from collections import Counter
+    import external_subtasks
+
+    client, headers = workspace
+    token = issue(client, headers)["token"]
+    folder = user_paths.user_dir("alice")
+    write_json_file(folder / "canvas_cache.json", [
+        {"id": f"canvas:legacy:{i}", "title": f"任务{i}", "course": "测试", "due_ts": None}
+        for i in range(4)
+    ])
+    write_json_file(folder / "canvas_id_migration.json", {"aliases": {
+        "canvas:legacy:0": "old", "old": "canvas:assignment:9",
+        "canvas:legacy:1": "canvas:assignment:9",
+    }})
+    path = folder / "external_subtasks.json"
+    write_json_file(path, {
+        "canvas:canvas:assignment:9": {"subtasks": [{"text": "映射"}]},
+        "canvas:canvas:legacy:1": {"subtasks": [{"text": "直接"}, {"text": "优先"}]},
+    })
+    reads = Counter()
+
+    def counted(path, default):
+        reads[path.name] += 1
+        return read_json_file(path, default)
+
+    monkeypatch.setattr(canvas_auth, "read_json_file", counted)
+    monkeypatch.setattr(external_subtasks, "read_json_file", counted)
+    for expected in ([1, 2, 0, 0], [0, 0, 0, 0]):
+        reads.clear()
+        rows = tool(client, token, "get_overview").get_json()["tasks_summary"]["undated"]
+        assert {row["title"]: row["subtask_count"] for row in rows} == {
+            f"任务{i}": count for i, count in enumerate(expected)
+        }
+        assert reads["external_subtasks.json"] == reads["canvas_id_migration.json"] == 1
+        write_json_file(path, {})
 
 
 def test_preferences_personal_visibility_and_per_token_collaboration(workspace):
@@ -545,4 +584,69 @@ def test_full_collaborate_crud_overview_signals_conflicts_and_actor_ledger(works
     assert sum(1 for ev in changes["events"] if ev["type"] == "track_created") == 6
     ev_types = {ev["type"] for ev in changes["events"]}
     assert {"tag_created", "track_created", "custom_todo_created", "schedule_item_created", "schedule_item_deleted"} <= ev_types
+
+
+def test_agent_v2_item_type_propagation_and_list_tasks_filtering(workspace):
+    client, headers = workspace
+    user_dir = user_paths.user_dir("alice")
+    due_future = (datetime.now(platform_sync.CST) + timedelta(days=3)).isoformat()
+    write_json_file(
+        user_dir / "haoke_cache.json",
+        [
+            {"id": 1, "title": "第一章作业", "course": "高数", "due_ts": due_future, "item_type": "assignment", "remote_status": "pending"},
+            {"id": 2, "title": "课堂小测", "course": "高数", "due_ts": due_future, "item_type": "quiz", "remote_status": "pending"},
+            {"id": 3, "title": "第三周课件", "course": "高数", "due_ts": due_future, "item_type": "material", "remote_status": "pending"},
+            {"id": 4, "title": "课程通知", "course": "高数", "due_ts": None, "item_type": "notice", "remote_status": "unknown"},
+            {"id": 5, "title": "随堂签到", "course": "高数", "due_ts": due_future, "item_type": "checkin", "remote_status": "pending"},
+        ],
+    )
+    write_json_file(
+        user_dir / "canvas_cache.json",
+        [
+            {"id": "canvas:assignment:88", "title": "Canvas 实验", "course": "计网", "due_ts": due_future, "item_type": "assignment", "remote_status": "unknown"},
+        ],
+    )
+
+    collab_tok = issue(client, headers, name="ItemTypeAgent", mode="academic_collaborate")["token"]
+
+    # 1. MCP tools/list exposes item_type enum in list_tasks schema
+    listed_tools = client.post("/mcp", headers=bearer(collab_tok), json={
+        "jsonrpc": "2.0", "id": 10, "method": "tools/list"
+    }).get_json()["result"]["tools"]
+    list_tasks_spec = next(t for t in listed_tools if t["name"] == "list_tasks")
+    item_type_schema = list_tasks_spec["inputSchema"]["properties"]["item_type"]
+    assert set(item_type_schema["enum"]) >= {"assignment", "exam", "quiz", "checkin", "material", "notice", "discussion", "other"}
+
+    # 2. list_tasks propagates item_type on every item
+    all_tasks = tool(client, collab_tok, "list_tasks").get_json()["tasks"]
+    by_id = {t["id"]: t for t in all_tasks}
+    assert by_id["haoke:1"]["item_type"] == "assignment"
+    assert by_id["haoke:2"]["item_type"] == "quiz"
+    assert by_id["haoke:3"]["item_type"] == "material"
+    assert by_id["haoke:4"]["item_type"] == "notice"
+    assert by_id["haoke:5"]["item_type"] == "checkin"
+    assert by_id["canvas:assignment:88"]["item_type"] == "assignment"
+
+    # 3. list_tasks supports filtering by item_type and rejects invalid values
+    quizzes = tool(client, collab_tok, "list_tasks", {"item_type": "quiz"}).get_json()["tasks"]
+    assert [t["id"] for t in quizzes] == ["haoke:2"]
+    materials = tool(client, collab_tok, "list_tasks", {"item_type": "material"}).get_json()["tasks"]
+    assert [t["id"] for t in materials] == ["haoke:3"]
+    assignments = tool(client, collab_tok, "list_tasks", {"item_type": "assignment"}).get_json()["tasks"]
+    assert {t["id"] for t in assignments} == {"haoke:1", "canvas:assignment:88"}
+    assert tool(client, collab_tok, "list_tasks", {"item_type": "invalid_kind"}).status_code == 400
+
+    # 4. get_task, get_overview, and update_assignment all preserve item_type
+    detail = tool(client, collab_tok, "get_task", {"id": "haoke:3"}).get_json()
+    assert detail["item_type"] == "material"
+
+    overview = tool(client, collab_tok, "get_overview").get_json()
+    ov_by_id = {t["id"]: t for t in overview["tasks"]}
+    assert ov_by_id["haoke:2"]["item_type"] == "quiz"
+    assert ov_by_id["haoke:4"]["item_type"] == "notice"
+
+    upd = tool(client, collab_tok, "update_assignment", {"id": "haoke:2", "status": "completed"}).get_json()
+    assert upd["item_type"] == "quiz"
+    assert upd["remote_status"] == "pending"
+    assert upd["unsubmitted_warning"] is True
 
