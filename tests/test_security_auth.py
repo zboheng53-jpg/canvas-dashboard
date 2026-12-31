@@ -314,7 +314,7 @@ def test_public_auth_pages_render_product_landing_showcase_and_privacy_link(
 
     expected_fragments = (
         "启枢 Qishu",
-        "自动同步多平台作业、课表与长期规划，沉淀可信学业事实，直连 DeepSeek Harness 与个人 AI 助手。",
+        "汇总六个教学平台的作业和学校课表。接入你的 AI 助手，作业改期或临近截止时就能收到提醒。",
         "待办清单",
         "长期项目",
         "今日日程",
