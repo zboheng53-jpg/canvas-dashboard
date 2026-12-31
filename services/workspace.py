@@ -1474,6 +1474,8 @@ def update_custom_record(
             )
             eid = ledger_entity_id_fn(post_todo) if callable(ledger_entity_id_fn) else f"custom:{post_todo['id']}"
             epayload = ledger_payload_fn(post_todo) if callable(ledger_payload_fn) else copy.deepcopy(post_todo)
+            if target.get("due_date") != post_todo.get("due_date"):
+                epayload["deadline_changed"] = True
             ledger_events.append({
                 "kind": "entity",
                 "entity_type": "custom_todo",
@@ -1988,6 +1990,7 @@ def platform_todos(username, *, sources=None, today_iso=None, include_ignored=Fa
             "item_type": _resolve_platform_item_type(item),
             "ignored": state.is_ignored,
             "remote_status": state.remote_status,
+            "retained_after_upstream_drop": bool(item.get("retained_after_upstream_drop")),
             "local_completion": state.local_completion,
             "unsubmitted_warning": state.unsubmitted_warning,
             "labels": [],

@@ -679,16 +679,15 @@ class PlatformStateStore:
                     if callable(canon_id)
                     else platform_action_ref(source_name, item_id)
                 )
+                payload = {"source": source_name, "override": override_val, "restore": bool(restore)}
+                if (prev or {}).get("due_ts", ...) != (override_val or {}).get("due_ts", ...):
+                    payload["deadline_changed"] = True
                 ledger_events.append({
                     "kind": "entity",
                     "entity_type": "platform_assignment",
                     "action": "override_restored" if restore else "override_updated",
                     "entity_id": eid,
-                    "payload": {
-                        "source": source_name,
-                        "override": override_val,
-                        "restore": bool(restore),
-                    },
+                    "payload": payload,
                     "actor": actor,
                 })
             return tx_wal.TxPlan(

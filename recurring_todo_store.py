@@ -301,7 +301,10 @@ def create_series(username, payload, *, actor="web"):
                 "entity_type": "recurring_todo",
                 "action": "created",
                 "entity_id": entry["id"],
-                "payload": copy.deepcopy(entry),
+                "payload": {
+                    **copy.deepcopy(entry),
+                    "new_pending_ref": recurring_action_ref(series_id, entry["first_due_date"]),
+                },
                 "actor": actor,
             }],
             expected_version={
@@ -512,6 +515,8 @@ def mutate_occurrence(
         s = copy.deepcopy(target)
         occs = s.setdefault("occurrences", {})
         occ = occs.setdefault(orig_due_date, {})
+        previous_due = occ.get("due_date") or orig_due_date
+        previous_status = occ.get("status", "pending")
         if occ.get("status") == "deleted":
             raise ActionValidationError("已完成且已过截止的本次事项已永久删除")
 
@@ -559,13 +564,24 @@ def mutate_occurrence(
         occ["updated_at"] = now
         s["updated_at"] = now
         entity_id = f"{series_id}:{orig_due_date}"
+        event_payload = copy.deepcopy(occ)
+        if (occ.get("due_date") or orig_due_date) != previous_due:
+            event_payload["deadline_changed"] = True
+        if event_payload.get("deadline_changed") or occ.get("status", "pending") != previous_status:
+            # Moving or resolving one occurrence can expose a different one on the homepage.
+            today = today_shanghai()
+            current = get_homepage_item_for_series(s, today)
+            if current:
+                prior = get_homepage_item_for_series(target, today)
+                if not prior or current["canonical_ref"] != prior["canonical_ref"]:
+                    event_payload["new_pending_ref"] = current["canonical_ref"]
         events = [
             {
                 "kind": "entity",
                 "entity_type": "recurring_todo",
                 "action": act,
                 "entity_id": entity_id,
-                "payload": copy.deepcopy(occ),
+                "payload": event_payload,
                 "actor": actor,
             }
             for act in ledger_actions

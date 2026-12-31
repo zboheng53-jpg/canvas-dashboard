@@ -4,6 +4,8 @@
 
 ## 1. 明确结果并复现
 
+新增功能的范围见[启枢产品定位与范围](product-direction.md)。
+
 从用户描述整理「当前现象 → 预期行为 → 验收步骤」，简单修改用会话说明即可，无需另建计划文件。先看 `git status` 和相关入口，保留用户已有改动；开发使用 `codex/` 分支。遇到问题先建立可复现案例，再修改；只询问无法从代码或可逆默认值解决的关键缺口。
 
 ### 一个人与多个 AI 的分工
@@ -123,7 +125,7 @@ main 受分支保护：协作者经 PR 合入，至少一次批准，触及 `dep
 | 事项与排程 | `features/workspace.js`、`features/schedule.js` | `action_contract.py`、`workspace_agenda.py`、`schedule_store.py` | `test_action_workspace.py`、`test_schedule.py`、`test_workspace_layout.py` |
 | 账户、SQLite 与迁移 | 设置、认证模板 | `auth.py`、`user_paths.py`、`storage.py`、`db.py`、`scripts/migrate_to_sqlite.py` | `test_account_lifecycle.py`、`test_p0_safety.py`、`test_concurrent_writes.py`、`test_sqlite_migration.py` |
 | 平台同步与凭据保险库 | `features/connections.js`、`features/integrations.js` | 各平台 client/store/worker、`platforms/`、`platform_http.py`、`platform_sync.py`、`credential_vault.py`、`sync_worker.py`、`remote_operations.py` | 对应平台测试、`test_session_and_platform_sync.py`、`test_phase3_platform_adapters.py`、`test_phase3_vault_and_worker.py`、`test_phase3_ui_reauth_and_filter.py` |
-| Agent | `features/agent.js`、`dashboard/_agent.html` | `routes/agent_v2.py`、`agent_auth.py`、`agent_ledger.py` | `test_agent_auth.py`、`test_agent_v2.py`、`test_unified_task_state.py` |
+| Agent | `features/agent.js`、`dashboard/_agent.html` | `routes/agent_v2.py`、`services/agent_reminders.py`、`agent_auth.py`、`agent_ledger.py` | `test_agent_auth.py`、`test_agent_v2.py`、`test_agent_reminders.py`、`test_unified_task_state.py` |
 | 新手与公开展示 | `dashboard/_guide.html`、`_auth_landing_showcase.html` | `app.py`、`login_capacity.py`、`settings.py` | `test_release_onboarding.py`、`test_login_capacity.py` |
 | 样式与响应式 | `frontend/assets/css/` | `frontend/DESIGN_SYSTEM.md` | `test_control_components.py`、`test_visual_regression.py` |
 | 开发、部署与灾备 | `scripts/dev.ps1`、`scripts/test.ps1` | `scripts/check_release.py`、`scripts/check_test_env.py`、`scripts/clean_test_artifacts.py`、`scripts/recommend_tests.py`、`scripts/backup_data.py`、`scripts/migrate_to_sqlite.py`、`deploy/`、部署 skill 脚本 | `test_development_workflow.py`、`test_scripts.py`、`test_deploy_configs.py`、`test_github_deploy.py`、`test_backup_data.py` |

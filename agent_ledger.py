@@ -23,6 +23,7 @@ from storage import (
     read_json_file,
     write_json_file,
 )
+from task_state import normalize_remote_status
 
 logger = logging.getLogger(__name__)
 MAX_EVENTS = 512
@@ -292,8 +293,9 @@ def _snapshot(username, source, *, cache_path=None):
         key = assignment_id(source, item["id"])
         result[key] = {
             field: item.get(field)
-            for field in ("title", "course", "due_ts", "url", "description", "item_type", "remote_status")
+            for field in ("title", "course", "due_ts", "url", "description", "item_type")
         }
+        result[key]["remote_status"] = normalize_remote_status(item.get("remote_status"), raw_done=item.get("done"))
     return result
 
 
@@ -440,36 +442,36 @@ def _compute_snapshot_diff(source, snapshot, platform):
     planned = []
     for item_id, item in snapshot.items():
         previous_item = previous.get(item_id)
-        event_item = {key: item[key] for key in ("title", "course", "url")}
-        if item.get("item_type") is not None:
-            event_item["item_type"] = item["item_type"]
-        if item.get("remote_status") is not None:
-            event_item["remote_status"] = item["remote_status"]
-        eid = canonical_entity_id("platform_assignment", item_id, source=source)
-        if previous_item is None:
-            planned.append((
-                "assignment_added",
-                {"id": item_id, "entity_id": eid, "due_at": item["due_ts"], **event_item},
-            ))
-        else:
-            if previous_item["due_ts"] != item["due_ts"]:
-                planned.append((
-                    "deadline_changed",
-                    {
-                        "id": item_id,
-                        "entity_id": eid,
-                        "old_due_at": previous_item["due_ts"],
-                        "due_at": item["due_ts"],
-                        **event_item,
-                    },
-                ))
-            if any(previous_item[key] != item[key] for key in ("title", "course", "description", "url")):
-                planned.append((
-                    "assignment_changed",
-                    {"id": item_id, "entity_id": eid, "due_at": item["due_ts"], **event_item},
-                ))
         previous[item_id] = item
         missing.pop(item_id, None)
+        if previous_item == item:
+            continue
+        change = {
+            "id": item_id,
+            "entity_id": canonical_entity_id("platform_assignment", item_id, source=source),
+            "due_at": item["due_ts"],
+            "title": item["title"],
+            "course": item["course"],
+            "url": item["url"],
+            "remote_status": normalize_remote_status(item.get("remote_status")),
+        }
+        if item.get("item_type") is not None:
+            change["item_type"] = item["item_type"]
+        if previous_item is None:
+            planned.append(("assignment_added", change))
+            continue
+
+        # Legacy snapshots without a status establish a baseline on their first refresh.
+        old_status = normalize_remote_status(previous_item.get("remote_status"))
+        status_changed = previous_item.get("remote_status") is not None and old_status != change["remote_status"]
+        deadline_changed = previous_item["due_ts"] != item["due_ts"]
+        details_changed = any(previous_item[key] != item[key] for key in ("title", "course", "description", "url"))
+        # Attach the transition only to the first event for this item.
+        transition = {"old_remote_status": old_status} if status_changed else {}
+        if deadline_changed:
+            planned.append(("deadline_changed", {**change, "old_due_at": previous_item["due_ts"], **transition}))
+        if details_changed or (status_changed and not deadline_changed):
+            planned.append(("assignment_changed", change if deadline_changed else {**change, **transition}))
     # An empty feed is ambiguous, even when the transport reports success.
     if snapshot:
         for item_id in previous.keys() - snapshot.keys():

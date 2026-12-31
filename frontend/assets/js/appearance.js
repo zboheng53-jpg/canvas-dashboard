@@ -12,15 +12,17 @@
     ? window.matchMedia('(prefers-reduced-motion: reduce)')
     : null;
   const THEME_COLOR_META = {
+    'qidi:light': '#f4f4f2',
     'blue:light': '#f2f4f8',
     'moss:light': '#efeee6',
+    'qidi:dark': '#15161a',
     'blue:dark': '#0b0d12',
     'moss:dark': '#0c0d0c',
   };
 
   let themeSwitchTimer = null;
 
-  const normalizeTheme = (value) => (value === 'moss' ? 'moss' : 'blue');
+  const normalizeTheme = (value) => (value === 'blue' || value === 'moss' ? value : 'qidi');
   const normalizeColorMode = (value) => (value === 'light' || value === 'dark' ? value : 'system');
 
   function resolveScheme(colorMode) {
@@ -33,7 +35,7 @@
     const meta = document.getElementById('theme-color-meta')
       || document.querySelector('meta[name="theme-color"]');
     if (!meta) return;
-    const color = THEME_COLOR_META[`${theme}:${resolvedScheme}`] || '#f7f8fa';
+    const color = THEME_COLOR_META[`${theme}:${resolvedScheme}`] || '#f4f4f2';
     meta.setAttribute('content', color);
   }
 
@@ -50,7 +52,7 @@
   }
 
   function syncControls() {
-    const activeTheme = root.dataset.theme || 'blue';
+    const activeTheme = root.dataset.theme || 'qidi';
     const activeMode = root.dataset.colorMode || 'system';
     const resolvedScheme = root.dataset.resolvedScheme || 'light';
 
@@ -122,7 +124,7 @@
   apply(savedTheme, savedColorMode || 'system');
 
   document.addEventListener('DOMContentLoaded', () => {
-    syncThemeColorMeta(root.dataset.theme || 'blue', root.dataset.resolvedScheme || 'light');
+    syncThemeColorMeta(root.dataset.theme || 'qidi', root.dataset.resolvedScheme || 'light');
     syncControls();
   });
 
@@ -134,7 +136,12 @@
       try { localStorage.setItem(storageKey, root.dataset.theme); } catch (_) { persisted = false; }
       const status = document.getElementById('appearance-status');
       if (status) {
-        status.textContent = (root.dataset.theme === 'moss' ? '已切换为苔绿' : '已切换为蓝白')
+        const themeLabels = {
+          qidi: '已切换为墨靛',
+          blue: '已切换为蓝白',
+          moss: '已切换为苔绿',
+        };
+        status.textContent = (themeLabels[root.dataset.theme] || '已切换主题')
           + (persisted ? '，此浏览器会记住你的选择。' : '。浏览器未允许保存，刷新后将恢复默认外观。');
       }
       return;
@@ -185,7 +192,7 @@
     } else if (event.key === colorModeKey) {
       apply(root.dataset.theme, event.newValue || 'system');
     } else if (event.key === null) {
-      apply('blue', 'system');
+      apply('qidi', 'system');
     }
   });
 

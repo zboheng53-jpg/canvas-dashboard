@@ -1,27 +1,25 @@
-# Documentation Index
+# 启枢 Qishu 文档索引
 
-## Current
+**[产品定位与范围](product-direction.md)** 统一记录当前的 A、B、C，以及文化节推广并形成用户基础后才开展的课程信息共建。
 
-- `development.md`: development, isolated acceptance scenarios, test suites, failure evidence, release source checks and feature entry points.
-- `small-group-launch.md`: measured server snapshot, local capacity probe, first-cohort guidance and maintenance tradeoffs.
-- `../CHANGELOG.md`: user-visible changes; unreleased work is not a deployment record.
+## 当前文档
 
-- `../README.md`: project entry point and local quick start.
-- `module-contracts.md`: current module boundaries, data contracts, and business invariants.
-- `architecture.md`: runtime architecture, data boundaries, refresh flows, and release layout.
-- `operations.md`: production deployment, rollback, services, health, TLS, and incident commands.
-- `github-deploy.md`: GitHub Actions deployment, restricted deploy user, environment secrets, rollback workflow, and the backup-policy tradeoff.
-- `backup-and-restore.md`: encrypted backups, key ownership, recovery drills, corruption handling, and production restoration.
-- `zhihuishu-reusable-web-patterns.md`: reusable browser-worker/login-window design.
-- `../design.md`: UI style guide, Figma-to-CSS token map, component rules, and responsive layout constraints.
-- `../deploy/zhihuishu-login-tunnel.md`: concrete 智慧树 and Tongji browser-login production runbook.
-- `../AGENTS.md`: coding-agent rules and current implementation contracts.
-- `super-agent/`: planning baseline for the Super-Agent transformation (roadmap, MCP v2 plan and redo spec, meeting notes); merged from the former `super  agent` workspace on 2026-12-11, server connection details sanitized out.
+| 要了解什么 | 阅读入口 |
+| --- | --- |
+| 已有功能、本地启动和用户可见的变化 | [项目首页](../README.md) · [更新记录](../CHANGELOG.md) |
+| 开发分工、隔离预览、测试选择与交付 | [协作约定](../AGENTS.md) · [开发指南](development.md) |
+| 运行架构、数据流、模块行为与账户边界 | [架构说明](architecture.md) · [模块约定](module-contracts.md) |
+| 页面组织、设计规范与组件 | [前端工作区](../frontend/README.md) · [UI 设计规范](../design.md) |
+| 小范围开放时的容量、维护成本和限制 | [容量评估](small-group-launch.md) |
+| 浏览器登录与后台刷新 | [实现模式](zhihuishu-reusable-web-patterns.md) · [登录窗口配置](../deploy/zhihuishu-login-tunnel.md) |
+| 生产部署、回滚、备份与恢复 | [运维手册](operations.md) · [GitHub Actions 部署](github-deploy.md) · [备份与恢复](backup-and-restore.md) |
 
-## Historical
+行为变化同步负责该约定的文档和测试。更新记录中的未发布项不代表已经部署。
 
-`archive/reviews/` keeps review records whose branches were superseded by later integration commits; `superpowers/plans/` and `superpowers/specs/` preserve dated design and implementation context. They are not task trackers or current runbooks. Unchecked boxes record the drafting state, not the current completion state. Each plan with superseded operational assumptions has a status note at the top.
+## 历史资料
 
-External-platform subtasks are implemented for all six platforms; historical plans do not describe current completion status. See `architecture.md` and `external_subtasks.py`.
+- [早期产品方向与设计记录](archive/product-direction/README.md)集中保存旧版路线、会议、架构/MCP 方案、视觉稿和产品评审。
+- [设计研究](design/)、[界面原型](design_proposals/)、[产品提案](proposals/)、[评审](reviews/)和[归档评审](archive/reviews/)保存其他设计与评审材料。
+- [历史计划](superpowers/plans/)和[设计规格](superpowers/specs/)中的复选框反映起草时的状态。例如，六个平台的子任务已实现，具体行为见[模块约定](module-contracts.md)和[子任务实现](../external_subtasks.py)。
 
-When behavior changes, update the current document that owns the contract and add or update matching tests. Keep historical records unchanged except for a short status boundary when they could mislead an operator.
+历史材料不作为任务清单或操作手册。

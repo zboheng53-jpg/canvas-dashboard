@@ -159,7 +159,7 @@ def test_public_showcase_and_auth_are_usable(live_app, browser, width):
         expect(page.locator('.auth-landing-hero')).to_have_css('animation-name', 'showcase-arrive')
         page.wait_for_function("document.getAnimations().filter(a => a.animationName === 'showcase-arrive').length === 0")
         assert page.locator(f'#{path}-form button').bounding_box()['y'] < 950
-        for theme in ('blue', 'moss'):
+        for theme in ('qidi', 'blue', 'moss'):
             page.locator(f'[data-appearance-theme="{theme}"]').click()
             expect(page.locator('html')).to_have_attribute('data-theme', theme)
             assert page.evaluate('document.documentElement.scrollWidth') <= width

@@ -95,8 +95,10 @@ def test_global_tokens_have_one_source_and_no_duplicate_names():
     assert duplicates == set()
 
     override_selectors = [sel.strip() for sel, _ in blocks[1:]]
+    assert '[data-theme="blue"]' in override_selectors
     assert '[data-theme="moss"]' in override_selectors
     assert '[data-resolved-scheme="dark"]' in override_selectors
+    assert '[data-theme="blue"][data-resolved-scheme="dark"]' in override_selectors
     assert '[data-theme="moss"][data-resolved-scheme="dark"]' in override_selectors
 
     for sel, body in blocks[1:]:

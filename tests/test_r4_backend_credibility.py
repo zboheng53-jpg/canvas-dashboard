@@ -453,10 +453,14 @@ def test_agent_mcp_summary_zero_todos_never_claims_all_clear_when_unconfirmed(wo
             "jsonrpc": "2.0",
             "id": 11,
             "method": "tools/call",
-            "params": {"name": "list_changes", "arguments": {"cursor": ov_struct["cursor"]}},
+            "params": {"name": "list_changes", "arguments": {"cursor": ov_struct["cursor"], "compact": True}},
         },
     ).get_json()["result"]
     ch_text = mcp_ch["content"][0]["text"]
+    assert not mcp_ch["structuredContent"]["has_changes"]
+    assert "compact" not in mcp_ch["structuredContent"]
+    assert mcp_ch["structuredContent"]["sync_credibility"]["has_unconfirmed"]
+    assert "保持静默" not in ch_text
     assert "好课有 1 门课程尚未确认" in ch_text
     assert "智慧树需要重新登录" in ch_text
 

@@ -437,9 +437,9 @@ def test_frontend_v2_sidebar_uses_solid_light_surface(live_app, browser):
             };
         }"""
     )
-    assert styles["background"] in ("rgb(235, 238, 244)", "rgb(255, 255, 255)", "oklch(1 0 89.88)")
+    assert styles["background"] in ("rgb(234, 234, 230)", "rgb(235, 238, 244)", "rgb(255, 255, 255)", "oklch(1 0 89.88)")
     assert styles["activeBackground"] != "rgba(0, 0, 0, 0)"
-    assert styles["activeColor"] in ("rgb(0, 91, 181)", "rgb(22, 28, 38)", "rgb(29, 79, 215)", "rgb(37, 99, 235)", "rgb(47, 111, 228)", "rgb(90, 100, 108)")
+    assert styles["activeColor"] in ("rgb(34, 44, 100)", "rgb(22, 24, 32)", "rgb(0, 91, 181)", "rgb(22, 28, 38)", "rgb(29, 79, 215)", "rgb(37, 99, 235)", "rgb(47, 111, 228)", "rgb(90, 100, 108)")
     # 设计稿：侧栏底部用户区为透明平面（无顶边框，分隔线在 footer 上）
     assert styles["userBorder"] == "0px"
 

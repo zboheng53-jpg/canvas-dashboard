@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="236" height="64" viewBox="0 0 236 64" fill="none" role="img" aria-labelledby="qishu-lockup-title">
+  <title id="qishu-lockup-title">启枢 Qishu Hub</title>
+  <g transform="translate(4, 8)">
+    <rect width="48" height="48" rx="12" fill="var(--surface, #FFFFFF)" stroke="var(--line, rgba(22,24,32,0.11))" stroke-width="1"/>
+    <g transform="translate(4, 4) scale(1.111)">
+      <ellipse cx="18" cy="18" rx="13.2" ry="6.2" transform="rotate(-42 18 18)" stroke="var(--qidi-indigo, #293576)" stroke-width="2.7"/>
+      <ellipse cx="18" cy="18" rx="13.2" ry="6.2" transform="rotate(42 18 18)" stroke="var(--qidi-plum, #8A2B7D)" stroke-width="2.7"/>
+      <path d="M18 12.6L19.5 16.5L23.4 18L19.5 19.5L18 23.4L16.5 19.5L12.6 18L16.5 16.5Z" fill="var(--qidi-gold, #CCAA65)"/>
+    </g>
+  </g>
+  <text x="64" y="33" fill="var(--ink, #161820)" font-family="'Noto Serif SC', 'Songti SC', serif" font-size="22" font-weight="700" letter-spacing="1.5">启枢</text>
+  <text x="116" y="32" fill="var(--accent-ink, #222C64)" font-family="'Geist', -apple-system, 'Segoe UI', sans-serif" font-size="14" font-weight="600" letter-spacing="0.4">Qishu Hub</text>
+  <text x="64" y="50" fill="var(--ink-3, #767B87)" font-family="'Geist', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="10.5" font-weight="500" letter-spacing="0.3">开源学业与 AI 学习中枢</text>
+</svg>

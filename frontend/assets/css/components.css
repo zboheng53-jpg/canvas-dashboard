@@ -255,6 +255,10 @@
   border: var(--border-width) solid var(--color-border);
 }
 
+.ui-theme-swatch--qidi {
+  background: var(--theme-preview-qidi);
+}
+
 .ui-theme-swatch--blue {
   background: var(--theme-preview-blue);
 }

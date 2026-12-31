@@ -17,6 +17,7 @@
 }
 
 .dashboard.auth-page.auth-landing-page {
+  position: relative;
   max-width: none;
   width: 100%;
   min-height: 100vh;
@@ -24,6 +25,18 @@
   padding: 0;
   display: block;
   box-sizing: border-box;
+}
+
+.dashboard.auth-page.auth-landing-page::before {
+  content: "";
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2.5px;
+  background: var(--qidi-spine-h);
+  z-index: 50;
+  pointer-events: none;
 }
 
 .auth-landing-layout {
@@ -71,14 +84,21 @@
   justify-content: center;
   width: 28px;
   height: 28px;
+  flex: 0 0 28px;
   border-radius: var(--radius-surface);
-  background: var(--color-action);
+  overflow: hidden;
+  background: transparent;
   color: var(--color-on-strong);
   font-family: var(--font-sans);
   font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.03em;
-  box-shadow: var(--shadow-button-subtle);
+}
+
+.auth-landing-brand__mark svg {
+  display: block;
+  width: 28px;
+  height: 28px;
 }
 
 

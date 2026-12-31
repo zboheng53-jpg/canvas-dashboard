@@ -2,7 +2,7 @@
 
 本目录收录「启枢」（原 Canvas Dashboard）向 Super-Agent 与 DeepSeek Harness 插件化演进的规划文档。初始材料于 2026-12-11 自原 `super  agent` 工作区并入，**最新总口径以 2026-12-26 修订后的 [`roadmap.md`](./roadmap.md) 为准**；后续改造以本仓库为唯一工作区继续。
 
-这些是规划与演进材料，不是当前代码实现契约；当前代码契约以 `../module-contracts.md`、`../development.md` 和 `AGENTS.md` 为准。
+这些是规划与演进材料，不是代码实现契约；当前代码契约见[模块约定](../../../module-contracts.md)、[开发指南](../../../development.md)和[项目协作约定](../../../../AGENTS.md)。
 
 ## 文件索引
 

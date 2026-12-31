@@ -736,6 +736,9 @@
         || Object.values(platformSyncs).some(sync => sync.refreshing);
       const refreshButton = document.getElementById('btn-refresh');
       refreshButton?.classList.toggle('is-refreshing', refreshing);
+      document.querySelectorAll('.qishu-living-mark').forEach((mark) => {
+        mark.classList.toggle('is-syncing', refreshing);
+      });
       if (refreshing) refreshButton?.setAttribute('aria-busy', 'true');
       else refreshButton?.removeAttribute('aria-busy');
       if (typeof renderReauthBanner === 'function') {

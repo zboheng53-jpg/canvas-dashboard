@@ -115,6 +115,7 @@
 .guide-theme { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-surface); color: var(--color-text-secondary); font-size: var(--font-size-todo-meta); }
 .guide-theme.is-selected { border-color: var(--color-action-border); background: var(--color-action-soft); color: var(--color-action); font-weight: 600; }
 .guide-theme__swatch { width: 12px; height: 12px; border: 1px solid var(--color-border); border-radius: var(--radius-pill); }
+.guide-theme__swatch--qidi { background: var(--theme-preview-qidi); }
 .guide-theme__swatch--blue { background: var(--theme-preview-blue); }
 .guide-theme__swatch--moss { background: var(--theme-preview-moss); }
 .guide-feeds { display: flex; flex-wrap: wrap; gap: var(--space-2); }
@@ -141,7 +142,7 @@
 /* ---------- 教程跳转卡片 ---------- */
 .guide-linkcard { margin: var(--space-4) 0 var(--space-5); padding: var(--space-4); border: 1px solid var(--color-action-border); border-radius: var(--radius-surface); background: var(--color-action-soft); box-shadow: var(--shadow-card); }
 .guide-linkcard__head { display: flex; align-items: center; gap: var(--space-2); }
-.guide-linkcard__icon { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 18px; height: 18px; border-radius: var(--radius-pill); background: var(--color-action); color: var(--color-on-strong); font-size: var(--font-size-help); line-height: 1; }
+.guide-linkcard__icon { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 18px; height: 18px; border-radius: var(--radius-pill); background: var(--color-action-solid); color: var(--color-on-strong); font-size: var(--font-size-help); line-height: 1; }
 .guide-linkcard__title { color: var(--color-text-primary); font-size: var(--font-size-control); font-weight: 650; }
 .guide-card p.guide-linkcard__text { margin: var(--space-2) 0 var(--space-3); font-size: var(--font-size-control-sm); line-height: 1.7; }
 .guide-linkcard__actions, .guide-linkchips { display: flex; flex-wrap: wrap; gap: var(--space-2); }

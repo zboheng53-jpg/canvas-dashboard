@@ -1221,6 +1221,13 @@
   min-width: 0;
 }
 
+.agent-shuling-emblem {
+  flex: 0 0 44px;
+  width: 44px;
+  height: 44px;
+  display: block;
+}
+
 .agent-hero-title {
   margin: 0;
   font-size: 16px;

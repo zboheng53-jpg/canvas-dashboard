@@ -33,7 +33,7 @@ from action_contract import (
 )
 from platform_state import PlatformStateStore
 from platforms.base import ITEM_TYPES, normalize_item_type
-from services import workspace
+from services import agent_reminders, workspace
 from storage import JsonFileCorruptionError, locked_json_update, read_json_file
 from task_state import personal_task_fields
 from time_semantics import parse_due
@@ -70,12 +70,12 @@ AGENT_WRITABLE_PREF_KEYS = (
 SUPPORTED_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 AGENT_MCP_VERSION = "2.5.0"
 SYNC_POLL_RULE = (
-    "每轮都检查 sync_alerts，即使 has_changes=false。按平台记录 incident_id，"
+    "精简回复 compact=true 说明所有来源已确认，可清除上轮同步告警。其他回复每轮都检查 sync_alerts，即使 has_changes=false。按平台记录 incident_id，"
     "首次出现或转为需要重新登录时提醒一次，同一故障不重复提醒。"
     "仅在 sync_credibility.platforms 对应来源 is_confirmed=true 后重置提醒。"
     "refresh_check.triggered 表示已入队，already_refreshing 表示正在同步，"
     "dispatch_failed 表示未能入队。排队、重试和冷却都不代表恢复。"
-    "没有新告警和需要提醒的变动时保持静默。"
+    "没有新告警、截止提醒和需要提醒的变动时保持静默。"
 )
 PLATFORM_STALE_HOURS = {
     "canvas": (2, 6),
@@ -96,6 +96,19 @@ _CLOCK_RE = re.compile(r"(?:[01]\d|2[0-3]):[0-5]\d")
 
 TEXT = {"type": "string"}
 BOOL = {"type": "boolean"}
+
+_SUBMISSION_GUIDANCE = (
+    "按 canonical_ref 合并同一作业的变化，以最新平台状态为准。"
+    "assignment_changed 或 deadline_changed 带 old_remote_status 时，平台状态已变为 remote_status。"
+    "submitted 时停止催交，pending 时按用户约定和本地状态判断是否提醒，unknown 表示无法确认。"
+    "本地勾选和列表移出都不能证明已交。必要时只查 get_task(id=canonical_ref)。"
+)
+_REMINDER_GUIDANCE = (
+    "每次巡检都传 include_reminders=true 并原样续用 cursor。读完所有页再提醒。"
+    "has_changes 只表示数据变更，即使为 false 也要检查末页的 reminders。"
+    "按 canonical_ref 和截止时间合并本轮重复提醒，已交后又变为待交要重新判断。requires_verification 为 true 时请用户核对平台，"
+    "past_due 为 true 时说明已过截止。处理成功后才保存最新 cursor。"
+)
 
 
 def _tool(description, properties=None, required=None, *, read_only=True, idempotent=True, destructive=False, open_world=False):
@@ -123,8 +136,19 @@ TOOLS = {
         open_world=True,
     ),
     "list_changes": _tool(
-        "传入上次保存的 cursor 拉取增量变动（平台作业、个人待办、日程、主线、标签、约定等，附带 actor 来源）。已连接来源数据较旧或未确认时会按冷却规则尝试补刷。" + SYNC_POLL_RULE,
-        {"cursor": TEXT, "limit": {"type": "integer", "minimum": 1, "maximum": 100}},
+        "传入上次保存的 cursor 拉取作业、提交状态、截止时间、个人事项和约定的变化。actor 标识来源，old_remote_status 和 remote_status 表示平台提交状态的变化。已连接平台未确认时按冷却规则排队重试。定时巡检建议开启 compact 和 include_reminders。" + SYNC_POLL_RULE,
+        {
+            "cursor": TEXT,
+            "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+            "compact": {
+                "type": "boolean", "default": False,
+                "description": "游标有效、无可见变化、无截止提醒且同步正常时，省略平台明细和个人约定。",
+            },
+            "include_reminders": {
+                "type": "boolean", "default": False,
+                "description": "按个人提前量和免打扰时段检查截止提醒。每轮传 true，保存并原样传回 cursor。最后一页检查 reminders，即使 has_changes 为 false。",
+            },
+        },
         read_only=False,
         idempotent=True,
         open_world=True,
@@ -694,8 +718,13 @@ def _build_instructions(prefs, tier="read", courses=None):
     high = [name for name, p in prefs["course_priorities"].items() if p == "high"]
     lines = [
         "1. 职责边界：本连接提供确定性的学校课表、6 平台作业事实、个人待办/日程/长期主线与变动小账本。",
-        "2. 首次调用 get_overview 建立基线并保存 cursor，后续巡检只调 list_changes(cursor=...)。遇到 resync_required=true 时重调 get_overview。" + SYNC_POLL_RULE,
+        "2. 首次调用 get_overview 建立基线并保存 cursor。定时巡检调用 list_changes(cursor=..., compact=true, include_reminders=true)。"
+        "收到 compact=true 的回复时保存返回的 cursor 并静默结束。其他回复先检查 resync_required，若为 true 则重调 get_overview。"
+        "有后续页时用返回的 cursor 继续读取。未确认的已连接来源按冷却规则自动排队重试。",
+        SYNC_POLL_RULE,
+        _REMINDER_GUIDANCE,
         "3. 按 sync_alerts 的原因区分数据较旧、部分课程未确认和需要重新登录。未确认时仍以旧缓存为准。若同时活跃待办为 0，必须表述为“暂无已确认待办，部分来源尚未更新”，绝不可误报“无作业”或“全部清零”。",
+        _SUBMISSION_GUIDANCE,
         _tier_instruction_line(tier, prefs),
         _onboarding_block(prefs, courses or []),
     ]
@@ -739,7 +768,7 @@ def _build_connect_card(base_url, token, name, mode, prefs):
         "1. 如果你支持「MCP 连接器 / 安全凭据托管」（会弹出连接器页让用户粘凭据），请优先引导我把上方的 MCP 地址与 Bearer 凭据填入安全连接器（token 不落到本地文件）；不用裸浏览器直接抓取指南 URL。",
         "2. 连上之后再读取 MCP 的 prompts/get(\"onboarding\") 或带 Bearer 头请求指南页，并调用 get_overview 建立基线（记住初始 cursor 与当前 token_id）。",
         onboard_line,
-        "4. 日常定时巡检只调 list_changes(cursor=...)。过滤自己写入的事件，按约定提醒我新变化和新增的同步告警。",
+        "4. 定时巡检调用 list_changes(cursor=..., compact=true, include_reminders=true)。查看变化、截止提醒和新增的同步告警，跳过自己的写入，处理后保存返回的游标。精简回复保持静默。",
     ])
 
 
@@ -760,14 +789,16 @@ def _build_guide_markdown(base_url, prefs, tier, courses):
         "",
         "## 定时静默轮询建议",
         "1. 首次调用 `get_overview`（`{}`）建立基线，保存返回的 `cursor`、`preferences_version` 与 `token_id`。",
-        "2. 按与用户约定的间隔（如每 15 分钟）调用 `list_changes`（`{\"cursor\": \"<上次的cursor>\"}`）：",
+        '2. 按用户约定的间隔调用 `list_changes`，传入 `{"cursor": "<上次的cursor>", "compact": true, "include_reminders": true}`。',
+        "   - 先检查 `resync_required`，为 true 时调用 `get_overview` 重建基线。无变化、无提醒、无告警且未触发重试时保持静默。",
         "   - 每轮按上面的 sync_alerts 规则检查同步告警，has_changes 只表示事件变动。",
         "   - 若 `has_changes` 为 `true` → 先过滤掉 `actor == \"agent:<你的token_id>\"` 的自身写入回声事件，再按事件类型处理：",
         "     - `assignment_added` / `deadline_changed`：结合课程 `priority`（核心课优先）和免打扰时段提醒用户；",
-        "     - `assignment_completed` / `assignment_ignored` / `custom_todo_*` / `schedule_item_*` / `track_*` / `tag_*`：用户在网页或其他端已处理，直接同步认知并停止多余催促；",
+        "     - `assignment_completed` 和 `assignment_ignored` 仅更新本地完成或忽略状态。",
+        "     - `custom_todo_*` / `schedule_item_*` / `track_*` / `tag_*` 同步用户在其他端的操作。",
         "     - `platform_offline`：与当前 sync_alerts 合并判断，避免重复提醒或重报已恢复的平台；",
         "     - `preferences_updated`：约定已更新，立即同步返回中最新的 `active_rules`。",
-        "   - 若 `resync_required` 为 `true` → 重新调用 `get_overview` 重建基线。",
+        "   - 若 `has_more` 为 true，用返回的 cursor 继续读取，合并同一事项的变化后再提醒。处理完毕保存最新 cursor。",
         "",
         "## 可用工具速查",
     ]
@@ -976,6 +1007,59 @@ def _matches(public, args):
     return True
 
 
+def _personal_task_rows(username, today, tags_map, tracks_map, *, include_completed):
+    for task in workspace._load_todos(username):
+        fields = workspace._project_todo_fields(
+            username, task, tags_by_id=tags_map, tracks_by_id=tracks_map, today_iso=today.isoformat()
+        )
+        if fields["active"]:
+            yield {**fields, "ref": fields["canonical_ref"], "title": task["text"], "source": "custom"}
+    for task in recurring_todo_store.get_homepage_items(username, today=today, include_completed=include_completed):
+        yield {**task, "ref": task["action_ref"], "source": "recurring"}
+
+
+def _reminder_rows(username, today, can_access_personal):
+    yield from _platform_tasks(username, today_iso=today.isoformat())
+    if can_access_personal:
+        yield from _personal_task_rows(username, today, {}, _tracks_by_id(username), include_completed=False)
+
+
+def _attach_reminders(result, username, prefs, credibility, cursor, previous, now):
+    # While paging or in quiet hours the ledger can advance ahead of the reminder check.
+    if result["has_more"] or agent_reminders.in_quiet_hours(now, prefs):
+        if previous is None:
+            # The covered bound is inclusive. Keep deadlines at the first poll second open.
+            before_start = now - timedelta(seconds=1)
+            previous = agent_reminders.Checkpoint(before_start, before_start, agent_reminders.position(result["cursor"]))
+        result["cursor"] = previous.attach(result["cursor"])
+        return
+
+    can_access_personal = _can_access_personal(prefs)
+    events = result["events"]
+    if previous and previous.sequence < agent_reminders.position(cursor):
+        epoch = result["cursor"].split(":", 1)[0]
+        history = agent_ledger.changes(
+            username, f"{epoch}:{previous.sequence}", agent_ledger.MAX_EVENTS,
+            visible=None if can_access_personal else _academic_change_visible,
+        )
+        if history.get("resync_required"):
+            result["resync_required"] = True
+            return
+        latest = agent_reminders.position(result["cursor"])
+        events = [event for event in history["events"] if event["seq"] <= latest]
+
+    rows = _reminder_rows(username, now.date(), can_access_personal)
+    projection = agent_reminders.projection_key(
+        user_paths.user_dir(username), can_access_personal, now.date(), platform_sync.PLATFORMS,
+    )
+    due, checkpoint = agent_reminders.due_reminders(
+        rows, prefs, credibility, previous, now, events, result["cursor"], projection=projection,
+    )
+    if due:
+        result["reminders"] = [{**item, "priority": _priority(prefs, item["course"])} for item in due]
+    result["cursor"] = checkpoint.attach(result["cursor"])
+
+
 def _all_compact_tasks(username, prefs, *, now=None):
     now = now or datetime.now(CST)
     today = now.date()
@@ -985,16 +1069,7 @@ def _all_compact_tasks(username, prefs, *, now=None):
     tags_map = tag_store.tag_map(username) if include_personal else {}
     tracks_map = _tracks_by_id(username) if include_personal else {}
     if include_personal:
-        for task in workspace._load_todos(username):
-            fields = workspace._project_todo_fields(
-                username, task, tags_by_id=tags_map, tracks_by_id=tracks_map, today_iso=today.isoformat()
-            )
-            if fields["active"]:
-                rows.append({**fields, "ref": workspace._custom_action_ref(task), "title": task["text"], "source": "custom"})
-        rows += [
-            {**task, "ref": task["action_ref"], "source": "recurring"}
-            for task in recurring_todo_store.get_homepage_items(username, today=today, include_completed=True)
-        ]
+        rows.extend(_personal_task_rows(username, today, tags_map, tracks_map, include_completed=True))
     compact = [
         _public_task(
             row,
@@ -1286,13 +1361,36 @@ def _summarize_tool_output(name, output):
         if output.get("resync_required"):
             return f"游标已失效，请重新调用 get_overview 建立基线（最新游标: {output['cursor']}）。"
         sync_lines = _sync_summary(output)
-        if not output.get("has_changes"):
+        reminders = output.get("reminders", [])
+        if not output.get("has_changes") and not reminders:
             note = "无新事件" if sync_lines else "无新变化，保持静默"
             return "\n".join([f"{note}。cursor={output['cursor']}", *sync_lines])
-        lines = [f"共 {len(output['events'])} 条变动（cursor={output['cursor']}）:"]
+        lines = [f"本页 {len(output['events'])} 条变动，{len(reminders)} 条截止提醒（cursor={output['cursor']}）"]
         lines.extend(sync_lines)
+        if output.get("has_more"):
+            lines.append("还有变动，请用本页 cursor 继续读取，合并同一事项后再提醒。")
         for ev in output["events"]:
-            lines.append(f"- [{ev['type']}] actor={ev.get('actor', 'system')} {ev.get('source')} {ev.get('course') or ''} {ev.get('title') or ev.get('name') or ''} {ev.get('due_at') or ''}".strip())
+            line = (
+                f"- [{ev['type']}] actor={ev.get('actor', 'system')} {ev.get('source')} "
+                f"{ev.get('course') or ''} {ev.get('title') or ev.get('name') or ''} {ev.get('due_at') or ''}"
+            ).strip()
+            if ev["type"].startswith("assignment_") or ev["type"] == "deadline_changed":
+                if ev.get("canonical_ref"):
+                    line += f" canonical_ref={ev['canonical_ref']}"
+                if "old_remote_status" in ev:
+                    line += f" 平台状态 {ev['old_remote_status']} → {ev['remote_status']}"
+                elif ev["type"] != "assignment_removed" and ev.get("remote_status"):
+                    line += f" 平台状态 {ev['remote_status']}"
+            lines.append(line)
+        for item in reminders:
+            deadline = item["deadline"]
+            due = deadline["day"] if deadline["date_only"] else deadline["effective_at"]
+            label = "已过截止" if item["past_due"] else "截止提醒"
+            check = "（请核对平台，提交情况待确认）" if item.get("requires_verification") else ""
+            lines.append(
+                f"- [{label}] {item.get('course') or ''} {item['title']} {due}{check} "
+                f"canonical_ref={item['canonical_ref']}"
+            )
         return "\n".join(lines)
     if name == "save_preferences":
         return f"已将用户个人约定备份到云端（版本 {output['preferences_version']}，onboarded=true）。"
@@ -1770,7 +1868,8 @@ def _run_tool(name, args):
     actor = _actor_id()
 
     if name == "list_changes":
-        cursor = args.get("cursor")
+        now = datetime.now(CST).replace(microsecond=0)
+        cursor, checkpoint = agent_reminders.split_cursor(args.get("cursor"), now)
         recovered = tx_wal.ensure_recovered(username, suppress_ledger_error=True)
         if recovered:
             prefs = _prefs(username)
@@ -1790,6 +1889,16 @@ def _run_tool(name, args):
                 visible=None if can_access_personal else _academic_change_visible,
             )
         degraded = credibility["degraded_sources"]
+        sync = _poll_sync(username, credibility, can_dispatch=recovered)
+        if args.get("include_reminders") and cursor is not None and not result.get("resync_required"):
+            _attach_reminders(result, username, prefs, credibility, cursor, checkpoint, now)
+        # Only shorten a healthy, empty page after visibility filtering and retry dispatch.
+        if (
+            args.get("compact") and cursor is not None
+            and not result.get("resync_required") and not result["has_changes"] and not result["has_more"]
+            and not result.get("reminders") and credibility["all_confirmed"] and not degraded and not sync["refresh_check"]
+        ):
+            return {**result, "compact": True, "needs_onboarding": not bool(prefs["onboarded"])}
         enriched = [{**event, "priority": _priority(prefs, event.get("course"))} for event in result["events"]]
         payload = {
             **result,
@@ -1797,7 +1906,7 @@ def _run_tool(name, args):
             "degraded_sources": degraded,
             "unconfirmed_sources": credibility["unconfirmed_sources"],
             "sync_credibility": credibility,
-            **_poll_sync(username, credibility, can_dispatch=recovered),
+            **sync,
             "needs_onboarding": not bool(prefs.get("onboarded")),
             "token_id": getattr(request, "agent_token_id", None),
             "active_rules": {
@@ -2064,8 +2173,10 @@ def agent_guide():
             "bootstrap_tool": "get_overview",
             "onboarding_save_tool": "save_preferences",
             "poll_tool": "list_changes",
+            "poll_arguments": {"compact": True, "include_reminders": True},
             "recommended_interval_minutes": prefs.get("poll_interval_minutes") or 15,
-            "silent_when_no_changes": True,
+            "silent_when_no_changes": False,
+            "silent_when_compact": True,
         },
     })
     response.headers["Cache-Control"] = "no-store"
@@ -2195,13 +2306,20 @@ def _get_mcp_prompt(name, arguments):
         return {"description": "基于客观信号的任务梳理与复核工作流", "messages": [{"role": "user", "content": {"type": "text", "text": text}}]}
     if name == "poll_changes":
         cursor = (arguments or {}).get("cursor")
-        call_hint = f'list_changes(cursor="{cursor}")' if cursor else "get_overview（建立基线拿 cursor），之后定时调用 list_changes(cursor=...)"
+        call_hint = (
+            f'list_changes(cursor={json.dumps(cursor)}, compact=true, include_reminders=true)' if cursor
+            else "get_overview（建立基线拿 cursor），之后定时调用 list_changes(cursor=..., compact=true, include_reminders=true)"
+        )
         text = (
             f"请执行 24 小时学业与规划变动巡检：调用 {call_hint}。\n"
+            "- 回复中 compact 为 true 时保存返回的 cursor，静默结束本轮。\n"
+            "- resync_required 为 true 时先用 get_overview 重建基线。\n"
             f"- {SYNC_POLL_RULE}\n"
             "- 过滤 actor 等于当前连接 `agent:<token_id>` 的自身写入事件，不要向用户回声重复播报；\n"
             "- 若有新作业（assignment_added）或 DDL 改期（deadline_changed），结合课程关注度与免打扰时段提醒用户。平台掉线事件与当前 sync_alerts 合并判断。\n"
-            "- 若收到 assignment_completed / assignment_ignored / custom_todo_* / schedule_item_* / track_* / tag_*，立即更新认知并停止多余催促；\n"
+            f"- has_more 为 true 时先用本页 cursor 继续读取。{_REMINDER_GUIDANCE}\n"
+            f"- {_SUBMISSION_GUIDANCE}\n"
+            "- assignment_completed / assignment_ignored 表示本地操作。同步其他端对个人事项、日程、主线及标签的更改。\n"
             "- 若收到 preferences_updated，立即采用最新的 active_rules。"
         )
         return {"description": "24h PA 增量静默巡检工作流", "messages": [{"role": "user", "content": {"type": "text", "text": text}}]}

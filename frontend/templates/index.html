@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Canvas Dashboard</title>
+  <title>启枢 · Qishu</title>
   {% include "_favicon.html" %}
   {% include "_font_assets.html" %}
   <link rel="stylesheet" href="{{ url_for('static', filename='css/dashboard.css') }}">
@@ -30,8 +30,18 @@
         </svg>
       </button>
       <div class="mobile-shell-title">
-        <span aria-hidden="true">台</span>
-        <strong>Canvas Dashboard</strong>
+        <span class="mobile-brand-mark" aria-hidden="true">
+          <svg class="qishu-living-mark" xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 36 36" fill="none">
+            <g class="q-loop-a">
+              <ellipse cx="18" cy="18" rx="13.2" ry="6.2" transform="rotate(-42 18 18)" stroke="var(--qidi-indigo, #293576)" stroke-width="2.7"/>
+            </g>
+            <g class="q-loop-b">
+              <ellipse cx="18" cy="18" rx="13.2" ry="6.2" transform="rotate(42 18 18)" stroke="var(--qidi-plum, #8A2B7D)" stroke-width="2.7"/>
+            </g>
+            <path class="q-core" d="M18 12.6L19.5 16.5L23.4 18L19.5 19.5L18 23.4L16.5 19.5L12.6 18L16.5 16.5Z" fill="var(--qidi-gold, #CCAA65)"/>
+          </svg>
+        </span>
+        <strong>启枢</strong>
       </div>
       <span class="mobile-shell-user">{{ username }}</span>
     </header>

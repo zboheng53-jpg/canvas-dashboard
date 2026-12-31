@@ -313,8 +313,8 @@ def test_public_auth_pages_render_product_landing_showcase_and_privacy_link(
     monkeypatch.setattr(dashboard_app.settings, "ICP_NUMBER", "闽ICP备2026026558号-1")
 
     expected_fragments = (
-        "多平台作业与日程面板",
-        "自动同步多平台作业与学校课表，整合长期规划。剥离杂音，一眼看清今天该做什么。",
+        "启枢 Qishu",
+        "汇总六个教学平台的作业和学校课表。接入你的 AI 助手，作业改期或临近截止时就能收到提醒。",
         "待办清单",
         "长期项目",
         "今日日程",
