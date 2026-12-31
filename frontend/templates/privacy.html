@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="blue">
+<html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>数据与隐私中心 · Canvas Dashboard</title>
+  <title>数据与隐私中心 · 启枢 Qishu</title>
   {% include "_favicon.html" %}
   {% include "_font_assets.html" %}
   <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
@@ -24,7 +24,7 @@
       color: var(--color-text-secondary, #4b5563);
     }
     .privacy-nav a {
-      color: var(--ds-accent-ink, #1d4fd7);
+      color: var(--accent-ink, #2f3877);
       text-decoration: none;
       font-weight: 500;
     }
@@ -40,7 +40,7 @@
       font-size: 12px;
       font-weight: 600;
       letter-spacing: 0.04em;
-      color: var(--ds-accent-ink, #1d4fd7);
+      color: var(--accent-ink, #2f3877);
       margin-bottom: 8px;
     }
     .privacy-hero h1 {
@@ -71,8 +71,8 @@
     .privacy-section__num {
       font-size: 12px;
       font-weight: 700;
-      color: var(--ds-accent-ink, #1d4fd7);
-      background: var(--color-surface-subtle, #f3f6fc);
+      color: var(--accent-ink, #2f3877);
+      background: var(--color-surface-subtle, #f6f7fc);
       padding: 2px 8px;
       border-radius: 999px;
     }
@@ -160,7 +160,7 @@
       margin-top: 14px;
       padding: 12px 16px;
       border-radius: 8px;
-      border: 1px solid var(--ds-line-soft, #dbeafe);
+      border: 1px solid var(--ds-line-soft, rgba(22, 25, 43, 0.08));
       background: var(--color-surface-subtle, #f8fafc);
       font-size: 13px;
       line-height: 1.65;
@@ -212,8 +212,8 @@
 
     <header class="card privacy-hero">
       <span class="privacy-eyebrow">DATA &amp; PRIVACY CENTER</span>
-      <h1>数据与隐私中心 · Canvas Dashboard</h1>
-      <p>Canvas Dashboard 仅围绕「汇总未完成作业、课表与个人待办」保存最小必要数据。以下直接回答关于数据的四个核心问题：保存什么、为什么保存、保存在哪里、怎么删除。</p>
+      <h1>数据与隐私中心 · 启枢 Qishu</h1>
+      <p>启枢（Qishu Hub）仅围绕「汇总未完成作业、课表与个人待办」保存最小必要数据。以下直接回答关于数据的四个核心问题：保存什么、为什么保存、保存在哪里、怎么删除。</p>
     </header>
 
     <!-- 1. 保存什么？ -->

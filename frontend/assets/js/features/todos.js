@@ -1449,8 +1449,16 @@
     function syncTodoFilterGlide() {
       const filtersEl = document.getElementById('todo-source-filters');
       const activeBtn = filtersEl?.querySelector('button.f-chip.is-active:not(.hidden)');
-      if (filtersEl && activeBtn && window.uiMotion?.glideIndicator) {
-        window.uiMotion.glideIndicator(filtersEl, activeBtn, { indicatorClass: 'ui-glide-pill' });
+      if (filtersEl && activeBtn) {
+        if (filtersEl.scrollWidth > filtersEl.clientWidth + 2 && typeof activeBtn.scrollIntoView === 'function') {
+          const reduced = Boolean(window.uiMotion?.prefersReducedMotion?.());
+          try {
+            activeBtn.scrollIntoView({ inline: 'nearest', block: 'nearest', behavior: reduced ? 'auto' : 'smooth' });
+          } catch (_) {}
+        }
+        if (window.uiMotion?.glideIndicator) {
+          window.uiMotion.glideIndicator(filtersEl, activeBtn, { indicatorClass: 'ui-glide-pill' });
+        }
       }
     }
 
@@ -2094,13 +2102,13 @@
             <span class="ui-empty__art" aria-hidden="true">
               <svg class="ui-empty-svg" width="72" height="64" viewBox="0 0 72 64" fill="none" xmlns="http://www.w3.org/2000/svg">
                 <circle cx="36" cy="32" r="27" fill="var(--color-empty-halo)" stroke="var(--color-empty-halo-ring)" stroke-width="1"/>
-                <rect x="18" y="14" width="36" height="36" rx="6" fill="var(--color-empty-surface)" stroke="var(--color-empty-stroke)" stroke-width="1.4" stroke-dasharray="3.5 3"/>
-                <rect x="24" y="21.5" width="9" height="9" rx="2.5" fill="var(--color-empty-surface)" stroke="var(--color-empty-accent)" stroke-width="1.5"/>
-                <path d="M26.3 26.2L28 27.9L30.8 24.7" stroke="var(--color-empty-accent)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-                <rect x="36.5" y="24.5" width="12" height="2.8" rx="1.4" fill="var(--color-empty-accent-soft)"/>
-                <circle cx="26.5" cy="37.5" r="2" fill="var(--color-empty-stroke-soft)"/>
-                <rect x="31.5" y="36.2" width="16.5" height="2.6" rx="1.3" fill="var(--color-empty-stroke-soft)"/>
-                <path d="M54.5 14L55.3 16.5L57.8 17.3L55.3 18.1L54.5 20.6L53.7 18.1L51.2 17.3L53.7 16.5L54.5 14Z" fill="var(--color-empty-accent)"/>
+                <path d="M36 14H24a6 6 0 0 0-6 6v24a6 6 0 0 0 6 6h24a6 6 0 0 0 6-6V32" fill="var(--color-empty-surface)" stroke="var(--color-empty-stroke)" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3.5 3"/>
+                <circle cx="36" cy="32" r="10.5" fill="var(--color-empty-surface)" stroke="var(--color-empty-stroke-soft)" stroke-width="1.4"/>
+                <circle cx="36" cy="32" r="6.5" fill="var(--color-empty-surface)" stroke="var(--color-empty-accent)" stroke-width="1.5"/>
+                <path d="M33.2 32.1L35.2 34.1L39.1 29.9" stroke="var(--color-empty-accent)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                <path d="M43.4 39.4L51.2 47.2" stroke="var(--color-empty-stroke)" stroke-width="1.5" stroke-linecap="round"/>
+                <path d="M52.5 12.5L53.6 15.6L56.7 16.7L53.6 17.8L52.5 20.9L51.4 17.8L48.3 16.7L51.4 15.6Z" fill="var(--color-qidi-gold, #CCAA65)"/>
+                <circle cx="23.5" cy="22.5" r="1.4" fill="var(--color-empty-accent-soft)"/>
               </svg>
             </span>
             <strong>${escapeHtml(emptyTitle)}</strong>
