@@ -1,24 +1,24 @@
-# Canvas Dashboard 基础设计契约
+# 启枢（Qishu Hub）基础设计契约
 
 ## 视觉定位
 
-面向个人学习、待办、课程、日程与长期项目管理的学习控制台：保持现有信息密度、柔和细线和圆角卡片，提供蓝白与苔绿两套外观，标题保留克制的编辑感衬线。
+面向个人学习、待办、课程、日程、长期项目管理与 Personal Agent / DeepSeek Harness 协作的校园学业中枢（原 `Canvas Dashboard`）：保持现有信息密度、柔和细线和圆角卡片，提供**墨靛（默认）、蓝白与苔绿三套并存外观**，标题保留克制的编辑感衬线。
 
 ## 已确认原则
 
 1. 保留总览页现有信息架构、卡片分区和整体密度。
-2. 默认采用蓝白（macOS Sequoia 瓷白画布 `#f2f4f8`、冷灰微染侧栏 `#ebeef4` 与纯白表面），可切换苔绿（京都素纸画布 `#efeee6`、冷石暖灰侧栏 `#e7e6dc` 与暖白卡片）。苔绿以温润素白为主导，松柏玉绿用于主操作、边框与选中状态的点缀；保留现有布局与圆角。
+2. 默认采用**墨靛**（暖石底色、靛紫鎏光：暖石纸画布 `#f4f4f2`、暖石侧栏 `#eaeae6`、矿物靛主色 `#293576` 与纯白表面；深色画布 `#15161a`、卡片 `#1d1f26` 与 `#1b1b1c` 侧栏，配顶部 `2.5px` 靛→梅→金光学脊线与左侧激活指示条、原创「星轨汇枢」活标识，右栏「今日日程」在每套主题×深浅色下收敛为「1 种主色 + 1 个相近强调色」的克制配色），并完整保留**蓝白**（macOS Sequoia 瓷白画布 `#f2f4f8`）与**苔绿**（京都素纸画布 `#efeee6`）**三色并存**，保留现有布局、时钟与数字字体、今日日程结构及日程课表布局。
 3. 静态卡片保持平面与柔和多层环境阴影；仅交互表面在 hover 时允许轻微抬升。
 4. 保留现有控件、卡片与弹窗的圆角，不为统一皮肤而缩小圆角或改变组件轮廓。
 5. 正文、控件、英文与数字使用 Geist；页面标题和内容标题使用 Noto Serif SC。
-6. 两套配色的主操作（`.ui-button--primary`）均采用轻量近白/淡色底（`#fbfdff` 浅蓝、`#f6f9f1` 浅绿、深色模式下浅半透明染色底）；边框、文字、hover 和 selected 随主题使用蓝色或苔绿色，避免大面积浓重实底压迫画面。
+6. 三套配色的轻质感主操作（`.ui-button--primary`）均采用轻量近白/淡色底（`#f6f7fb` 浅靛、`#fbfdff` 浅蓝、`#f6f9f1` 浅绿、深色模式下浅半透明染色底）；边框、文字、hover 和 selected 随主题变换。深色模式下实心 CTA 使用 `--color-action-solid`（墨靛为 `#4f5cd0`，白字 AA 与暗卡 AA-UI 双达标）。
 7. 所有颜色、字体、间距、圆角、阴影、动效与焦点样式必须通过 `tokens.css` 使用。
 8. 新组件至少覆盖 default、hover、active、focus-visible、disabled，以及适用的 loading、selected、error 状态。
 
 ## 外观与轻量动效
 
-- 偏好设置提供“蓝白 / 苔绿”；选择以 `cda_appearance` 保存在当前浏览器的 localStorage，不跨设备同步。共享头部的 `appearance.js` 在样式加载前恢复选择；存储不可用时仍可切换，明确提示无法记忆。
-- 默认变量和 `:root[data-theme="moss"]` 覆盖均维护在 `tokens.css`。主题只改变背景、正文、边框、主操作及焦点颜色；平台来源色与成功、警告、危险语义不随主题替换。`design-system.css` 不再在 body 或 dashboard-shell 重复定义全套颜色。
+- 偏好设置提供“墨靛（默认）/ 蓝白 / 苔绿”；选择以 `cda_appearance_v2` 保存在当前浏览器的 localStorage，不跨设备同步。共享头部的 `appearance.js` 在样式加载前恢复选择；存储不可用时仍可切换，明确提示无法记忆。
+- 默认变量（启迪浅/深）以及 `:root[data-theme="blue"]`、`:root[data-theme="moss"]` 浅/深覆盖均维护在 `tokens.css`（全部 6 块严格保持浅色在 `:root[data-resolved-scheme="dark"]` 之前）。主题只改变背景、正文、边框、主操作及焦点颜色；平台来源色与成功、警告、危险语义不随主题替换。`design-system.css` 不再在 body 或 dashboard-shell 重复定义全套颜色。
 - 总览使用 `appearance.css` 的 700 ms 整体入场，透明度从 0 到 1、从下方 16 px 上浮，以 `--ease-enter` 缓动收尾；动画结束不保留 transform，不为每次数据重绘重播。公开展示页的介绍、示例和登录卡片使用同类短错峰入场。系统启用“减少动态效果”时关闭入场动画。按钮等反馈使用共享时长和缓动变量。
 - 手机端（宽度不超过 768 px）的新增表单默认收起，通过清单标题旁的“新增”展开；收起保留草稿，失败保留表单与输入，成功后收起并将焦点返回入口。桌面表单保持常驻。
 - 手机是电脑完整工作台的补充，优先查看、新增、完成待办以及查看日程和当前行动。手机总览保留日期、教学周、校区与简要天气，省略湿度、秒钟和学期全称。任务主标题允许换行，隐藏课程副标题和重复来源标签，来源与截止／计划时间使用统一基线；详细信息经“更多 → 详情”访问。适配以 320–430 px 手机宽度及 768 px 边界验收，不以压缩所有桌面信息为目标。
@@ -26,7 +26,8 @@
 ## 桌面总览与交互精修
 
 - **顶部环境卡、KPI 与常驻录入栏**：保持三栏磨砂玻璃顶栏（25 px 温度 + 32 px 时钟 + 教学周徽章）、左文右数带语义圆点的紧凑 KPI 卡片，以及清晰分隔的常驻快速录入栏。
-- **macOS 侧栏导航层级**：分组标题收敛为小写距 `11px` 无衬线大写静音标签（`text-transform: uppercase`），导航项（`13.5px`）以带轻阴影的悬浮胶囊高亮当前视图与主题色图标。
+- **侧栏合并头与单行筛选条**：侧栏顶部将原创「星轨汇枢」活标识、「启枢」与动态时段问候/用户名合并为单块结构（同步时双星轨反向流转、中心星核微亮，收起态仅居中展示活标识与展开按钮）；待办清单来源与自定义标签默认收敛在单行水平滑轨内，仅在展开「显示来源」面板时回流，避免桌面端两行折行。
+- **macOS 侧栏导航层级**：分组标题收敛为小写距 `11px` 无衬线大写静音标签（`text-transform: uppercase`），导航项（`13.5px`）以带轻阴影的悬浮胶囊与左侧 `3px` 光学脊线高亮当前视图与主题色图标。
 - **待办卡片扁平单中轴结构、统一半透明悬停底色与语义分离**：每条待办桌面端收敛为 `~59px` 扁平单中轴条状卡片（`padding: 8px 14px`，圆角 `10px`），左侧 `16px`（移动端 `18px`）圆形完成环、中间透气双行（标题 + `4px` 间距下方 `999px` 圆润胶囊来源徽章与完整课程/项目副标题）、右侧水平居中的截止胶囊与紧贴右缘的常驻低饱和单色操作条（静止约 `56%` 透明度、行悬停升至 `100%`）共享同一水平中轴线，兼具高信息密度、逐列秩序与左右平衡。所有行内按钮（子任务展开、星标、跳过、详情、删除）共用同一无框半透明中性悬停/按压底色 token（`--color-todo-action-hover` / `--color-todo-action-active`），仅以图标或字色传达轻语义（星标暖琥珀、删除柔红、其余深墨），并在逾期/加星卡片上让完成环悬停色与卡片氛围保持一致。星标事项使用香槟暖琥珀浅底，连续逾期事项保持 `5px` 间距的柔粉圆角独立微卡片。
 - **Agent 接入双栏与显式权限选择**：使用中性的「连接名称」（无预设助手词），「允许 AI 做什么」通过双卡片单选平铺全部可见且默认未选中，用户必须显式确认权限后方可生成连接指引；个人约定中的课程偏好统一为正面的「重点课程」聚焦表述。
 
@@ -78,10 +79,10 @@ Badge、Tag、Status Dot、Count Pill、Success、Warning、Danger、Info、Aler
 
 ## 深浅色外观与多主题正交体系
 
-外观由 **主题色（`data-theme`：`blue` / `moss`，键 `cda_appearance_v2`）** 与 **明暗模式（`data-color-mode`：`system` 默认 / `light` / `dark`，解析结果 `data-resolved-scheme`，键 `cda_color_mode_v1`）** 正交组合。
+外观由 **主题色（`data-theme`：`qidi` 默认 / `blue` / `moss`，键 `cda_appearance_v2`）** 与 **明暗模式（`data-color-mode`：`system` 默认 / `light` / `dark`，解析结果 `data-resolved-scheme`，键 `cda_color_mode_v1`）** 正交组合。
 
 - `<head>` 中的 [appearance.js](file:///frontend/assets/js/appearance.js) 在首帧前同步写入 `data-theme`、`data-color-mode`、`data-resolved-scheme`、`data-sidebar-collapsed`（键 `cda_sidebar_collapsed_v1`）与 `<meta name="theme-color" id="theme-color-meta">`，消除闪烁。
-- [tokens.css](file:///frontend/assets/css/tokens.css) 为浅蓝、浅青苔、深蓝（`:root[data-resolved-scheme="dark"]`）与深青苔（`:root[data-theme="moss"][data-resolved-scheme="dark"]`）提供全套语义令牌；深色模式下切勿依赖硬编码白色或浅灰背景。
+- [tokens.css](file:///frontend/assets/css/tokens.css) 为墨靛（默认浅/深）、蓝白（浅/深）与苔绿（浅/深）全部 6 组组合提供语义令牌；深色模式下切勿依赖硬编码白色或浅灰背景。
 - 手动切换主题或明暗时，[appearance.js](file:///frontend/assets/js/appearance.js) 临时为 `<html>` 挂载 `.is-theme-switching`（`220ms` 统一过渡）并同步各面板中的 `.appearance-mode-segmented` 滑块指示器。
 
 ## 动效系统与共享反馈原语

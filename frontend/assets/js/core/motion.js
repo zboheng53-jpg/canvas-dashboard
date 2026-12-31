@@ -218,11 +218,11 @@
       entering.forEach((el) => {
         const anim = el.animate(
           [
-            { opacity: 0, transform: 'translateY(6px)' },
-            { opacity: 1, transform: 'translateY(0)' },
+            { opacity: 0, transform: 'translateY(-5px) scale(0.992)' },
+            { opacity: 1, transform: 'translateY(0) scale(1)' },
           ],
           {
-            duration: Math.min(200, duration),
+            duration: Math.min(220, duration),
             easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
           },
         );
@@ -270,6 +270,11 @@
     const delta = target - startValue;
     const isInt = Number.isInteger(target) && Number.isInteger(startValue);
     const startTime = global.performance ? global.performance.now() : Date.now();
+
+    el.classList.remove('is-number-ticking');
+    void el.offsetWidth;
+    el.classList.add('is-number-ticking');
+    global.setTimeout(() => el.classList.remove('is-number-ticking'), 260);
 
     const step = (now) => {
       const elapsed = Math.max(0, (now || Date.now()) - startTime);

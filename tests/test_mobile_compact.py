@@ -21,7 +21,7 @@ def create_todo(page, live_app, text, due_date, **extra):
 
 
 @pytest.mark.parametrize('width', [320, 360, 390, 430, 768])
-@pytest.mark.parametrize('theme', ['blue', 'moss'])
+@pytest.mark.parametrize('theme', ['qidi', 'blue', 'moss'])
 def test_mobile_overview_has_aligned_readable_content(live_app, browser, test_now, width, theme):
     page = browser.new_page(viewport={'width': width, 'height': 844}, reduced_motion='reduce')
     username = f'compact{width}{theme}'

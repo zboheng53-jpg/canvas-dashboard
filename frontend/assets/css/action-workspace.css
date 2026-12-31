@@ -147,12 +147,38 @@ details[open] > summary .project-disclosure-chevron {
 .period-event--one_off,
 .period-event--oneoff { border-left-color: var(--color-series-one-off); background: var(--color-series-one-off-soft); }
 .period-event--recurring { border-left-color: var(--color-series-recurring); background: var(--color-series-recurring-soft); }
-/* Overview right-rail timeline: one-off blocks use the calm course blue.
-   The full timetable keeps the orange one-off series color in its legend. */
+/* Overview right-rail timeline: adapts harmonically to the active theme palette
+   (qidi / blue / moss × light / dark) while keeping full timetable series colors intact. */
+#today-schedule-content .period-event--course {
+  background: var(--today-sched-course-bg);
+}
+#today-schedule-content .period-event--course:hover {
+  background: var(--today-sched-course-hover);
+}
+#today-schedule-content .period-event--course .period-event-time {
+  color: var(--today-sched-course-time);
+}
+#today-schedule-content .period-event--recurring {
+  background: var(--today-sched-recurring-bg);
+}
+#today-schedule-content .period-event--recurring:hover {
+  background: var(--today-sched-recurring-hover);
+}
+#today-schedule-content .period-event--recurring .period-event-time {
+  color: var(--today-sched-recurring-time);
+}
 #today-schedule-content .period-event--one_off,
 #today-schedule-content .period-event--oneoff {
-  border-left-color: var(--color-series-course);
-  background: var(--color-series-course-soft);
+  border-left-color: var(--color-action);
+  background: var(--today-sched-oneoff-bg);
+}
+#today-schedule-content .period-event--one_off:hover,
+#today-schedule-content .period-event--oneoff:hover {
+  background: var(--today-sched-oneoff-hover);
+}
+#today-schedule-content .period-event--one_off .period-event-time,
+#today-schedule-content .period-event--oneoff .period-event-time {
+  color: var(--today-sched-oneoff-time);
 }
 .period-event.is-done { opacity: .55; }
 .period-event.is-done .period-event-title {
@@ -682,6 +708,11 @@ details[open] > summary .project-disclosure-chevron {
 }
 .forward-tomorrow-head h3 {
   margin: 0;
+}
+.forward-tomorrow-head .ui-count-pill {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  border-color: var(--color-action-border);
 }
 .forward-tomorrow-disclosure > summary {
   display: flex;

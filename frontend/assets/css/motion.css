@@ -17,7 +17,10 @@ html.is-theme-switching .ui-control,
 html.is-theme-switching .ui-button,
 html.is-theme-switching .auth-landing-intro,
 html.is-theme-switching .auth-landing-right,
-html.is-theme-switching .auth-card {
+html.is-theme-switching .auth-card,
+html.is-theme-switching .todo-row,
+html.is-theme-switching .f-chip,
+html.is-theme-switching .sidebar-qishu-emblem {
   transition:
     background-color var(--motion-duration-panel) var(--ease-standard),
     border-color var(--motion-duration-panel) var(--ease-standard),
@@ -146,6 +149,68 @@ html.is-theme-switching .auth-card {
   animation: ui-slide-from-left var(--motion-duration-panel) var(--motion-ease-spring);
 }
 
+@keyframes ui-nav-spine-in {
+  from {
+    opacity: 0.35;
+    transform: scaleY(0.35);
+  }
+  to {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+}
+
+/* ---- Living Astrolabe Knot Emblem Micro-Motion ---- */
+.qishu-living-mark .q-loop-a,
+.qishu-living-mark .q-loop-b,
+.qishu-living-mark .q-core {
+  transition: transform 380ms var(--motion-ease-spring);
+  transform-box: view-box;
+  transform-origin: 18px 18px;
+}
+
+.up-profile-trigger:hover .qishu-living-mark .q-loop-a,
+.auth-landing-brand:hover .qishu-living-mark .q-loop-a {
+  transform: rotate(-10deg);
+}
+
+.up-profile-trigger:hover .qishu-living-mark .q-loop-b,
+.auth-landing-brand:hover .qishu-living-mark .q-loop-b {
+  transform: rotate(10deg);
+}
+
+.up-profile-trigger:hover .qishu-living-mark .q-core,
+.auth-landing-brand:hover .qishu-living-mark .q-core {
+  transform: scale(1.18) rotate(22deg);
+}
+
+@keyframes qishu-orbit-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+@keyframes qishu-orbit-spin-rev {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(-360deg); }
+}
+
+@keyframes qishu-core-pulse {
+  0%, 100% { transform: scale(1) rotate(0deg); opacity: 0.9; }
+  50% { transform: scale(1.18) rotate(45deg); opacity: 1; }
+}
+
+.qishu-living-mark.is-syncing .q-loop-a {
+  animation: qishu-orbit-spin 3.2s linear infinite;
+}
+
+.qishu-living-mark.is-syncing .q-loop-b {
+  animation: qishu-orbit-spin-rev 3.2s linear infinite;
+}
+
+.qishu-living-mark.is-syncing .q-core {
+  animation: qishu-core-pulse 1.4s ease-in-out infinite;
+}
+
 @keyframes ui-check-pop {
   0% {
     transform: scale(0.84);
@@ -158,8 +223,89 @@ html.is-theme-switching .auth-card {
   }
 }
 
+@keyframes ui-check-draw {
+  from {
+    stroke-dashoffset: 26;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes ui-star-pop {
+  0% {
+    transform: scale(0.82);
+  }
+  55% {
+    transform: scale(1.2);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes ui-kpi-tick {
+  0% {
+    transform: scale(1);
+  }
+  45% {
+    transform: scale(1.09) translateY(-1px);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes ui-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes ui-subtask-panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
 .todo-row.dismissed .btn-dismiss {
-  animation: ui-check-pop 280ms var(--motion-ease-spring);
+  animation: ui-check-pop 280ms var(--motion-ease-pop);
+}
+
+.todo-row.dismissed .todo-check-slot .btn-dismiss .todo-check-icon path {
+  stroke-dasharray: 26;
+  animation: ui-check-draw 210ms var(--motion-ease-spring);
+}
+
+.todo-row .btn-flag.active .todo-action-icon {
+  animation: ui-star-pop 260ms var(--motion-ease-pop);
+}
+
+.todo-row .subtask-toggle svg {
+  transition: transform 200ms var(--motion-ease-spring);
+}
+
+.todo-subtask-panel {
+  animation: ui-subtask-panel-in 200ms var(--motion-ease-spring);
+}
+
+.k-value.is-number-ticking {
+  animation: ui-kpi-tick 240ms var(--motion-ease-spring);
+}
+
+.todo-tag-popover,
+.todo-source-manager[open] .todo-source-manager-panel {
+  animation: ui-popover-in 200ms var(--motion-ease-spring);
 }
 
 /* ---- Row arrival pulse & project step handoff ---- */
@@ -235,7 +381,7 @@ html.is-theme-switching .auth-card {
   width: 100%;
   height: 100%;
   border-radius: inherit;
-  background: linear-gradient(90deg, var(--color-action), var(--color-action-hover));
+  background: var(--qidi-spine-h);
   box-shadow: inset 0 1px 0 color-mix(in srgb, var(--color-on-strong) 24%, transparent);
   transform-origin: left center;
   transform: scaleX(var(--progress, 0));
@@ -498,6 +644,13 @@ dialog.action-dialog[open]::backdrop {
   html.is-theme-switching .auth-landing-intro,
   html.is-theme-switching .auth-landing-right,
   html.is-theme-switching .auth-card,
+  html.is-theme-switching .todo-row,
+  html.is-theme-switching .f-chip,
+  html.is-theme-switching .sidebar-qishu-emblem,
+  .qishu-living-mark .q-loop-a,
+  .qishu-living-mark .q-loop-b,
+  .qishu-living-mark .q-core,
+  .todo-row .subtask-toggle svg,
   .ui-collapse,
   .ui-collapse.is-collapsed,
   .todo-group.is-collapsed > .ui-collapse,
@@ -518,6 +671,16 @@ dialog.action-dialog[open]::backdrop {
   .ui-step-enter,
   .ui-toast,
   .todo-row.dismissed .btn-dismiss,
+  .todo-row.dismissed .todo-check-slot .btn-dismiss .todo-check-icon path,
+  .todo-row .btn-flag.active .todo-action-icon,
+  .todo-subtask-panel,
+  .k-value.is-number-ticking,
+  .todo-tag-popover,
+  .todo-source-manager[open] .todo-source-manager-panel,
+  .academic-sidebar .sidebar-nav-item.is-active::before,
+  .qishu-living-mark.is-syncing .q-loop-a,
+  .qishu-living-mark.is-syncing .q-loop-b,
+  .qishu-living-mark.is-syncing .q-core,
   dialog.action-dialog[open],
   dialog.action-dialog[open]::backdrop {
     animation: none;

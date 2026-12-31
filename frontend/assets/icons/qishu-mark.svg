@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="qishu-icon-title qishu-icon-desc">
+  <title id="qishu-icon-title">启枢 · Qishu Hub</title>
+  <desc id="qishu-icon-desc">Original Astrolabe Knot emblem: two intersecting orbital rings in mineral indigo and plum embracing a central gold Polaris star.</desc>
+  <defs>
+    <linearGradient id="qishu-tile" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F1F0EC"/>
+    </linearGradient>
+    <linearGradient id="qishu-spine" x1="10" y1="0" x2="54" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#293576"/>
+      <stop offset="56%" stop-color="#8A2B7D"/>
+      <stop offset="100%" stop-color="#CCAA65"/>
+    </linearGradient>
+    <linearGradient id="qishu-gold" x1="22" y1="22" x2="42" y2="42" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E6CF96"/>
+      <stop offset="100%" stop-color="#CCAA65"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="url(#qishu-tile)"/>
+  <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="14.25" fill="none" stroke="rgba(22,24,32,0.11)" stroke-width="1.5"/>
+  <rect x="11" y="1" width="42" height="3" rx="1.5" fill="url(#qishu-spine)"/>
+  <g transform="translate(5, 5.5) scale(1.5)">
+    <ellipse cx="18" cy="18" rx="13.2" ry="6.2" transform="rotate(-42 18 18)" fill="none" stroke="#293576" stroke-width="2.7"/>
+    <ellipse cx="18" cy="18" rx="13.2" ry="6.2" transform="rotate(42 18 18)" fill="none" stroke="#8A2B7D" stroke-width="2.7"/>
+    <path d="M18 12.6L19.5 16.5L23.4 18L19.5 19.5L18 23.4L16.5 19.5L12.6 18L16.5 16.5Z" fill="url(#qishu-gold)"/>
+  </g>
+</svg>

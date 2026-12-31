@@ -149,13 +149,14 @@ function renderProjectOverviewState(title, copy, actionLabel = "", action = "", 
       <span class="ui-empty__art" aria-hidden="true">
         <svg class="ui-empty-svg" width="72" height="64" viewBox="0 0 72 64" fill="none" xmlns="http://www.w3.org/2000/svg">
           <circle cx="36" cy="32" r="27" fill="var(--color-empty-halo)" stroke="var(--color-empty-halo-ring)" stroke-width="1"/>
-          <path d="M22 18V15.5C22 14.3954 22.8954 13.5 24 13.5H30.5C31.6046 13.5 32.5 14.3954 32.5 15.5V18" fill="var(--color-empty-surface)" stroke="var(--color-empty-stroke)" stroke-width="1.4"/>
-          <rect x="18" y="18" width="36" height="30" rx="6" fill="var(--color-empty-surface)" stroke="var(--color-empty-stroke)" stroke-width="1.4" stroke-dasharray="3.5 3"/>
-          <path d="M26 33H46" stroke="var(--color-empty-stroke-soft)" stroke-width="1.5" stroke-linecap="round"/>
-          <circle cx="26" cy="33" r="3.2" fill="var(--color-empty-accent)" stroke="var(--color-empty-accent)" stroke-width="1.4"/>
-          <circle cx="36" cy="33" r="3.2" fill="var(--color-empty-surface)" stroke="var(--color-empty-accent)" stroke-width="1.5"/>
-          <circle cx="46" cy="33" r="3.2" fill="var(--color-empty-surface)" stroke="var(--color-empty-accent-soft)" stroke-width="1.5"/>
-          <path d="M52.5 13.5L53.2 15.8L55.5 16.5L53.2 17.2L52.5 19.5L51.8 17.2L49.5 16.5L51.8 15.8L52.5 13.5Z" fill="var(--color-empty-accent-soft)"/>
+          <rect x="21" y="15" width="24" height="30" rx="4" fill="var(--color-empty-surface)" stroke="var(--color-empty-stroke-soft)" stroke-width="1.3"/>
+          <rect x="27" y="19" width="26" height="30" rx="4.5" fill="var(--color-empty-surface)" stroke="var(--color-empty-stroke)" stroke-width="1.4" stroke-dasharray="3.5 2.5"/>
+          <path d="M33 27H47" stroke="var(--color-empty-accent)" stroke-width="1.6" stroke-linecap="round"/>
+          <path d="M33 33H44" stroke="var(--color-empty-accent-soft)" stroke-width="1.5" stroke-linecap="round"/>
+          <path d="M33 39H40" stroke="var(--color-empty-stroke-soft)" stroke-width="1.5" stroke-linecap="round"/>
+          <circle cx="26" cy="42" r="5.5" fill="var(--color-empty-surface)" stroke="var(--color-empty-accent)" stroke-width="1.5"/>
+          <path d="M26 39.4V44.6M23.8 42.4L26 44.6L28.2 42.4" stroke="var(--color-empty-accent)" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M54 13L54.9 15.6L57.5 16.5L54.9 17.4L54 20L53.1 17.4L50.5 16.5L53.1 15.6Z" fill="var(--color-qidi-gold, #CCAA65)"/>
         </svg>
       </span>
       <div><strong>${pEscape(title)}</strong><p>${pEscape(copy)}</p></div>
