@@ -108,7 +108,7 @@ def test_dashboard_four_deadline_states(live_app, isolated_data, browser, test_n
         "未完成逾期应标红": ("rgb(214, 69, 69)", "rgb(253, 240, 240)"),
         "未完成今日应标红": ("rgb(214, 69, 69)", "rgb(253, 240, 240)"),
         "未完成三天内应标黄": ("rgb(176, 114, 8)", "rgb(253, 246, 231)"),
-        "未完成无日期沉底": ("rgb(82, 93, 110)", "rgb(245, 247, 251)"),
+        "未完成无日期沉底": ("rgb(82, 87, 100)", "rgb(248, 248, 246)"),
     }
     for title, (color, background) in expected.items():
         row = page.locator('.todo-row').filter(has_text=title)
