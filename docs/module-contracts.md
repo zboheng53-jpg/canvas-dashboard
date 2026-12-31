@@ -1,6 +1,6 @@
 # 架构与业务约束
 
-本页保存当前模块边界与业务不变量；修改模块前阅读对应段落。开发和发布流程以 [development.md](development.md) 为准。业务约束变更同步本页，无需复制回 AGENTS.md。
+本页保存当前模块边界与业务不变量。修改模块前阅读对应段落。产品方向见[启枢产品定位与范围](product-direction.md)。开发和发布流程以 [development.md](development.md) 为准。业务约束变更同步本页，无需复制回 AGENTS.md。
 
 ## 项目结构
 
@@ -150,8 +150,13 @@ canvas-dashboard/
   - **课堂派**：凭据加密存储，支持短信验证码与账号密码双模式登录（支持可选 `remember_password` 加密记住密码自动续期）；动态获取当学期有效课程，抓取作业与随堂测验并保留已提交项（映射为 `remote_status="submitted"`，不再丢弃）；使用 `PlatformStateStore` 叠加本地状态。
   - **同济OJ**：凭据与会话加密存储，默认支持同济统一身份认证登录（`Unified_Certification`）并提供平台密码登录回退；仅只读抓取顶层作业列表，将每次作业作为一条待办事项导入，不读取提交记录或按分数判定完成，绝不打开题目详情或提交任何作业。完成与撤销由用户手动操作，沿用稳定作业 ID，并通过独立的 `PlatformStateStore` 叠加本地状态；已关闭但未完成的作业同样走 30 天留存合并，同步与缓存版本更新不得重置本地状态或外部作业子任务。
     生产环境的 OJ 与统一认证 HTTP 会话通过本机专用 VPN 网关；网关不可用时请求失败并保留缓存，不退回公网。网关只允许到 OJ 和统一认证主机的 HTTPS 隧道，使用独立容器和校园 DNS，不改变宿主机路由或其他平台会话。
-- **Agent v2（`routes/agent_v2.py`、`agent_auth.py`、`agent_ledger.py`）**
+- **Agent v2（`routes/agent_v2.py`、`agent_auth.py`、`agent_ledger.py`、`services/agent_reminders.py`）**
   - 个人内容可见性同时约束全量查询和增量记录。增量分页只返回可见事件，游标会跨过不可见事件。
+  - `list_changes` 默认返回完整结果。开启 `compact` 后仍执行权限过滤、同步可信度判定和重试调度。仅当游标有效、无可见事件、无下一页、无截止提醒、已配置来源全部确认且无需重试时，才返回带 `compact: true` 的精简结果，保留游标、事件列表、变化与分页标记、偏好版本和建档状态。
+  - 每轮传入 `include_reminders: true` 时，末页按上海时间、`reminder_minutes` 和当前可见的待办计算 `reminders`。首次检查只覆盖已进入提醒范围且尚未过期的事项。后续检查包括跨过提醒点的事项、刚提前到范围内的作业和到期唤醒的事项。已提交、已完成、已忽略、搁置和仍在暂缓中的事项跳过。个人事项遵守与 `list_tasks` 相同的权限和主线可见性。仅有日期时按自然日展示。平台状态未知、来源未确认或上游已移出时标记 `requires_verification`。
+  - 重复待办只检查首页选出的最早待办期次。新建系列时，以及完成、跳过或改期使另一期待办进入清单时，事件用 `new_pending_ref` 标记新期次。巡检按最新状态核对该引用，处理未来期次不会重复提醒当前项。
+  - `has_changes` 只反映账本事件。提醒按需生成，独立于事件分页，不写入共享账本。每个客户端原样续用自己的游标。免打扰区间含起点、不含终点，两端相等代表全天可提醒。免打扰和翻页期间保留上次提醒进度，首次巡检则保留起始时间。恢复后按最新状态核对，已过截止的提醒标记 `past_due`。客户端按事项引用和有效截止合并本轮消息，处理成功后保存游标。重试旧游标可能再次收到同一提醒。
+  - 同一平台事项的提交状态变化通过 `list_changes` 返回。仅状态变化或同时修改详情时，`assignment_changed` 携带 `old_remote_status` 和 `remote_status`。若同时改期，这对字段只随 `deadline_changed` 返回一次。首次快照和未记录过状态的旧条目先建立基线。`unknown` 表示无法确认，不能据此判定已交或待交。本地勾选、忽略及列表移出均不代表平台提交。助手按游标读完各页后，以 `canonical_ref` 合并同一作业的变化。
   - `/mcp` 使用 Streamable HTTP。直连客户端可用 `/api/agent/v2/tools/<name>`。两者共用同一组工具、Bearer 鉴权和账户隔离，并按连接权限档位控制可见与可调用工具。
   - v2 连接支持三档权限：`read`（`read`，仅查看）、`academic_collaborate`（`read` + `academic_write`，可调 `update_assignment` 标记 6 平台作业完成/忽略/备注）、`full_collaborate`（`read` + `academic_write` + `write`，默认包含个人工作区读写，开放 `upsert_schedule` / `delete_schedule`、`create_task` / `update_task` / `delete_task`、`manage_track` 与 `manage_tag`）。首次成功读取时在同一锁内标记连接为已验证，多连接互不踢线、各自独立撤销。
   - `agent_preferences.json` 保存提醒规则、课程关注度、免打扰、习惯与 `include_personal`（仅控制 `read` 与 `academic_collaborate` 对个人待办/日程的只读可见性）。工具层不再维护固定 `daily_briefing` 模板，改用 `get_overview` 返回的客观时间信号（`days_since_review`、`days_overdue`、`days_since_progress`、`surfaced_from_snooze`）、`review_and_triage` Prompt 与内置 Routing Harness 规则；`upsert_schedule` 返回与课表及已有日程的 `conflicts`，`manage_track` 在进行中主线 > 5 条时返回 `soft_limit_warning`。

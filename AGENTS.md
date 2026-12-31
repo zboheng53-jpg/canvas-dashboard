@@ -1,6 +1,6 @@
 # Canvas Dashboard Agent Guide
 
-Flask webapp for aggregating unfinished assignments and exams from Canvas, 好课, 智学盟, 智慧树, 课堂派, 同济OJ, and custom todos.
+启枢 Qishu（Canvas Dashboard）是聚合六个教学平台事项与个人待办的 Flask 应用。[产品定位与范围](docs/product-direction.md)明确当前方向为 A 学业信息聚合与提醒、B Agent 可靠监控与连接、C 课程资料与工作区。文化节推广并形成同课用户基础后，再推进课程信息共建。
 
 `AGENTS.md` is the canonical project rule file. `CLAUDE.md` must point to the same content; prefer a symbolic link, and use a hard link on Windows when symbolic-link privilege is unavailable.
 

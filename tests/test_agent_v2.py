@@ -5,6 +5,7 @@ import agent_ledger
 import agent_refresh
 import canvas_auth
 import platform_sync
+import sync_credibility
 import user_paths
 from storage import read_json_file, write_json_file
 from test_action_workspace import workspace
@@ -16,6 +17,15 @@ def bearer(token):
 
 def tool(client, token, name, args=None):
     return client.post(f"/api/agent/v2/tools/{name}", headers=bearer(token), json=args or {})
+
+
+def mcp_changes(client, token, **arguments):
+    result = client.post("/mcp", headers=bearer(token), json={
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "list_changes", "arguments": arguments},
+    }).get_json()["result"]
+    assert not result["isError"], result["content"]
+    return result["structuredContent"], result["content"][0]["text"]
 
 
 def issue(client, headers, *, name="Muse", mode="read"):
@@ -39,6 +49,7 @@ def test_multi_pa_tokens_coexist_with_independent_permissions_and_guide(workspac
     assert guide_data["ok"] and guide_data["connection_mode"] == "read"
     assert "update_assignment" not in guide_data["tools"]
     assert "list_changes" in guide_data["guide_markdown"]
+    assert guide_data["polling_recipe"]["poll_arguments"] == {"compact": True, "include_reminders": True}
 
     catalog = client.get("/api/agent/v2/tools", headers=bearer(dsh["token"]))
     assert catalog.status_code == 200
@@ -92,6 +103,8 @@ def test_standard_mcp_tools_resources_prompts_and_origin_guard(workspace):
     assert overview_spec["annotations"]["openWorldHint"] is True
     changes_spec = next(t for t in listed if t["name"] == "list_changes")
     assert changes_spec["annotations"]["readOnlyHint"] is False
+    assert changes_spec["inputSchema"]["properties"]["compact"]["default"] is False
+    assert changes_spec["inputSchema"]["properties"]["include_reminders"]["default"] is False
 
     # Call get_overview -> structuredContent + concise readable text + needs_onboarding
     called = client.post("/mcp", headers=bearer(token), json={
@@ -122,6 +135,7 @@ def test_standard_mcp_tools_resources_prompts_and_origin_guard(workspace):
         "jsonrpc": "2.0", "id": 7, "method": "prompts/get", "params": {"name": "poll_changes", "arguments": {"cursor": "abc:1"}}
     }).get_json()["result"]
     assert "list_changes" in prompt_get["messages"][0]["content"]["text"]
+    assert "include_reminders=true" in prompt_get["messages"][0]["content"]["text"]
 
 
 def test_overview_keeps_undated_tasks_and_realistic_staleness(workspace):
@@ -229,6 +243,110 @@ def test_preferences_personal_visibility_and_per_token_collaboration(workspace):
     assert tool(client, collab_token, "update_assignment", {**change, "id": personal[0]["id"]}).status_code == 404
 
 
+def test_compact_poll_shrinks_only_quiet_pages_and_advances_over_private_changes(workspace):
+    client, headers = workspace
+    token = issue(client, headers)["token"]
+    write_json_file(user_paths.user_dir("alice") / "haoke_cache.json", [])
+    platform_sync.record_result("alice", "haoke", ok=True, has_cache=True)
+    baseline = tool(client, token, "get_overview").get_json()
+    cursor = baseline["cursor"]
+    agent_ledger.record_entity_event("alice", "custom_todo", "created", 1, {"title": "个人事项"})
+
+    full = tool(client, token, "list_changes", {"cursor": cursor})
+    regular = full.get_json()
+    assert "active_rules" in regular and "platforms" in regular["sync_credibility"]
+    assert regular["sync_credibility"]["confirmed_sources"] == ["haoke"]
+    assert "compact" not in regular
+    short = tool(client, token, "list_changes", {"cursor": cursor, "compact": True})
+    assert short.status_code == 200
+    page, text = mcp_changes(client, token, cursor=cursor, compact=True)
+    assert page == short.get_json() == {
+        "compact": True, "cursor": regular["cursor"], "has_changes": False, "has_more": False,
+        "events": [], "preferences_version": baseline["preferences_version"],
+        "needs_onboarding": baseline["needs_onboarding"],
+    }
+    assert page["cursor"] != cursor and page["cursor"] in text
+    assert "保持静默" in text and "个人事项" not in text
+    assert len(short.data) < len(full.data) / 5
+
+    # The advanced cursor still delivers the next visible event and updated preferences.
+    saved = tool(client, token, "save_preferences", {"reminder_minutes": 120}).get_json()
+    changed, _ = mcp_changes(client, token, cursor=page["cursor"], compact=True)
+    assert [ev["type"] for ev in changed["events"]] == ["preferences_updated"]
+    assert changed["active_rules"]["reminder_minutes"] == 120
+    assert changed["preferences_version"] == saved["preferences_version"]
+    assert "compact" not in changed
+
+
+def test_compact_poll_preserves_bootstrap_and_invalid_cursor_recovery(workspace):
+    client, headers = workspace
+    token = issue(client, headers)["token"]
+    initial, _ = mcp_changes(client, token, compact=True)
+    assert "hint" in initial and "active_rules" in initial and "compact" not in initial
+    expired, text = mcp_changes(client, token, cursor="wrong:1", compact=True)
+    assert expired["resync_required"] and "compact" not in expired
+    assert "get_overview" in text and "保持静默" not in text
+    assert tool(client, token, "list_changes", {"compact": "false"}).status_code == 400
+
+
+def test_submission_changes_reach_read_only_agent_once_across_http_and_mcp(workspace):
+    client, headers = workspace
+    token = issue(client, headers)["token"]
+    path = user_paths.user_dir("alice") / "haoke_cache.json"
+    task = {"id": 42, "course": "自动控制", "title": "实验报告", "due_ts": "2026-07-18"}
+
+    def publish(**fields):
+        seq, started = platform_sync.begin_sync_attempt()
+        result = platform_sync.commit_sync_writeback(
+            "alice", "haoke", attempt_seq=seq, attempt_started_at=started,
+            outcome=sync_credibility.SyncOutcome("haoke", "complete_success", has_cache=True),
+            write_cache_fn=lambda: write_json_file(path, [{**task, **fields}]),
+        )
+        assert result["committed"] and result["cache_written"]
+
+    publish(remote_status="pending")
+    cursor = tool(client, token, "get_overview").get_json()["cursor"]
+    publish(remote_status="submitted")
+    publish(remote_status="graded")  # Same submission state, different upstream spelling.
+    page, text = mcp_changes(client, token, cursor=cursor, compact=True)
+    assert page["events"] == tool(client, token, "list_changes", {"cursor": cursor}).get_json()["events"]
+    event, = page["events"]
+    assert event["type"] == "assignment_changed" and event["actor"] == "system"
+    assert event["canonical_ref"] == "haoke:42"
+    assert (event["old_remote_status"], event["remote_status"]) == ("pending", "submitted")
+    assert "pending → submitted" in text and "canonical_ref=haoke:42" in text
+
+    publish(remote_status="returned")
+    publish(remote_status="unknown")
+    reopened, text = mcp_changes(client, token, cursor=page["cursor"], limit=1, compact=True)
+    assert reopened["has_more"] and "submitted → pending" in text
+    unknown, text = mcp_changes(client, token, cursor=reopened["cursor"])
+    assert not unknown["has_more"] and "pending → unknown" in text
+    assert unknown["events"][0]["remote_status"] == "unknown"
+
+    publish(done=True, due_ts="2026-07-16", description="修订要求")
+    combined, text = mcp_changes(client, token, cursor=unknown["cursor"])
+    deadline, details = combined["events"]
+    assert deadline["type"] == "deadline_changed" and deadline["old_due_at"] == task["due_ts"]
+    assert deadline["old_remote_status"] == "unknown" and deadline["remote_status"] == "submitted"
+    assert details["type"] == "assignment_changed" and "old_remote_status" not in details
+    assert text.count("unknown → submitted") == 1
+    assert not mcp_changes(client, token, cursor=combined["cursor"])[0]["has_changes"]
+
+
+def test_legacy_status_baseline_and_deadline_only_transition():
+    old = {"title": "作业", "course": "力学", "due_ts": None, "url": "", "description": ""}
+    baseline = {"items": {"haoke:1": old}}
+    pending = {**old, "remote_status": "pending"}
+    events, next_snapshot = agent_ledger._compute_snapshot_diff("haoke", {"haoke:1": pending}, baseline)
+    assert not events
+    submitted = {**pending, "remote_status": "submitted", "due_ts": "2026-07-18"}
+    events, _ = agent_ledger._compute_snapshot_diff("haoke", {"haoke:1": submitted}, next_snapshot)
+    (kind, fields), = events
+    assert kind == "deadline_changed" and fields["old_due_at"] is None
+    assert (fields["old_remote_status"], fields["remote_status"]) == ("pending", "submitted")
+
+
 def test_ledger_baseline_outage_empty_feed_and_confirmed_removal(workspace):
     client, headers = workspace
     path = user_paths.user_dir("alice") / "haoke_cache.json"
@@ -321,6 +439,9 @@ def test_mcp_poll_queues_retry_for_connected_degraded_sources(workspace, monkeyp
     assert requested == [("alice", ["canvas"])]
     assert response["refresh_check"]["triggered"] == ["canvas"]
     assert response["sync_credibility"]["platforms"]["canvas"]["refreshing"] is True
+    retry, text = mcp_changes(client, token, cursor=response["cursor"], compact=True)
+    assert retry["refresh_check"]["triggered"] == ["canvas"] and "compact" not in retry
+    assert "保持静默" not in text and "后台重试" in text
 
     overview_call = client.post("/mcp", headers=bearer(token), json={
         "jsonrpc": "2.0", "id": 42, "method": "tools/call",

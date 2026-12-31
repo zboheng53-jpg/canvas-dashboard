@@ -1,6 +1,6 @@
 # Architecture
 
-模块行为的完整约束见 [module-contracts.md](module-contracts.md)；本页保留运行拓扑与架构说明。
+本页描述当前运行架构。模块行为见[模块约定](module-contracts.md)，开发方向见[启枢产品定位与范围](product-direction.md)。课程信息共建尚未启用，账户之间仍然隔离。
 
 Canvas Dashboard is a single-process Flask/Waitress application for a small group of independent users. It aggregates work from Canvas, 好课, 智学盟, 智慧树, 课堂派, 同济 OJ, and personal todos. It does not share tasks between accounts. Production uses nginx for TLS and reverse proxying, while a separate systemd worker refreshes 智慧树 data.
 

@@ -97,12 +97,13 @@ MODULE_TESTS: dict[str, tuple[str, ...]] = {
     ),
     "tag_store.py": ("tests/test_custom_tags.py", "tests/test_r2_personal_tx.py"),
     "recurring_todo_store.py": (
+        "tests/test_agent_reminders.py",
         "tests/test_recurring_todo_store.py",
         "tests/test_recurring_todos_api.py",
         "tests/test_r2_personal_tx.py",
     ),
     "external_subtasks.py": ("tests/test_external_subtasks.py", "tests/test_custom_todo_subtasks.py"),
-    "platform_state.py": ("tests/test_platform_state.py", "tests/test_r2_platform_tx.py"),
+    "platform_state.py": ("tests/test_platform_state.py", "tests/test_r2_platform_tx.py", "tests/test_agent_reminders.py"),
     "platform_sync.py": (
         "tests/test_session_and_platform_sync.py",
         "tests/test_r1_reliability_baseline.py",
@@ -120,19 +121,23 @@ MODULE_TESTS: dict[str, tuple[str, ...]] = {
     "login_capacity.py": ("tests/test_login_capacity.py",),
     "agent_auth.py": ("tests/test_agent_auth.py", "tests/test_agent_v2.py"),
     "agent_ledger.py": (
+        "tests/test_agent_reminders.py",
         "tests/test_agent_v2.py",
         "tests/test_r2_wal_core.py",
         "tests/test_r4_backend_credibility.py",
     ),
     "agent_refresh.py": ("tests/test_agent_v2.py",),
     "routes/agent_v2.py": (
+        "tests/test_agent_reminders.py",
         "tests/test_agent_v2.py",
         "tests/test_r2_personal_tx.py",
         "tests/test_r4_backend_credibility.py",
     ),
     "routes/bootstrap.py": ("tests/test_bootstrap_api.py", "tests/test_r4_backend_credibility.py"),
     "routes/planning.py": ("tests/test_action_workspace.py", "tests/test_r2_personal_tx.py"),
+    "services/agent_reminders.py": ("tests/test_agent_reminders.py", "tests/test_agent_v2.py"),
     "services/workspace.py": (
+        "tests/test_agent_reminders.py",
         "tests/test_action_workspace.py",
         "tests/test_r2_personal_tx.py",
         "tests/test_r4_backend_credibility.py",
