@@ -424,11 +424,10 @@ def _build_platforms(
 
     credibility = sync_credibility.evaluate_all(sync_platforms, now=now_cst, overrides=sync_overrides)
     refresh_check = agent_refresh.request_unconfirmed_refresh(username, credibility)
-    for source in (refresh_check or {}).get("triggered", []):
-        platforms[source]["refreshing"] = True
-        credibility["platforms"][source]["refreshing"] = True
     for source in platform_sync.PLATFORMS:
         platforms[source]["sync"] = credibility["platforms"][source]
+        if platforms[source]["sync"]["refreshing"]:
+            platforms[source]["refreshing"] = True
 
     return platforms, credibility, refresh_check
 

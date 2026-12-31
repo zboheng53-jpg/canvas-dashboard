@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 import pytest
 
 import agent_ledger
+import agent_refresh
 import haoke_client
 import platform_sync
 import recurring_todo_store
@@ -11,7 +12,7 @@ import user_paths
 from routes import agent_v2
 from storage import write_json_file
 from test_action_workspace import workspace
-from test_agent_v2 import issue, mcp_changes, tool
+from test_agent_v2 import _age_complete_sync, issue, mcp_changes, tool
 
 
 @pytest.fixture
@@ -77,6 +78,26 @@ def test_clock_alone_triggers_once_with_replayable_cursor(workspace, clock):
     empty, _ = poll(client, token, page["cursor"])
     assert empty["compact"] and not empty.get("reminders")
     assert not agent_ledger.changes("alice", cursor)["events"]
+
+
+def test_reminder_and_stale_source_share_one_poll_and_one_retry(workspace, clock, monkeypatch):
+    client, headers = workspace
+    publish([task(1, clock.current + timedelta(minutes=70))])
+    token, cursor = start(client, headers)
+    initial, _ = poll(client, token, cursor)
+    clock.current += timedelta(minutes=10)
+    _age_complete_sync("canvas", 7)
+    calls = []
+    monkeypatch.setattr(agent_refresh, "_starters", lambda: {
+        "canvas": lambda user: calls.append(user) or True,
+    })
+    page, text = poll(client, token, initial["cursor"])
+    assert calls == ["alice"]
+    assert not page["has_changes"] and "compact" not in page
+    assert page["refresh_check"]["triggered"] == ["canvas"]
+    assert page["sync_alerts"]["canvas"]["incident_id"]
+    assert page["reminders"][0]["canonical_ref"] == "haoke:1"
+    assert "已排入后台刷新队列" in text and "报告1" in text and "保持静默" not in text
 
 
 def test_quiet_hours_defer_until_wake_and_recheck_submission(workspace, clock):

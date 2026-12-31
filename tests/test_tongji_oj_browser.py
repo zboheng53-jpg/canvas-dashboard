@@ -7,7 +7,6 @@ import time
 import pytest
 from playwright.sync_api import expect
 
-import agent_refresh
 import platform_sync
 import haoke_client
 import app as dashboard_app
@@ -16,14 +15,7 @@ import tongji_oj_client
 from storage import read_json_file, write_json_file
 
 
-@pytest.fixture(autouse=True)
-def keep_manual_oj_refresh_scenarios_isolated(monkeypatch):
-    # These browser cases exercise explicit refresh and cache-only UI behavior.
-    # Automatic stale-cache dispatch is covered by test_bootstrap_api.py.
-    monkeypatch.setattr(agent_refresh, "request_unconfirmed_refresh", lambda username, credibility: None)
-
-
-def _open_connected_oj(page, live_app, username):
+def _open_connected_oj(page, live_app, username, *, automatic=False):
     page.goto(f"{live_app}/register")
     page.fill("#register-username", username)
     page.fill("#register-password", "strong-password")
@@ -32,6 +24,9 @@ def _open_connected_oj(page, live_app, username):
     page.wait_for_function("tongjiojPending === null")
     tongji_oj_client.save_credentials(username, "fake-student", "fake-password")
     platform_sync.mark_connected(username, "tongjioj")
+    if not automatic:
+        # A recent attempt keeps automatic retries in cooldown for manual cases.
+        platform_sync.update(username, "tongjioj", lambda s: s.update(last_attempt_at=s["connected_at"]))
 
 
 def _item(test_now, title="Cached OJ homework", course="45"):
@@ -231,9 +226,10 @@ def test_oj_course_switch_ignores_older_inflight_response(live_app, browser, tes
 
 
 @pytest.mark.waitress(threads=4)
-def test_slow_oj_refresh_leaves_production_request_threads_available(live_app, browser, test_now, monkeypatch):
+@pytest.mark.parametrize("automatic", [False, True])
+def test_slow_oj_refresh_leaves_production_request_threads_available(live_app, browser, test_now, monkeypatch, automatic):
     page = browser.new_page()
-    _open_connected_oj(page, live_app, "ojthreads")
+    _open_connected_oj(page, live_app, "ojthreads", automatic=automatic)
     tongji_oj_client._save_cache_payload("ojthreads", [_item(test_now)], [])
     started, release, finished = Event(), Event(), Event()
     calls = []
@@ -253,9 +249,10 @@ def test_slow_oj_refresh_leaves_production_request_threads_available(live_app, b
     try:
         page.reload()
         expect(page.locator("#todo-list")).to_contain_text("Cached OJ homework")
-        page.wait_for_function("tongjiojPending === null")
-        page.wait_for_function("Object.values(platformRequests).every(count => count === 0) && workspaceRefreshing === false")
-        page.click("#btn-refresh")
+        if not automatic:
+            page.wait_for_function("tongjiojPending === null")
+            page.wait_for_function("Object.values(platformRequests).every(count => count === 0) && workspaceRefreshing === false")
+            page.click("#btn-refresh")
         assert started.wait(2)
         # Four concurrent slow refreshes previously filled all four Waitress threads.
         page.evaluate("""() => {

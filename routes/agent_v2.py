@@ -68,7 +68,15 @@ AGENT_WRITABLE_PREF_KEYS = (
 )
 
 SUPPORTED_MCP_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-AGENT_MCP_VERSION = "2.4.0"
+AGENT_MCP_VERSION = "2.5.0"
+SYNC_POLL_RULE = (
+    "精简回复 compact=true 说明所有来源已确认，可清除上轮同步告警。其他回复每轮都检查 sync_alerts，即使 has_changes=false。按平台记录 incident_id，"
+    "首次出现或转为需要重新登录时提醒一次，同一故障不重复提醒。"
+    "仅在 sync_credibility.platforms 对应来源 is_confirmed=true 后重置提醒。"
+    "refresh_check.triggered 表示已入队，already_refreshing 表示正在同步，"
+    "dispatch_failed 表示未能入队。排队、重试和冷却都不代表恢复。"
+    "没有新告警、截止提醒和需要提醒的变动时保持静默。"
+)
 PLATFORM_STALE_HOURS = {
     "canvas": (2, 6),
     "haoke": (2, 6),
@@ -128,7 +136,7 @@ TOOLS = {
         open_world=True,
     ),
     "list_changes": _tool(
-        "传入上次保存的 cursor 拉取作业、提交状态、截止时间、个人事项和约定的变化。actor 标识来源，old_remote_status 和 remote_status 表示平台提交状态的变化。已连接平台未确认时按冷却规则排队重试。定时巡检建议开启 compact 和 include_reminders。",
+        "传入上次保存的 cursor 拉取作业、提交状态、截止时间、个人事项和约定的变化。actor 标识来源，old_remote_status 和 remote_status 表示平台提交状态的变化。已连接平台未确认时按冷却规则排队重试。定时巡检建议开启 compact 和 include_reminders。" + SYNC_POLL_RULE,
         {
             "cursor": TEXT,
             "limit": {"type": "integer", "minimum": 1, "maximum": 100},
@@ -713,8 +721,9 @@ def _build_instructions(prefs, tier="read", courses=None):
         "2. 首次调用 get_overview 建立基线并保存 cursor。定时巡检调用 list_changes(cursor=..., compact=true, include_reminders=true)。"
         "收到 compact=true 的回复时保存返回的 cursor 并静默结束。其他回复先检查 resync_required，若为 true 则重调 get_overview。"
         "有后续页时用返回的 cursor 继续读取。未确认的已连接来源按冷却规则自动排队重试。",
+        SYNC_POLL_RULE,
         _REMINDER_GUIDANCE,
-        "3. 掉线、部分未确认与陈旧告警：只要 sync_credibility.has_unconfirmed 为 true、degraded_sources/unconfirmed_sources 非空或收到 platform_offline，必须明确提醒用户对应平台异常/部分课程未确认/数据较旧；若 refresh_check.triggered 非空，可说明后台重试已启动，但在完整同步确认前仍以旧缓存为准；若同时活跃待办为 0，必须表述为“暂无已确认待办，部分来源尚未更新”，绝不可误报“无作业”或“全部清零”。",
+        "3. 按 sync_alerts 的原因区分数据较旧、部分课程未确认和需要重新登录。未确认时仍以旧缓存为准。若同时活跃待办为 0，必须表述为“暂无已确认待办，部分来源尚未更新”，绝不可误报“无作业”或“全部清零”。",
         _SUBMISSION_GUIDANCE,
         _tier_instruction_line(tier, prefs),
         _onboarding_block(prefs, courses or []),
@@ -759,7 +768,7 @@ def _build_connect_card(base_url, token, name, mode, prefs):
         "1. 如果你支持「MCP 连接器 / 安全凭据托管」（会弹出连接器页让用户粘凭据），请优先引导我把上方的 MCP 地址与 Bearer 凭据填入安全连接器（token 不落到本地文件）；不用裸浏览器直接抓取指南 URL。",
         "2. 连上之后再读取 MCP 的 prompts/get(\"onboarding\") 或带 Bearer 头请求指南页，并调用 get_overview 建立基线（记住初始 cursor 与当前 token_id）。",
         onboard_line,
-        "4. 定时巡检调用 list_changes(cursor=..., compact=true, include_reminders=true)。查看变化、截止提醒和同步告警，跳过自己的写入，处理后保存返回的游标。精简回复保持静默。",
+        "4. 定时巡检调用 list_changes(cursor=..., compact=true, include_reminders=true)。查看变化、截止提醒和新增的同步告警，跳过自己的写入，处理后保存返回的游标。精简回复保持静默。",
     ])
 
 
@@ -782,11 +791,12 @@ def _build_guide_markdown(base_url, prefs, tier, courses):
         "1. 首次调用 `get_overview`（`{}`）建立基线，保存返回的 `cursor`、`preferences_version` 与 `token_id`。",
         '2. 按用户约定的间隔调用 `list_changes`，传入 `{"cursor": "<上次的cursor>", "compact": true, "include_reminders": true}`。',
         "   - 先检查 `resync_required`，为 true 时调用 `get_overview` 重建基线。无变化、无提醒、无告警且未触发重试时保持静默。",
+        "   - 每轮按上面的 sync_alerts 规则检查同步告警，has_changes 只表示事件变动。",
         "   - 若 `has_changes` 为 `true` → 先过滤掉 `actor == \"agent:<你的token_id>\"` 的自身写入回声事件，再按事件类型处理：",
         "     - `assignment_added` / `deadline_changed`：结合课程 `priority`（核心课优先）和免打扰时段提醒用户；",
         "     - `assignment_completed` 和 `assignment_ignored` 仅更新本地完成或忽略状态。",
         "     - `custom_todo_*` / `schedule_item_*` / `track_*` / `tag_*` 同步用户在其他端的操作。",
-        "     - `platform_offline`：明确告知用户该平台掉线或需重新登录；",
+        "     - `platform_offline`：与当前 sync_alerts 合并判断，避免重复提醒或重报已恢复的平台；",
         "     - `preferences_updated`：约定已更新，立即同步返回中最新的 `active_rules`。",
         "   - 若 `has_more` 为 true，用返回的 cursor 继续读取，合并同一事项的变化后再提醒。处理完毕保存最新 cursor。",
         "",
@@ -1280,12 +1290,55 @@ def _build_overview(username, prefs, horizon_days=7):
     }
 
 
+def _poll_sync(username, credibility, *, can_dispatch=True):
+    check = agent_refresh.request_unconfirmed_refresh(username, credibility) if can_dispatch else None
+    alerts = {}
+    for source in credibility["degraded_sources"]:
+        state = credibility["platforms"][source]
+        complete = state["last_complete_sync_at"]
+        attempted = state["last_attempt_at"]
+        alerts[source] = {
+            # Attempts and queue state change during the same outage.
+            "incident_id": f"{source}:{complete or 'never'}",
+            "reason": state["credibility"],
+            "reauth_required": state["reauth_required"],
+            "last_complete_sync_at": complete,
+            "last_attempt_at": attempted,
+            "no_new_attempt_recorded": bool(complete and attempted == complete and state["credibility"] == "stale"),
+        }
+    return {"sync_alerts": alerts, "refresh_check": check}
+
+
+def _sync_summary(output):
+    lines = []
+    issues = (output.get("sync_credibility") or {}).get("issues") or []
+    if issues:
+        lines.append("⚠️ 同步可信度提醒：" + "；".join(item["message"] for item in issues if item.get("message")))
+    elif output.get("degraded_sources"):
+        lines.append("⚠️ 平台异常或数据陈旧：" + ", ".join(output["degraded_sources"]))
+    alerts = output.get("sync_alerts") or {}
+    missing = [source for source, alert in alerts.items() if alert["no_new_attempt_recorded"]]
+    if missing:
+        lines.append("上次完整同步后尚无新的尝试记录：" + ", ".join(missing))
+    check = output.get("refresh_check") or {}
+    for key, message in (
+        ("triggered", "已排入后台刷新队列（完成前仍以旧缓存为准）"),
+        ("already_refreshing", "已有刷新任务，尚未确认新结果"),
+        ("dispatch_failed", "后台重试未能入队"),
+        ("worker_managed", "由独立服务定时同步"),
+    ):
+        if check.get(key):
+            lines.append(message + "：" + ", ".join(check[key]))
+    for source, eligible in check.get("retry_eligible_at", {}).items():
+        lines.append(f"{source} 冷却中，最早可于 {eligible} 重试")
+    return lines
+
+
 def _summarize_tool_output(name, output):
     if name == "get_overview":
         s = output["tasks_summary"]
         cred = output.get("sync_credibility") or {}
         has_unconfirmed = bool(cred.get("has_unconfirmed") or output.get("degraded_sources"))
-        issues = cred.get("issues") or []
         lines = [
             f"今日课程/日程 {len(output['today_schedule'])} 项 | 明日 {len(output.get('tomorrow_schedule', []))} 项 | 活跃待办 {s['total_pending']} 项（逾期 {len(s['overdue'])} / 今日 {len(s['due_today'])} / 近{s['horizon_days']}天 {len(s['upcoming'])} / 无截止 {len(s['undated'])} / 暂缓搁置 {len(s['deferred'])}） | 长期主线 {len(output.get('tracks_summary', []))} 条",
             f"当前游标: {output['cursor']} | 约定状态: {'已建档' if not output['needs_onboarding'] else '待首次破冰提问'}",
@@ -1297,19 +1350,7 @@ def _summarize_tool_output(name, output):
                 lines.append(f"✅ {sync_credibility.COPY_ALL_CLEAR}")
         if output["needs_onboarding"]:
             lines.append("💡 尚未完成个人约定：请结合课程列表向用户问 4 个简短问题，更新你的本地 Skill/定时任务后调用 save_preferences 备份。")
-        if issues:
-            summary_text = "；".join(item["message"] for item in issues if item.get("message"))
-            lines.append(f"⚠️ 同步可信度提醒：{summary_text}")
-        elif output["degraded_sources"]:
-            lines.append(f"⚠️ 平台异常/陈旧（需提醒用户）: {', '.join(output['degraded_sources'])}")
-        refresh_check = output.get("refresh_check") or {}
-        if refresh_check.get("triggered"):
-            lines.append(
-                "已为以下来源启动后台重试（完成前仍以旧缓存为准）："
-                + ", ".join(refresh_check["triggered"])
-            )
-        if refresh_check.get("dispatch_failed"):
-            lines.append("后台重试未能入队：" + ", ".join(refresh_check["dispatch_failed"]))
+        lines.extend(_sync_summary(output))
         for label, bucket in (("逾期", s["overdue"]), ("今日截止", s["due_today"]), ("今日唤醒", s["surfaced_from_snooze"]), ("近期截止", s["upcoming"][:10]), ("无截止", s["undated"][:5])):
             for item in bucket:
                 course = f"[{item['course']}] " if item.get("course") else ""
@@ -1319,29 +1360,13 @@ def _summarize_tool_output(name, output):
     if name == "list_changes":
         if output.get("resync_required"):
             return f"游标已失效，请重新调用 get_overview 建立基线（最新游标: {output['cursor']}）。"
-        refresh_check = output.get("refresh_check") or {}
-        refresh_note = ""
-        if refresh_check.get("triggered"):
-            refresh_note = (
-                " 已为以下来源启动后台重试（完成前仍以旧缓存为准）："
-                + ", ".join(refresh_check["triggered"])
-                + "。"
-            )
-        elif refresh_check.get("dispatch_failed"):
-            refresh_note = " 后台重试未能入队：" + ", ".join(refresh_check["dispatch_failed"]) + "。"
-        cred = output.get("sync_credibility") or {}
-        issues = [item["message"] for item in cred.get("issues") or [] if item.get("message")]
-        degraded = output.get("unconfirmed_sources") or output.get("degraded_sources") or []
+        sync_lines = _sync_summary(output)
         reminders = output.get("reminders", [])
-        if not output.get("has_changes") and not (issues or degraded or refresh_note or reminders):
-            return f"无新变化，保持静默。cursor={output['cursor']}"
+        if not output.get("has_changes") and not reminders:
+            note = "无新事件" if sync_lines else "无新变化，保持静默"
+            return "\n".join([f"{note}。cursor={output['cursor']}", *sync_lines])
         lines = [f"本页 {len(output['events'])} 条变动，{len(reminders)} 条截止提醒（cursor={output['cursor']}）"]
-        if issues:
-            lines.extend(issues)
-        elif degraded:
-            lines.append("以下平台尚未确认 " + ", ".join(degraded))
-        if refresh_note:
-            lines.append(refresh_note.strip())
+        lines.extend(sync_lines)
         if output.get("has_more"):
             lines.append("还有变动，请用本页 cursor 继续读取，合并同一事项后再提醒。")
         for ev in output["events"]:
@@ -1864,18 +1889,16 @@ def _run_tool(name, args):
                 visible=None if can_access_personal else _academic_change_visible,
             )
         degraded = credibility["degraded_sources"]
-        refresh_check = agent_refresh.request_unconfirmed_refresh(username, credibility)
+        sync = _poll_sync(username, credibility, can_dispatch=recovered)
         if args.get("include_reminders") and cursor is not None and not result.get("resync_required"):
             _attach_reminders(result, username, prefs, credibility, cursor, checkpoint, now)
         # Only shorten a healthy, empty page after visibility filtering and retry dispatch.
         if (
             args.get("compact") and cursor is not None
             and not result.get("resync_required") and not result["has_changes"] and not result["has_more"]
-            and not result.get("reminders") and credibility["all_confirmed"] and not degraded and not refresh_check
+            and not result.get("reminders") and credibility["all_confirmed"] and not degraded and not sync["refresh_check"]
         ):
             return {**result, "compact": True, "needs_onboarding": not bool(prefs["onboarded"])}
-        for source in (refresh_check or {}).get("triggered", []):
-            credibility["platforms"][source]["refreshing"] = True
         enriched = [{**event, "priority": _priority(prefs, event.get("course"))} for event in result["events"]]
         payload = {
             **result,
@@ -1883,7 +1906,7 @@ def _run_tool(name, args):
             "degraded_sources": degraded,
             "unconfirmed_sources": credibility["unconfirmed_sources"],
             "sync_credibility": credibility,
-            "refresh_check": refresh_check,
+            **sync,
             "needs_onboarding": not bool(prefs.get("onboarded")),
             "token_id": getattr(request, "agent_token_id", None),
             "active_rules": {
@@ -1907,10 +1930,7 @@ def _run_tool(name, args):
 
     if name == "get_overview":
         overview = _build_overview(username, prefs, horizon_days=args.get("horizon_days", 7))
-        refresh_check = agent_refresh.request_unconfirmed_refresh(username, overview["sync_credibility"])
-        overview["refresh_check"] = refresh_check
-        for source in (refresh_check or {}).get("triggered", []):
-            overview["platforms"][source]["refreshing"] = True
+        overview.update(_poll_sync(username, overview["sync_credibility"]))
         return overview
 
     if name == "list_tasks":
@@ -2294,9 +2314,9 @@ def _get_mcp_prompt(name, arguments):
             f"请执行 24 小时学业与规划变动巡检：调用 {call_hint}。\n"
             "- 回复中 compact 为 true 时保存返回的 cursor，静默结束本轮。\n"
             "- resync_required 为 true 时先用 get_overview 重建基线。\n"
-            "- 无变动、无提醒和同步告警且未触发重试时保持静默。refresh_check.triggered 非空仅表示已排队重试。\n"
+            f"- {SYNC_POLL_RULE}\n"
             "- 过滤 actor 等于当前连接 `agent:<token_id>` 的自身写入事件，不要向用户回声重复播报；\n"
-            "- 若有新作业（assignment_added）、DDL 改期（deadline_changed）或平台掉线（platform_offline），结合课程关注度与免打扰时段提醒用户；\n"
+            "- 若有新作业（assignment_added）或 DDL 改期（deadline_changed），结合课程关注度与免打扰时段提醒用户。平台掉线事件与当前 sync_alerts 合并判断。\n"
             f"- has_more 为 true 时先用本页 cursor 继续读取。{_REMINDER_GUIDANCE}\n"
             f"- {_SUBMISSION_GUIDANCE}\n"
             "- assignment_completed / assignment_ignored 表示本地操作。同步其他端对个人事项、日程、主线及标签的更改。\n"

@@ -21,7 +21,7 @@ from datetime import timedelta
 from playwright.sync_api import expect
 
 import app as dashboard_app
-import agent_refresh
+import platform_http
 import haoke_client
 import ketangpai_client
 import platform_sync
@@ -220,9 +220,8 @@ def test_r4_ui_stale_ketangpai_and_zhihuishu_reauth_vs_connected_stale(live_app,
     - Zhihuishu auth_expired -> Overview shows '智慧树需要重新登录 等 2 项' & reauth banner.
     """
     _use_real_platform_stores(monkeypatch)
-    # This scenario verifies how cached credibility is rendered without racing
-    # the separate automatic retry path covered by bootstrap backend tests.
-    monkeypatch.setattr(agent_refresh, "request_unconfirmed_refresh", lambda username, credibility: None)
+    # Leave the retry decision intact, stopping only the real upstream request.
+    monkeypatch.setattr(platform_http, "start_refresh", lambda username, source, **kwargs: False)
     page = browser.new_page(viewport={"width": 1280, "height": 800})
     try:
         username = _setup_user(page, live_app, "r4stale")
