@@ -1,5 +1,10 @@
 # 更新记录
 
+## 未发布 · 假日调休语义暴露与双向防僵尸同步对账接口
+
+- 完善 `services/academic.py` 假日与调休补课解析（`holiday_cache.json` 新增可选 `makeups` 调休映射）；`/api/term`、`get_timetable` 与 `get_overview` 统一暴露 `is_holiday`、`holiday_name`、`classes_suspended`、`is_makeup_workday`、`follows_weekday`、`makeup_course_blocks` 与 `effective_time_blocks`（假期自动标记常规课停课、调休日映射对应星期课表）。
+- Agent v2 `list_tasks` 新增 `ids` 批量核对（含 `missing_ids` 与 `sync_cursor`），各任务写接口返回最新 `sync_cursor`；新增 `POST /api/agent/v2/reconcile` 双向防僵尸对账接口，支持降级平台保护（未确认来源不误归档）、平台已交自动收口及按权限安全回写。
+
 ## 未发布 · 启枢（Qishu Hub）品牌视觉与全站状态动效升级
 
 - 品牌标识与默认外观升级为「启枢 · Qishu Hub」与「墨靛」主题（暖石画布 + 矿物靛 + 顶部及激活态靛→梅→金光学脊线，深色侧栏衔接 `#1b1b1c`），完整保留墨靛（默认）、蓝白与苔绿三套正交主题并存；设计原创「星轨汇枢」几何活标识应用于 Favicon、侧栏、移动端顶栏、登录页及 Agent 页，并让首页右栏「今日日程」在三套主题与深浅色下均收敛为「1 种主色 + 1 个相近强调色」的克制配色。
