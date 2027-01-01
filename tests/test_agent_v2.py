@@ -994,9 +994,10 @@ def test_agent_v2_exposes_holiday_and_makeup_schedule_semantics(workspace, tmp_p
     assert day_makeup["makeup_course_blocks"][0]["is_makeup_course"] is True
     assert any(b["title"] == "自动控制原理" for b in day_makeup["effective_time_blocks"])
 
-    # 3. get_overview & /api/term expose calendar fields
+    # 3. get_overview & /api/term expose calendar fields and effective schedules
     ov = tool(client, full_tok, "get_overview").get_json()
     assert "today_calendar" in ov and "tomorrow_calendar" in ov and "term_week" in ov
+    assert "today_effective_schedule" in ov and "tomorrow_effective_schedule" in ov
     term_resp = client.get("/api/term", headers=headers).get_json()
     assert term_resp["ok"] is True
     assert "is_makeup_workday" in term_resp and "classes_suspended" in term_resp
@@ -1085,7 +1086,9 @@ def test_agent_v2_list_tasks_ids_and_anti_zombie_reconcile(workspace):
     apply_data = rec_apply.get_json()
     apply_by_ref = {r["canonical_ref"]: r for r in apply_data["results"]}
     assert apply_by_ref["canvas:assignment:102"]["applied"] is True
+    assert apply_by_ref["canvas:assignment:102"]["qishu_effective_status"] == "completed"
     assert apply_by_ref[custom_id]["applied"] is True
+    assert apply_by_ref[custom_id]["qishu_effective_status"] == "completed"
     assert apply_data["summary"]["applied_to_qishu"] == 2
 
     # Verify Qishu actually persisted both completions!
@@ -1102,6 +1105,31 @@ def test_agent_v2_list_tasks_ids_and_anti_zombie_reconcile(workspace):
         json={"items": [{"canonical_ref": custom_id, "client_status": "completed", "client_updated_at": past_ts}]},
     ).get_json()
     assert rec_reopen["results"][0]["decision"] == "reopen_on_client"
+
+    # 5b. Closed-vs-closed conflicts MUST NEVER reopen to pending, and platform_submitted beats ignored!
+    tool(client, full_tok, "update_assignment", {"id": "canvas:assignment:103", "status": "ignored"})
+    rec_closed_conflict = client.post(
+        "/api/agent/v2/reconcile",
+        headers=bearer(full_tok),
+        json={
+            "items": [
+                # Qishu is ignored (newer), client is completed (older) -> close_on_client(ignored), NEVER reopen!
+                {"canonical_ref": "canvas:assignment:103", "client_status": "completed", "client_updated_at": past_ts},
+                # Duplicate canonical_ref in same batch -> deduplicated!
+                {"canonical_ref": "canvas:assignment:103", "client_status": "completed", "client_updated_at": past_ts},
+                # Upstream submitted beats client ignored -> close_on_client(completed), NEVER hidden or reopened!
+                {"canonical_ref": "canvas:assignment:101", "client_status": "ignored", "client_updated_at": future_ts},
+            ]
+        },
+    ).get_json()
+    assert rec_closed_conflict["summary"]["total"] == 2
+    assert len(rec_closed_conflict["results"]) == 2
+    cc_by_ref = {r["canonical_ref"]: r for r in rec_closed_conflict["results"]}
+    assert cc_by_ref["canvas:assignment:103"]["decision"] == "close_on_client"
+    assert cc_by_ref["canvas:assignment:103"]["target_status"] == "ignored"
+    assert cc_by_ref["canvas:assignment:101"]["decision"] == "close_on_client"
+    assert cc_by_ref["canvas:assignment:101"]["reason"] == "platform_submitted"
+    assert cc_by_ref["canvas:assignment:101"]["target_status"] == "completed"
 
     # 6. Empty items & invalid payload edge cases
     assert client.post("/api/agent/v2/reconcile", headers=bearer(read_tok), json={"items": []}).status_code == 200
