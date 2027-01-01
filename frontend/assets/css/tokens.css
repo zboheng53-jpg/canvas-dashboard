@@ -41,6 +41,7 @@
   --accent: #293576;
   --accent-soft: rgba(41, 53, 118, 0.09);
   --accent-ink: #222c64;
+  /* Brand emblem palette: invariant across theme colors (only adapts for dark-mode contrast). */
   --qidi-indigo: #293576;
   --qidi-plum: #8a2b7d;
   --qidi-gold: #ccaa65;
@@ -447,9 +448,6 @@
   --accent: #0071e3;
   --accent-soft: rgba(0, 113, 227, 0.09);
   --accent-ink: #005bb5;
-  --qidi-indigo: #0071e3;
-  --qidi-plum: #2563eb;
-  --qidi-gold: #60a5fa;
   --qidi-spine-h: linear-gradient(90deg, #0071e3 0%, #3b82f6 100%);
   --qidi-spine-v: linear-gradient(180deg, #0071e3 0%, #3b82f6 100%);
   --today-sched-course-bg: #eef4fc;
@@ -539,9 +537,6 @@
   --accent: #3b6e52;
   --accent-soft: rgba(59, 110, 82, 0.10);
   --accent-ink: #2c573f;
-  --qidi-indigo: #3b6e52;
-  --qidi-plum: #527e62;
-  --qidi-gold: #9ab389;
   --qidi-spine-h: linear-gradient(90deg, #3b6e52 0%, #5b876a 100%);
   --qidi-spine-v: linear-gradient(180deg, #3b6e52 0%, #5b876a 100%);
   --today-sched-course-bg: #eef3ef;
@@ -926,9 +921,6 @@
   --accent: #3b82f6;
   --accent-soft: rgba(59, 130, 246, 0.14);
   --accent-ink: #82b5ff;
-  --qidi-indigo: #60a5fa;
-  --qidi-plum: #3b82f6;
-  --qidi-gold: #93c5fd;
   --qidi-spine-h: linear-gradient(90deg, #3b82f6 0%, #60a5fa 100%);
   --qidi-spine-v: linear-gradient(180deg, #3b82f6 0%, #60a5fa 100%);
   --today-sched-course-bg: rgba(96, 165, 250, 0.12);
@@ -1020,9 +1012,6 @@
   --accent: #599874;
   --accent-soft: rgba(89, 152, 116, 0.14);
   --accent-ink: #88c5a1;
-  --qidi-indigo: #6ea586;
-  --qidi-plum: #599874;
-  --qidi-gold: #a7c9b3;
   --qidi-spine-h: linear-gradient(90deg, #599874 0%, #88c5a1 100%);
   --qidi-spine-v: linear-gradient(180deg, #599874 0%, #88c5a1 100%);
   --today-sched-course-bg: rgba(110, 165, 134, 0.12);

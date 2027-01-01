@@ -619,11 +619,13 @@ def test_frontend_source_labels_follow_connections_and_persist_visibility(live_a
     assert filter_box is not None and panel_box is not None
     assert panel_box["x"] >= filter_box["x"]
     assert panel_box["x"] + panel_box["width"] <= filter_box["x"] + filter_box["width"] + 1
+    expect(page.locator("#btn-reset-source-visibility")).to_be_hidden()
     canvas_toggle = page.locator('[data-todo-source-visibility="canvas"]')
     expect(canvas_toggle).to_be_checked()
     canvas_toggle.uncheck()
 
     expect(page.locator('[data-todo-source="canvas"]')).to_be_hidden()
+    expect(page.locator("#btn-reset-source-visibility")).to_be_visible()
     expect(page.locator(".todo-row").filter(has_text="Canvas seeded")).to_be_visible()
     expect(page.locator("#todo-source-manager-status")).to_have_text(re.compile(r"已保存"))
 
@@ -638,6 +640,12 @@ def test_frontend_source_labels_follow_connections_and_persist_visibility(live_a
     assert page.locator("#todo-source-visibility-options").evaluate(
         "element => getComputedStyle(element).gridTemplateColumns.split(' ').length"
     ) == 2
+    page.locator("#btn-reset-source-visibility").click()
+    expect(page.locator('[data-todo-source-visibility="canvas"]')).to_be_checked()
+    expect(page.locator('[data-todo-source="canvas"]')).to_be_visible()
+    expect(page.locator("#btn-reset-source-visibility")).to_be_hidden()
+    page.keyboard.press("Escape")
+    expect(page.locator("#todo-source-manager-panel")).to_be_hidden()
 
 
 def test_frontend_v2_mobile_menu_placeholders_and_stacked_modules(live_app, browser):

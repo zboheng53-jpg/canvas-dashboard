@@ -5,6 +5,7 @@ import json
 from playwright.sync_api import expect
 
 import app as dashboard_app
+import browser_env
 import platform_sync
 import zhihuishu_store
 from test_visual_regression import register_dashboard_user
@@ -101,8 +102,18 @@ def test_item_type_filter_handles_assignments_non_assignments_and_legacy_fallbac
             }"""
         )
 
-        # Default 'all': all 6 items visible; legacy item counted as assignment
+        # Item type filter is neatly folded inside the 显示来源 drawer until opened
         todo_list = page.locator("#todo-list")
+        expect(page.locator("#todo-type-filters")).to_be_hidden()
+        expect(page.locator("#todo-manager-type-pill")).to_be_hidden()
+
+        page.locator("#todo-source-manager summary").click()
+        expect(page.locator("#todo-type-filters")).to_be_visible()
+        browser_env.wait_for_layout_settled(page)
+        source_first_box = page.locator('#todo-source-filters [data-todo-source="all"]').bounding_box()
+        type_label_box = page.locator(".todo-type-filters__label").bounding_box()
+        assert source_first_box is not None and type_label_box is not None
+        assert abs(type_label_box["x"] - source_first_box["x"]) <= 1.5
         expect(page.locator("#type-count-all")).to_have_text("6")
         expect(page.locator("#type-count-assignment")).to_have_text("3")
         expect(page.locator("#type-count-non_assignment")).to_have_text("3")
@@ -118,6 +129,7 @@ def test_item_type_filter_handles_assignments_non_assignments_and_legacy_fallbac
 
         # Filter: 作业/测验 (includes assignment, quiz, and legacy fallback)
         page.click('#todo-type-filters [data-todo-item-type="assignment"]')
+        expect(page.locator("#todo-manager-type-pill")).to_have_text("作业/测验")
         expect(todo_list).to_contain_text("高数第一章作业")
         expect(todo_list).to_contain_text("随堂测验一")
         expect(todo_list).to_contain_text("旧版缓存无类型作业")
@@ -127,6 +139,7 @@ def test_item_type_filter_handles_assignments_non_assignments_and_legacy_fallbac
 
         # Filter: 资料/通知/签到
         page.click('#todo-type-filters [data-todo-item-type="non_assignment"]')
+        expect(page.locator("#todo-manager-type-pill")).to_have_text("资料/通知/签到")
         expect(todo_list).to_contain_text("第三周课件资料")
         expect(todo_list).to_contain_text("实验课教室变更通知")
         expect(todo_list).to_contain_text("课堂签到任务")
@@ -135,8 +148,19 @@ def test_item_type_filter_handles_assignments_non_assignments_and_legacy_fallbac
 
         # Back to 全部
         page.click('#todo-type-filters [data-todo-item-type="all"]')
+        expect(page.locator("#todo-manager-type-pill")).to_be_hidden()
         expect(todo_list).to_contain_text("高数第一章作业")
         expect(todo_list).to_contain_text("第三周课件资料")
+
+        # Mobile open drawer keeps type row aligned inside drawer with zero horizontal overflow
+        page.set_viewport_size({"width": 390, "height": 844})
+        expect(page.locator("#todo-type-filters")).to_be_visible()
+        browser_env.wait_for_layout_settled(page)
+        mob_src_box = page.locator('#todo-source-filters [data-todo-source="all"]').bounding_box()
+        mob_type_box = page.locator(".todo-type-filters__label").bounding_box()
+        assert mob_src_box is not None and mob_type_box is not None
+        assert abs(mob_type_box["x"] - mob_src_box["x"]) <= 1.5
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     finally:
         page.close()
 

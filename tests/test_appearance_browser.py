@@ -218,3 +218,48 @@ def test_sidebar_collapse_hash_routing_and_shared_feedback_primitives(live_app, 
     }""")
     assert confirmed == {"result": False, "toastCount": 1, "activeId": "sidebar-collapse-toggle"}
 
+
+def test_qishu_logo_keeps_fixed_brand_colors_across_themes(live_app, browser):
+    page = browser.new_page(viewport={"width": 1440, "height": 900}, reduced_motion="reduce")
+    register_dashboard_user(page, live_app, "logobrand")
+
+    def read_logo_palette():
+        return page.evaluate("""() => {
+            const mark = document.querySelector('#academic-sidebar .qishu-living-mark');
+            if (!mark) return null;
+            const loopA = mark.querySelector('.q-loop-a ellipse');
+            const loopB = mark.querySelector('.q-loop-b ellipse');
+            const core = mark.querySelector('.q-core');
+            return {
+                loopA: getComputedStyle(loopA).stroke,
+                loopB: getComputedStyle(loopB).stroke,
+                core: getComputedStyle(core).fill,
+            };
+        }""")
+
+    light_qidi = read_logo_palette()
+    assert light_qidi == {
+        "loopA": "rgb(41, 53, 118)",
+        "loopB": "rgb(138, 43, 125)",
+        "core": "rgb(204, 170, 101)",
+    }
+
+    for theme in ("blue", "moss"):
+        _set_theme(page, theme)
+        assert read_logo_palette() == light_qidi
+
+    page.locator('[data-color-mode="dark"]').click()
+    expect(page.locator("html")).to_have_attribute("data-resolved-scheme", "dark")
+    _set_theme(page, "qidi")
+    dark_qidi = read_logo_palette()
+    assert dark_qidi == {
+        "loopA": "rgb(123, 136, 240)",
+        "loopB": "rgb(212, 124, 227)",
+        "core": "rgb(223, 190, 122)",
+    }
+
+    for theme in ("blue", "moss"):
+        _set_theme(page, theme)
+        assert read_logo_palette() == dark_qidi
+
+

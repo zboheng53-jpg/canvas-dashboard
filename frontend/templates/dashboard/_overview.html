@@ -115,7 +115,8 @@
             <option value="custom">自定义</option>
           </select>
 
-          <!-- 统一筛选栏：来源 + 自定义标签 + 新建标签 -->
+          <!-- 统一筛选工具区：单行主轴（来源 + 自定义标签）与收纳来源/类型控制的紧凑内嵌抽屉 -->
+          <div class="todo-filter-zone" id="todo-filter-zone">
           <div class="src-filters todo-source-filters" id="todo-source-filters" role="group" aria-label="按来源或标签筛选待办">
             <button type="button" class="ui-button ui-button--choice f-chip todo-source-filter is-on" data-todo-source="all" aria-pressed="true">全部 <span class="n" id="src-count-all">0</span></button>
             <button type="button" class="ui-button ui-button--choice f-chip todo-source-filter hidden" data-todo-source="canvas" aria-pressed="false"><span class="dot" style="background:var(--src-canvas)"></span>Canvas <span class="n" id="src-count-canvas">0</span></button>
@@ -132,36 +133,47 @@
               <span>标签</span>
             </button>
             <details class="todo-source-manager" id="todo-source-manager">
-              <summary class="todo-source-manager-trigger" aria-label="管理今日总览显示来源">
+              <summary class="todo-source-manager-trigger" aria-label="管理今日总览显示来源与事项类型">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10M14 4v6M6 14v6"></path></svg>
-                显示来源
+                <span>显示来源</span>
+                <span class="todo-manager-type-pill hidden" id="todo-manager-type-pill"></span>
               </summary>
               <div class="todo-source-manager-panel" id="todo-source-manager-panel">
                 <div class="todo-source-manager-heading">
-                  <div><strong>显示来源</strong><span>只显示你会用到的来源</span></div>
-                  <button type="button" class="ui-icon-button todo-source-manager-close" aria-label="关闭显示来源" onclick="document.getElementById('todo-source-manager').removeAttribute('open')">×</button>
+                  <div class="todo-source-manager-title-group">
+                    <strong>显示来源</strong>
+                    <span class="todo-source-manager-ratio" id="todo-source-manager-ratio" aria-hidden="true"></span>
+                    <p class="todo-source-manager-status" id="todo-source-manager-status" role="status" aria-live="polite">仅控制筛选栏显示，不影响「全部」视图</p>
+                  </div>
+                  <div class="todo-source-manager-head-actions">
+                    <button type="button" class="ui-button ui-button--text todo-source-manager-reset hidden" id="btn-reset-source-visibility">全部显示</button>
+                    <button type="button" class="ui-icon-button todo-source-manager-close" aria-label="关闭显示来源" onclick="document.getElementById('todo-source-manager').removeAttribute('open')">×</button>
+                  </div>
                 </div>
                 <div class="todo-source-visibility-options" id="todo-source-visibility-options">
-                  <label class="todo-source-visibility-option hidden" data-todo-source-option="canvas"><input type="checkbox" class="ui-checkbox" data-todo-source-visibility="canvas" checked><span class="dot" style="background:var(--src-canvas)"></span><span>Canvas</span><small>来自连接与同步</small></label>
-                  <label class="todo-source-visibility-option hidden" data-todo-source-option="haoke"><input type="checkbox" class="ui-checkbox" data-todo-source-visibility="haoke" checked><span class="dot" style="background:var(--src-haoke)"></span><span>好课</span><small>来自连接与同步</small></label>
-                  <label class="todo-source-visibility-option hidden" data-todo-source-option="zhixuemeng"><input type="checkbox" class="ui-checkbox" data-todo-source-visibility="zhixuemeng" checked><span class="dot" style="background:var(--src-zxm)"></span><span>智学盟</span><small>来自连接与同步</small></label>
-                  <label class="todo-source-visibility-option hidden" data-todo-source-option="zhihuishu"><input type="checkbox" class="ui-checkbox" data-todo-source-visibility="zhihuishu" checked><span class="dot" style="background:var(--src-zhs)"></span><span>智慧树</span><small>来自连接与同步</small></label>
-                  <label class="todo-source-visibility-option hidden" data-todo-source-option="ketangpai"><input type="checkbox" class="ui-checkbox" data-todo-source-visibility="ketangpai" checked><span class="dot" style="background:var(--src-ketangpai)"></span><span>课堂派</span><small>来自连接与同步</small></label>
-                  <label class="todo-source-visibility-option hidden" data-todo-source-option="tongjioj"><input type="checkbox" class="ui-checkbox" data-todo-source-visibility="tongjioj" checked><span class="dot" style="background:var(--src-tongjioj)"></span><span>同济OJ</span><small>来自连接与同步</small></label>
-                  <label class="todo-source-visibility-option" data-todo-source-option="project"><input type="checkbox" class="ui-checkbox" data-todo-source-visibility="project" checked><span class="dot" style="background:var(--src-project)"></span><span>主线</span><small>长期主线</small></label>
-                  <label class="todo-source-visibility-option" data-todo-source-option="custom"><input type="checkbox" class="ui-checkbox" data-todo-source-visibility="custom" checked><span class="dot" style="background:var(--src-custom)"></span><span>自定义</span><small>手动添加</small></label>
+                  <label class="todo-source-visibility-option hidden" data-todo-source-option="canvas"><input type="checkbox" class="ui-checkbox" data-todo-source-visibility="canvas" checked><span class="dot" style="background:var(--src-canvas)"></span><span class="todo-source-visibility-name">Canvas</span><span class="todo-source-visibility-count" data-todo-source-option-count="canvas">0</span></label>
+                  <label class="todo-source-visibility-option hidden" data-todo-source-option="haoke"><input type="checkbox" class="ui-checkbox" data-todo-source-visibility="haoke" checked><span class="dot" style="background:var(--src-haoke)"></span><span class="todo-source-visibility-name">好课</span><span class="todo-source-visibility-count" data-todo-source-option-count="haoke">0</span></label>
+                  <label class="todo-source-visibility-option hidden" data-todo-source-option="zhixuemeng"><input type="checkbox" class="ui-checkbox" data-todo-source-visibility="zhixuemeng" checked><span class="dot" style="background:var(--src-zxm)"></span><span class="todo-source-visibility-name">智学盟</span><span class="todo-source-visibility-count" data-todo-source-option-count="zhixuemeng">0</span></label>
+                  <label class="todo-source-visibility-option hidden" data-todo-source-option="zhihuishu"><input type="checkbox" class="ui-checkbox" data-todo-source-visibility="zhihuishu" checked><span class="dot" style="background:var(--src-zhs)"></span><span class="todo-source-visibility-name">智慧树</span><span class="todo-source-visibility-count" data-todo-source-option-count="zhihuishu">0</span></label>
+                  <label class="todo-source-visibility-option hidden" data-todo-source-option="ketangpai"><input type="checkbox" class="ui-checkbox" data-todo-source-visibility="ketangpai" checked><span class="dot" style="background:var(--src-ketangpai)"></span><span class="todo-source-visibility-name">课堂派</span><span class="todo-source-visibility-count" data-todo-source-option-count="ketangpai">0</span></label>
+                  <label class="todo-source-visibility-option hidden" data-todo-source-option="tongjioj"><input type="checkbox" class="ui-checkbox" data-todo-source-visibility="tongjioj" checked><span class="dot" style="background:var(--src-tongjioj)"></span><span class="todo-source-visibility-name">同济OJ</span><span class="todo-source-visibility-count" data-todo-source-option-count="tongjioj">0</span></label>
+                  <label class="todo-source-visibility-option" data-todo-source-option="project"><input type="checkbox" class="ui-checkbox" data-todo-source-visibility="project" checked><span class="dot" style="background:var(--src-project)"></span><span class="todo-source-visibility-name">主线</span><span class="todo-source-visibility-count" data-todo-source-option-count="project">0</span></label>
+                  <label class="todo-source-visibility-option" data-todo-source-option="custom"><input type="checkbox" class="ui-checkbox" data-todo-source-visibility="custom" checked><span class="dot" style="background:var(--src-custom)"></span><span class="todo-source-visibility-name">自定义</span><span class="todo-source-visibility-count" data-todo-source-option-count="custom">0</span></label>
                 </div>
-                <p class="todo-source-manager-status" id="todo-source-manager-status" role="status" aria-live="polite">连接过的平台会自动出现在这里。</p>
+                <div class="todo-type-filters" id="todo-type-filters" role="group" aria-label="按事项类型筛选待办" data-active-type="all">
+                  <div class="todo-type-filters__heading">
+                    <span class="todo-type-filters__label">事项类型</span>
+                    <span class="todo-type-filters__hint">按内容类型筛选下方待办</span>
+                  </div>
+                  <div class="todo-type-options" id="todo-type-options">
+                    <button type="button" class="ui-button ui-button--choice todo-type-filter is-on is-active" data-todo-item-type="all" aria-pressed="true"><span class="todo-type-filter__radio" aria-hidden="true"></span><span class="todo-type-filter__name">全部</span><span class="n" id="type-count-all">0</span></button>
+                    <button type="button" class="ui-button ui-button--choice todo-type-filter" data-todo-item-type="assignment" aria-pressed="false"><span class="todo-type-filter__radio" aria-hidden="true"></span><span class="todo-type-filter__name">作业/测验</span><span class="n" id="type-count-assignment">0</span></button>
+                    <button type="button" class="ui-button ui-button--choice todo-type-filter" data-todo-item-type="non_assignment" aria-pressed="false"><span class="todo-type-filter__radio" aria-hidden="true"></span><span class="todo-type-filter__name">资料/通知/签到</span><span class="n" id="type-count-non_assignment">0</span></button>
+                  </div>
+                </div>
               </div>
             </details>
           </div>
-
-          <!-- 按任务类型筛选（作业/测验 vs 资料/通知/签到） -->
-          <div class="todo-type-filters" id="todo-type-filters" role="group" aria-label="按事项类型筛选待办">
-            <span class="todo-type-filters__label">类型</span>
-            <button type="button" class="ui-button ui-button--choice f-chip todo-type-filter is-on is-active" data-todo-item-type="all" aria-pressed="true">全部 <span class="n" id="type-count-all">0</span></button>
-            <button type="button" class="ui-button ui-button--choice f-chip todo-type-filter" data-todo-item-type="assignment" aria-pressed="false">作业/测验 <span class="n" id="type-count-assignment">0</span></button>
-            <button type="button" class="ui-button ui-button--choice f-chip todo-type-filter" data-todo-item-type="non_assignment" aria-pressed="false">资料/通知/签到 <span class="n" id="type-count-non_assignment">0</span></button>
           </div>
 
           <!-- Unified todo list -->

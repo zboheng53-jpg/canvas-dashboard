@@ -20,6 +20,8 @@ html.is-theme-switching .auth-landing-right,
 html.is-theme-switching .auth-card,
 html.is-theme-switching .todo-row,
 html.is-theme-switching .f-chip,
+html.is-theme-switching .todo-type-filters,
+html.is-theme-switching .todo-type-filter,
 html.is-theme-switching .sidebar-qishu-emblem {
   transition:
     background-color var(--motion-duration-panel) var(--ease-standard),
@@ -295,7 +297,8 @@ html.is-theme-switching .sidebar-qishu-emblem {
   transition: transform 200ms var(--motion-ease-spring);
 }
 
-.todo-subtask-panel {
+.todo-subtask-panel,
+.todo-source-manager[open] .todo-source-manager-panel {
   animation: ui-subtask-panel-in 200ms var(--motion-ease-spring);
 }
 
@@ -303,8 +306,7 @@ html.is-theme-switching .sidebar-qishu-emblem {
   animation: ui-kpi-tick 240ms var(--motion-ease-spring);
 }
 
-.todo-tag-popover,
-.todo-source-manager[open] .todo-source-manager-panel {
+.todo-tag-popover {
   animation: ui-popover-in 200ms var(--motion-ease-spring);
 }
 
