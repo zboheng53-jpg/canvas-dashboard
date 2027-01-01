@@ -356,10 +356,11 @@
 
       const frag = document.createDocumentFragment();
       customTags.forEach((tag) => {
+        const tagCount = tagCounts.get(Number(tag.id)) || 0;
         const isActive = Number(todoTagFilter) === Number(tag.id);
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = `ui-button ui-button--choice f-chip todo-tag-chip${isActive ? ' is-on is-active' : ''}`;
+        btn.className = `ui-button ui-button--choice f-chip todo-tag-chip${isActive ? ' is-on is-active' : ''}${tagCount === 0 && !isActive ? ' is-empty-count' : ''}`;
         btn.dataset.todoTagNode = '1';
         btn.dataset.todoTagId = String(tag.id);
         btn.setAttribute('aria-pressed', String(isActive));
@@ -1378,7 +1379,7 @@
       if (typeof window.syncCompletedRetentionPreference === 'function') {
         window.syncCompletedRetentionPreference(result.completed_retention_days);
       }
-      if (status) status.textContent = '设置会保存到你的账户；可选平台随连接状态自动更新。';
+      if (status) status.textContent = '仅控制筛选栏显示，不影响「全部」视图';
       if (!deferRender) {
         renderUnifiedList();
         renderDashboardSyncStatus();
@@ -1401,15 +1402,7 @@
       }
     }
 
-    function setTodoSourceVisibility(source, visible) {
-      if (!TODO_SOURCE_ORDER.includes(source)) return;
-      if (visible) visibleTodoSources.add(source);
-      else visibleTodoSources.delete(source);
-      if (!visible && todoSourceFilter === source) todoSourceFilter = 'all';
-      renderUnifiedListNow();
-      renderDashboardSyncStatus();
-      updateAttentionStatus();
-
+    function persistTodoSourceVisibility() {
       const revision = ++todoSourcePreferenceRevision;
       const status = document.getElementById('todo-source-manager-status');
       if (status) status.textContent = '正在保存…';
@@ -1427,7 +1420,7 @@
           if (revision !== todoSourcePreferenceRevision) return;
           visibleTodoSources = new Set(result.visible_todo_sources || requestedSources);
           committedVisibleTodoSources = new Set(visibleTodoSources);
-          if (status) status.textContent = '已保存；可选平台随连接状态自动更新。';
+          if (status) status.textContent = '已保存';
           renderUnifiedListNow();
           renderDashboardSyncStatus();
           updateAttentionStatus();
@@ -1437,13 +1430,32 @@
           if (todoSourceFilter !== 'all' && !visibleTodoSources.has(todoSourceFilter)) {
             todoSourceFilter = 'all';
           }
-          if (status) status.textContent = '保存失败，已恢复原标签设置。';
+          if (status) status.textContent = '保存失败，已恢复原设置。';
           showUiToast('来源标签保存失败，已恢复原设置', { tone: 'danger' });
           renderUnifiedListNow();
           renderDashboardSyncStatus();
           updateAttentionStatus();
         }
       }, 250);
+    }
+
+    function setTodoSourceVisibility(source, visible) {
+      if (!TODO_SOURCE_ORDER.includes(source)) return;
+      if (visible) visibleTodoSources.add(source);
+      else visibleTodoSources.delete(source);
+      if (!visible && todoSourceFilter === source) todoSourceFilter = 'all';
+      renderUnifiedListNow();
+      renderDashboardSyncStatus();
+      updateAttentionStatus();
+      persistTodoSourceVisibility();
+    }
+
+    function resetTodoSourceVisibility() {
+      visibleTodoSources = new Set(TODO_SOURCE_ORDER);
+      renderUnifiedListNow();
+      renderDashboardSyncStatus();
+      updateAttentionStatus();
+      persistTodoSourceVisibility();
     }
 
     function syncTodoFilterGlide() {
@@ -1499,6 +1511,11 @@
     }
     window.resetTodoFilters = resetTodoFilters;
 
+    const TODO_ITEM_TYPE_LABELS = {
+      assignment: '作业/测验',
+      non_assignment: '资料/通知/签到',
+    };
+
     function renderTodoTypeFilters(items) {
       const bar = document.getElementById('todo-type-filters');
       if (!bar) return;
@@ -1506,15 +1523,28 @@
       items.forEach((item) => {
         counts[todoItemTypeCategory(item)] += 1;
       });
+      bar.dataset.activeType = todoItemTypeFilter;
       bar.querySelectorAll('button[data-todo-item-type]').forEach((button) => {
         const key = button.dataset.todoItemType;
+        const countVal = counts[key] || 0;
         const countEl = button.querySelector('.n') || document.getElementById(`type-count-${key}`);
-        if (countEl) countEl.textContent = String(counts[key] || 0);
+        if (countEl) countEl.textContent = String(countVal);
         const isActive = key === todoItemTypeFilter;
         button.classList.toggle('is-on', isActive);
         button.classList.toggle('is-active', isActive);
+        button.classList.toggle('is-empty-count', key !== 'all' && countVal === 0 && !isActive);
         button.setAttribute('aria-pressed', String(isActive));
       });
+      const manager = document.getElementById('todo-source-manager');
+      const typePill = document.getElementById('todo-manager-type-pill');
+      const isNarrowed = todoItemTypeFilter !== 'all';
+      if (manager) {
+        manager.dataset.hasActiveType = isNarrowed ? 'true' : 'false';
+      }
+      if (typePill) {
+        typePill.textContent = isNarrowed ? (TODO_ITEM_TYPE_LABELS[todoItemTypeFilter] || '') : '';
+        typePill.classList.toggle('hidden', !isNarrowed);
+      }
     }
 
     function setTodoSourceFilter(source, { allowToggleOff = false } = {}) {
@@ -1609,29 +1639,57 @@
 
       document.querySelectorAll('button[data-todo-source]').forEach((button) => {
         const source = button.dataset.todoSource;
+        const countVal = counts[source] || 0;
         button.classList.toggle('hidden', source !== 'all' && !displayedSources.has(source));
         const countSpan = button.querySelector('.n') || document.getElementById('src-count-' + source);
         if (countSpan) {
-          countSpan.textContent = String(counts[source] || 0);
+          countSpan.textContent = String(countVal);
         } else {
-          button.textContent = `${labels[source]} (${counts[source] || 0})`;
+          button.textContent = `${labels[source]} (${countVal})`;
         }
         const isActive = todoTagFilter === null && source === todoSourceFilter;
         button.classList.toggle('is-on', isActive);
         button.classList.toggle('is-active', isActive);
+        button.classList.toggle('is-empty-count', source !== 'all' && countVal === 0 && !isActive);
         button.setAttribute('aria-pressed', String(isActive));
       });
 
+      let availableCount = 0;
+      let hiddenAvailableCount = 0;
       document.querySelectorAll('[data-todo-source-option]').forEach((option) => {
         const source = option.dataset.todoSourceOption;
         const available = todoSourceIsAvailable(source, counts);
         option.classList.toggle('hidden', !available);
+        if (available) {
+          availableCount += 1;
+          if (!visibleTodoSources.has(source)) {
+            hiddenAvailableCount += 1;
+          }
+        }
+        const countEl = option.querySelector('[data-todo-source-option-count]');
+        if (countEl) {
+          countEl.textContent = String(counts[source] || 0);
+        }
         const input = option.querySelector('[data-todo-source-visibility]');
         if (input) {
           input.disabled = !available;
           input.checked = visibleTodoSources.has(source);
         }
       });
+      const sourceManagerEl = document.getElementById('todo-source-manager');
+      if (sourceManagerEl) {
+        sourceManagerEl.dataset.hasHidden = hiddenAvailableCount > 0 ? 'true' : 'false';
+      }
+      const ratioEl = document.getElementById('todo-source-manager-ratio');
+      if (ratioEl) {
+        ratioEl.textContent = hiddenAvailableCount > 0
+          ? `${availableCount - hiddenAvailableCount}/${availableCount}`
+          : '';
+      }
+      const resetVisibilityBtn = document.getElementById('btn-reset-source-visibility');
+      if (resetVisibilityBtn) {
+        resetVisibilityBtn.classList.toggle('hidden', hiddenAvailableCount === 0);
+      }
 
       renderTodoTagFilters(tagCounts);
       syncTodoFilterGlide();
@@ -4027,6 +4085,25 @@
   byId('todo-source-visibility-options')?.addEventListener('change', (event) => {
     const input = event.target.closest('[data-todo-source-visibility]');
     if (input) setTodoSourceVisibility(input.dataset.todoSourceVisibility, input.checked);
+  });
+  byId('btn-reset-source-visibility')?.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    resetTodoSourceVisibility();
+  });
+  byId('todo-source-manager')?.addEventListener('toggle', () => {
+    const manager = byId('todo-source-manager');
+    if (manager?.open) {
+      closeTagPopover({ restoreFocus: false });
+    }
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    const manager = byId('todo-source-manager');
+    if (manager?.open) {
+      manager.removeAttribute('open');
+      manager.querySelector('summary')?.focus({ preventScroll: true });
+    }
   });
   document.addEventListener('click', (event) => {
     const manager = byId('todo-source-manager');

@@ -36,25 +36,132 @@ if not seed_preview:
         parser.error("Existing data belongs to a different/legacy scenario. Start a fresh preview.")
 
 import app as dashboard
+import ketangpai_client
+import platform_http
+import platform_sync
 from services import academic as academic_service
 from services import workspace as workspace_service
 import project_store
 import schedule_store
 import tag_store
+import time
 from flask import redirect, session, jsonify
 
 dashboard.app.config["SESSION_COOKIE_SECURE"] = False
 dashboard.app.jinja_env.auto_reload = True
-# Deliberate fixture values: this preview does not fetch live weather.
+# Deliberate fixture values: this preview does not fetch live weather or upstream platforms.
 dashboard.app.view_functions["api_weather"] = lambda: jsonify(ok=True, temperature=26.3, humidity=62, weather_desc="晴间多云（示例）", weather_emoji="☀️", weather_code=2)
 # The acceptance preview never uses the local authenticated CDP holiday browser.
 academic_service._get_holidays = lambda: []
+if args.scenario != "empty":
+    dashboard.has_feed_url = lambda username: username == "preview"
+    dashboard.has_haoke_credentials = lambda username: username == "preview"
+    ketangpai_client.has_token = lambda username: username == "preview"
+    dashboard.refresh_canvas_in_background = lambda username, force=False: False
+    dashboard.refresh_haoke_in_background = lambda username, force=False: False
+    platform_http.start_refresh = lambda username, platform, *, retry_reauth=False: False
 if seed_preview:
     auth.register("preview", "local-preview-only-2026")
     metadata.write_text(json.dumps({"scenario": args.scenario}), encoding="utf-8")
 if seed_preview and args.scenario != "empty":
     today = datetime.now(timezone(timedelta(hours=8))).date()
     day = lambda offset: (today + timedelta(days=offset)).isoformat()
+    due_iso = lambda offset: f"{day(offset)}T23:59:00+08:00"
+    u_dir = user_paths.user_dir("preview")
+    u_dir.mkdir(parents=True, exist_ok=True)
+
+    (u_dir / "canvas_cache.json").write_text(json.dumps([
+        {
+            "id": "canvas:assignment:preview-1",
+            "title": "自动控制原理第五次作业",
+            "course": "自动控制原理",
+            "due_str": day(2),
+            "due_ts": due_iso(2),
+            "item_type": "assignment",
+            "type": "作业",
+            "url": "",
+        },
+        {
+            "id": "canvas:assignment:preview-2",
+            "title": "数字信号处理实验预习报告",
+            "course": "数字信号处理",
+            "due_str": day(4),
+            "due_ts": due_iso(4),
+            "item_type": "assignment",
+            "type": "作业",
+            "url": "",
+        },
+    ], ensure_ascii=False), encoding="utf-8")
+    (u_dir / "haoke_cache.json").write_text(json.dumps([
+        {
+            "id": 9101,
+            "title": "高等数学第七章课后习题",
+            "course": "高等数学",
+            "due_str": day(1),
+            "due_ts": due_iso(1),
+            "item_type": "assignment",
+            "type": "作业",
+            "url": "",
+        },
+        {
+            "id": 9102,
+            "title": "第 16 周课件与例题讲义",
+            "course": "高等数学",
+            "due_str": "",
+            "due_ts": None,
+            "item_type": "material",
+            "type": "资料",
+            "url": "",
+        },
+        {
+            "id": 9103,
+            "title": "实验课教室变更至北楼 229 通知",
+            "course": "自动控制原理",
+            "due_str": "",
+            "due_ts": None,
+            "item_type": "notice",
+            "type": "通知",
+            "url": "",
+        },
+        {
+            "id": 9104,
+            "title": "本周课堂考勤签到",
+            "course": "概率论与数理统计",
+            "due_str": day(0),
+            "due_ts": due_iso(0),
+            "item_type": "checkin",
+            "type": "签到",
+            "url": "",
+        },
+    ], ensure_ascii=False), encoding="utf-8")
+    (u_dir / "ketangpai_cache.json").write_text(json.dumps({
+        "_ts": time.time(),
+        "sync_complete": True,
+        "courses": [{"id": "ktp-c1", "name": "概率论与数理统计"}],
+        "items": [
+            {
+                "id": "ktp_preview_1",
+                "title": "概率论随堂测验三",
+                "course": "概率论与数理统计",
+                "course_id": "ktp-c1",
+                "due_str": day(3),
+                "due_ts": due_iso(3),
+                "item_type": "quiz",
+                "type": "测验",
+                "url": "",
+            },
+        ],
+    }, ensure_ascii=False), encoding="utf-8")
+    for _plat in ("canvas", "haoke", "ketangpai"):
+        platform_sync.mark_connected("preview", _plat)
+        platform_sync.record_result(
+            "preview",
+            _plat,
+            ok=True,
+            has_cache=True,
+            sync_state="complete_success",
+            directory_confirmed=True,
+        )
 
     lab_tag = tag_store.create_tag("preview", "实验", "indigo")
     eng_tag = tag_store.create_tag("preview", "英语", "emerald")

@@ -277,8 +277,13 @@
 
   /* ─── Todo List & Input Bar ──────────────────────────────────────── */
   .listcard .sync-status-button,
-  .todo-source-manager:not([open]) {
+  .todo-source-manager:not([open]),
+  .src-filters .todo-source-manager:not([open]) {
     display: none;
+  }
+
+  .src-filters .todo-source-manager[open] {
+    padding: 0;
   }
 
   .enter-main-card {
@@ -336,8 +341,8 @@
     overflow-x: auto !important;
     -webkit-overflow-scrolling: touch !important;
     scrollbar-width: none !important;
-    padding-bottom: 4px !important;
-    margin-bottom: 8px !important;
+    padding: 8px 14px !important;
+    margin-bottom: 0 !important;
   }
 
   .todo-source-filters::-webkit-scrollbar {
@@ -364,6 +369,27 @@
     height: 26px !important;
     padding: 0 9px !important;
     font-size: 11px !important;
+  }
+
+  .todo-type-filters {
+    padding: 9px 0 0 !important;
+    margin-bottom: 0 !important;
+    gap: 8px !important;
+  }
+
+  .todo-type-options {
+    display: grid !important;
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 6px !important;
+  }
+
+  .todo-type-filter {
+    min-width: 0 !important;
+    width: 100% !important;
+    height: 30px !important;
+    min-height: 30px !important;
+    padding: 0 9px !important;
+    font-size: 12px !important;
   }
 
   /* Title first; one aligned row for origin and deadline/plan. */
