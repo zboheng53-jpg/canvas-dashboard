@@ -23,7 +23,7 @@ import sync_credibility
 import tag_store
 import tx_wal
 import user_paths
-from services.academic import get_term_info
+from services.academic import get_day_calendar_status, get_term_info
 from action_contract import (
     ActionConflictError,
     ActionValidationError,
@@ -154,8 +154,9 @@ TOOLS = {
         open_world=True,
     ),
     "list_tasks": _tool(
-        "按课程、来源、类型、状态或截止日期范围查询标准化任务列表（含客观时间信号、跟踪状态、标签与所属主线）。",
+        "按课程、来源、类型、状态、指定 ID 列表或截止日期范围查询标准化任务列表（含客观时间信号、跟踪状态、标签、所属主线与当前同步游标）。",
         {
+            "ids": {"type": "array", "items": {"type": "string"}, "maxItems": 100},
             "course": TEXT,
             "source": TEXT,
             "item_type": {"type": "string", "enum": list(VALID_ITEM_TYPES)},
@@ -1087,11 +1088,56 @@ def _all_compact_tasks(username, prefs, *, now=None):
     return compact
 
 
+def _resolve_requested_id(username, identifier):
+    cleaned = str(identifier or "").strip()
+    if not cleaned:
+        return ""
+    source = cleaned.split(":", 1)[0]
+    if source in platform_sync.PLATFORMS:
+        return workspace.resolve_platform_task_ref(username, cleaned)
+    return cleaned
+
+
 def _tasks(username, prefs, args):
-    compact = [row for row in _all_compact_tasks(username, prefs) if _matches(row, args)]
+    all_rows = _all_compact_tasks(username, prefs)
+    sync_cursor = agent_ledger.changes(username)["cursor"]
+    raw_ids = args.get("ids")
+    if raw_ids is not None:
+        effective_args = {**args, "status": args.get("status", "all")}
+        resolved_pairs = [(raw, _resolve_requested_id(username, raw)) for raw in raw_ids]
+        by_ref = {}
+        for row in all_rows:
+            by_ref[row["id"]] = row
+            by_ref[row["canonical_ref"]] = row
+        wanted = {resolved for _, resolved in resolved_pairs if resolved}
+        wanted_raw = {str(raw).strip() for raw in raw_ids if str(raw).strip()}
+        matched = [
+            row for row in all_rows
+            if (row["id"] in wanted or row["canonical_ref"] in wanted or row["id"] in wanted_raw or row["canonical_ref"] in wanted_raw)
+            and _matches(row, effective_args)
+        ]
+        missing_ids = [
+            raw for raw, resolved in resolved_pairs
+            if resolved not in by_ref and str(raw).strip() not in by_ref
+        ]
+        start = args.get("offset", 0)
+        end = start + args.get("limit", 100)
+        return {
+            "tasks": matched[start:end],
+            "total": len(matched),
+            "next_offset": end if end < len(matched) else None,
+            "missing_ids": missing_ids,
+            "sync_cursor": sync_cursor,
+        }
+    compact = [row for row in all_rows if _matches(row, args)]
     start = args.get("offset", 0)
     end = start + args.get("limit", 50)
-    return {"tasks": compact[start:end], "total": len(compact), "next_offset": end if end < len(compact) else None}
+    return {
+        "tasks": compact[start:end],
+        "total": len(compact),
+        "next_offset": end if end < len(compact) else None,
+        "sync_cursor": sync_cursor,
+    }
 
 
 def _find_task(username, prefs, identifier):
@@ -1129,6 +1175,53 @@ def _public_timetable_event(event):
     }
 
 
+def _day_calendar_summary(day_entry):
+    return {
+        key: day_entry.get(key)
+        for key in (
+            "date",
+            "weekday",
+            "is_holiday",
+            "holiday_name",
+            "is_makeup_workday",
+            "makeup_name",
+            "follows_weekday",
+            "follows_date",
+            "classes_suspended",
+            "calendar_note",
+        )
+    }
+
+
+def _makeup_course_blocks(username, day, day_status, semester_start, course_cache):
+    ref_day = None
+    follows_date = day_status.get("follows_date")
+    follows_weekday = day_status.get("follows_weekday")
+    if follows_date:
+        try:
+            ref_day = date.fromisoformat(follows_date)
+        except ValueError:
+            ref_day = None
+    if ref_day is None and follows_weekday is not None:
+        week_monday = day - timedelta(days=day.weekday())
+        ref_day = week_monday + timedelta(days=follows_weekday)
+    if ref_day is None:
+        return []
+    ref_timed = schedule_store.today_entries(
+        username, ref_day, semester_start, course_cache, {"recurring": [], "one_off": []}
+    )["timed"]
+    blocks = []
+    for event in ref_timed:
+        if event.get("kind") != "course":
+            continue
+        item = _public_timetable_event(event)
+        item["is_makeup_course"] = True
+        item["makeup_name"] = day_status.get("makeup_name", "")
+        item["follows_weekday"] = ref_day.weekday()
+        blocks.append(item)
+    return blocks
+
+
 def _calendar(username, prefs, args):
     course_cache = schedule_store.load_courses(username)
     items = schedule_store.load_items(username) if _can_access_personal(prefs) else {}
@@ -1156,9 +1249,40 @@ def _calendar(username, prefs, args):
     days = []
     for offset in range((end - start).days + 1):
         day = start + timedelta(days=offset)
+        day_status = get_day_calendar_status(day)
         timed = schedule_store.today_entries(username, day, semester_start, course_cache, items)["timed"]
         public = [_public_timetable_event(event) for event in timed]
-        days.append({"date": day.isoformat(), "time_blocks": public})
+        if day_status["classes_suspended"]:
+            for ev in public:
+                if ev.get("kind") == "course":
+                    ev["suspended_by_holiday"] = True
+                    ev["holiday_name"] = day_status["holiday_name"]
+        makeup_blocks = (
+            _makeup_course_blocks(username, day, day_status, semester_start, course_cache)
+            if day_status["is_makeup_workday"]
+            else []
+        )
+        effective = [ev for ev in public if not ev.get("suspended_by_holiday")]
+        if makeup_blocks:
+            effective = sorted(
+                effective + makeup_blocks,
+                key=lambda ev: (ev.get("start_time") or "", ev.get("end_time") or "", ev.get("title") or ""),
+            )
+        days.append({
+            "date": day.isoformat(),
+            "weekday": day_status["weekday"],
+            "is_holiday": day_status["is_holiday"],
+            "holiday_name": day_status["holiday_name"],
+            "is_makeup_workday": day_status["is_makeup_workday"],
+            "makeup_name": day_status["makeup_name"],
+            "follows_weekday": day_status["follows_weekday"],
+            "follows_date": day_status["follows_date"],
+            "classes_suspended": day_status["classes_suspended"],
+            "calendar_note": day_status["calendar_note"],
+            "makeup_course_blocks": makeup_blocks,
+            "time_blocks": public,
+            "effective_time_blocks": effective,
+        })
     return {"days": days, "term": course_cache["term"]}
 
 
@@ -1244,6 +1368,13 @@ def _build_overview(username, prefs, horizon_days=7):
     cal = _calendar(username, prefs, {"start": today_iso, "end": tomorrow_iso})
     today_blocks = cal["days"][0]["time_blocks"] if cal.get("days") else []
     tomorrow_blocks = cal["days"][1]["time_blocks"] if len(cal.get("days", [])) > 1 else []
+    today_cal = _day_calendar_summary(cal["days"][0]) if cal.get("days") else get_day_calendar_status(today)
+    tomorrow_cal = (
+        _day_calendar_summary(cal["days"][1])
+        if len(cal.get("days", [])) > 1
+        else get_day_calendar_status(today + timedelta(days=1))
+    )
+    _, term_week, _ = get_term_info(now)
     visible_tasks = overdue + due_today + upcoming + undated
     tier = _current_tier()
     can_personal = _can_access_personal(prefs)
@@ -1258,6 +1389,9 @@ def _build_overview(username, prefs, horizon_days=7):
         "generated_at": now.isoformat(),
         "timezone": "Asia/Shanghai",
         "term": cal["term"],
+        "term_week": term_week,
+        "today_calendar": today_cal,
+        "tomorrow_calendar": tomorrow_cal,
         "courses": courses,
         "days": cal["days"],
         "today_schedule": today_blocks,
@@ -1343,6 +1477,15 @@ def _summarize_tool_output(name, output):
             f"今日课程/日程 {len(output['today_schedule'])} 项 | 明日 {len(output.get('tomorrow_schedule', []))} 项 | 活跃待办 {s['total_pending']} 项（逾期 {len(s['overdue'])} / 今日 {len(s['due_today'])} / 近{s['horizon_days']}天 {len(s['upcoming'])} / 无截止 {len(s['undated'])} / 暂缓搁置 {len(s['deferred'])}） | 长期主线 {len(output.get('tracks_summary', []))} 条",
             f"当前游标: {output['cursor']} | 约定状态: {'已建档' if not output['needs_onboarding'] else '待首次破冰提问'}",
         ]
+        cal_notes = []
+        today_note = (output.get("today_calendar") or {}).get("calendar_note")
+        tomorrow_note = (output.get("tomorrow_calendar") or {}).get("calendar_note")
+        if today_note:
+            cal_notes.append(f"今日：{today_note}")
+        if tomorrow_note:
+            cal_notes.append(f"明日：{tomorrow_note}")
+        if cal_notes:
+            lines.append("📅 假日/调休：" + " | ".join(cal_notes))
         if s["total_pending"] == 0:
             if has_unconfirmed:
                 lines.append(f"⚠️ {sync_credibility.COPY_UNCONFIRMED_EMPTY}（请勿误报为无作业或全部清零）")
@@ -1966,13 +2109,19 @@ def _run_tool(name, args):
         return {"ok": True, "deleted": True, "kind": args["kind"], "id": args["id"]}
 
     if name == "create_task":
-        return _create_custom_task(username, prefs, args, actor)
+        res = _create_custom_task(username, prefs, args, actor)
+        res["sync_cursor"] = agent_ledger.changes(username)["cursor"]
+        return res
 
     if name == "update_task":
-        return _update_task_record(username, prefs, args, actor)
+        res = _update_task_record(username, prefs, args, actor)
+        res["sync_cursor"] = agent_ledger.changes(username)["cursor"]
+        return res
 
     if name == "delete_task":
-        return _delete_custom_task(username, prefs, args["id"], actor)
+        res = _delete_custom_task(username, prefs, args["id"], actor)
+        res["sync_cursor"] = agent_ledger.changes(username)["cursor"]
+        return res
 
     if name == "manage_track":
         return _manage_track(username, args, actor)
@@ -2013,11 +2162,13 @@ def _run_tool(name, args):
     public = _public_task(refreshed, prefs)
     return {
         "id": args["id"],
+        "canonical_ref": public["canonical_ref"],
         "status": args.get("status", public["status"]),
         "item_type": public["item_type"],
         "remote_status": public["remote_status"],
         "unsubmitted_warning": public["unsubmitted_warning"],
         "note": args.get("note", refreshed.get("note", "")),
+        "sync_cursor": agent_ledger.changes(username)["cursor"],
     }
 
 
@@ -2203,6 +2354,253 @@ def list_http_tools():
         "instructions": _build_instructions(prefs, tier=tier, courses=courses),
         "tools": available_tools,
     })
+
+
+_RECONCILE_STATUSES = frozenset({"pending", "completed", "ignored"})
+
+
+def _parse_iso_dt_opt(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip()
+    try:
+        if len(raw) == 10 and raw[4:5] == "-" and raw[7:8] == "-":
+            return datetime.fromisoformat(f"{raw}T00:00:00+08:00")
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=CST)
+        return parsed.astimezone(CST)
+    except ValueError:
+        return None
+
+
+def _reconcile_items(username, prefs, raw_items, *, apply_client_updates=False, actor="agent:reconcile"):
+    if not isinstance(raw_items, list) or len(raw_items) > 200:
+        raise ValueError("items 须为不超过 200 条的数组")
+    normalized_items = []
+    for idx, entry in enumerate(raw_items):
+        if not isinstance(entry, dict):
+            raise ValueError(f"items[{idx}] 须为对象")
+        ref = str(entry.get("canonical_ref") or entry.get("id") or "").strip()
+        if not ref or len(ref) > 256:
+            raise ValueError(f"items[{idx}] 缺少有效的 canonical_ref")
+        client_status = str(entry.get("client_status") or "").strip()
+        if client_status not in _RECONCILE_STATUSES:
+            raise ValueError(f"items[{idx}].client_status 仅支持 pending、completed 或 ignored")
+        client_updated_at = entry.get("client_updated_at")
+        if client_updated_at is not None and not isinstance(client_updated_at, str):
+            raise ValueError(f"items[{idx}].client_updated_at 须为 ISO 时间字符串或 null")
+        normalized_items.append({
+            "canonical_ref": ref,
+            "client_status": client_status,
+            "client_updated_at": client_updated_at,
+        })
+
+    if apply_client_updates and not _has_tier("academic_collaborate"):
+        raise PermissionError("当前连接为只读权限，不支持 apply_client_updates=true；请使用「学业轻协作」或「全协作」凭据。")
+
+    now = datetime.now(CST)
+    can_personal = _can_access_personal(prefs)
+    credibility = _platform_credibility(username, now=now)
+    degraded = set(credibility["degraded_sources"])
+    unconfirmed = set(credibility["unconfirmed_sources"])
+    all_rows = _all_compact_tasks(username, prefs, now=now)
+    by_ref = {}
+    for row in all_rows:
+        by_ref[row["id"]] = row
+        by_ref[row["canonical_ref"]] = row
+
+    summary = {
+        "total": len(normalized_items),
+        "in_sync": 0,
+        "close_on_client": 0,
+        "reopen_on_client": 0,
+        "archive_missing": 0,
+        "push_to_qishu": 0,
+        "defer_degraded": 0,
+        "inaccessible": 0,
+        "applied_to_qishu": 0,
+    }
+    results = []
+
+    for item in normalized_items:
+        req_ref = item["canonical_ref"]
+        resolved_ref = _resolve_requested_id(username, req_ref)
+        source = resolved_ref.split(":", 1)[0]
+        client_status = item["client_status"]
+        client_dt = _parse_iso_dt_opt(item["client_updated_at"])
+        task = by_ref.get(resolved_ref) or by_ref.get(req_ref)
+
+        if task is None:
+            if source in platform_sync.PLATFORMS and (source in degraded or source in unconfirmed):
+                decision = "defer_degraded"
+                reason = "source_degraded_or_unconfirmed"
+                summary["defer_degraded"] += 1
+            elif source in ("custom", "recurring", "project") and not can_personal:
+                decision = "inaccessible"
+                reason = "personal_scope_required"
+                summary["inaccessible"] += 1
+            else:
+                decision = "archive_missing"
+                reason = "missing_from_qishu"
+                summary["archive_missing"] += 1
+            results.append({
+                "canonical_ref": req_ref,
+                "resolved_ref": resolved_ref,
+                "source": source,
+                "client_status": client_status,
+                "qishu_status": None,
+                "remote_status": None,
+                "decision": decision,
+                "reason": reason,
+                "target_status": None,
+                "applied": False,
+            })
+            continue
+
+        qishu_status = task["status"]
+        remote_status = task.get("remote_status", "unknown")
+        qishu_effective = (
+            "completed"
+            if (qishu_status == "completed" or remote_status == "submitted")
+            else ("ignored" if qishu_status == "ignored" else "pending")
+        )
+        qishu_dt = _parse_iso_dt_opt(task.get("updated_at"))
+        target_status = qishu_effective
+        applied = False
+        apply_error = None
+
+        if client_status == qishu_effective:
+            decision = "in_sync"
+            reason = "matched"
+            summary["in_sync"] += 1
+        elif remote_status == "submitted" and client_status == "pending":
+            decision = "close_on_client"
+            reason = "platform_submitted"
+            target_status = "completed"
+            summary["close_on_client"] += 1
+        elif qishu_effective in ("completed", "ignored") and client_status == "pending":
+            if client_dt and qishu_dt and client_dt > qishu_dt and remote_status != "submitted":
+                decision = "push_to_qishu"
+                reason = "client_reopened_newer"
+                target_status = "pending"
+                summary["push_to_qishu"] += 1
+            else:
+                decision = "close_on_client"
+                reason = "qishu_closed"
+                target_status = qishu_effective
+                summary["close_on_client"] += 1
+        else:
+            # client is completed/ignored while Qishu is pending
+            if qishu_dt and client_dt and qishu_dt > client_dt:
+                decision = "reopen_on_client"
+                reason = "qishu_reopened_newer"
+                target_status = "pending"
+                summary["reopen_on_client"] += 1
+            else:
+                decision = "push_to_qishu"
+                reason = "client_closed"
+                target_status = client_status
+                summary["push_to_qishu"] += 1
+
+        if apply_client_updates and decision == "push_to_qishu":
+            task_source = task["source"]
+            if task_source in platform_sync.PLATFORMS:
+                store = _platform_store_for(task_source)
+                action = {"completed": "complete", "pending": "uncomplete", "ignored": "hide"}[target_status]
+                raw_task = _find_task(username, prefs, task["canonical_ref"])
+                if raw_task is not None:
+                    store.update(username, action, raw_task["id"], exclusive=True, actor=actor)
+                    applied = True
+                    qishu_status = target_status
+                    summary["applied_to_qishu"] += 1
+            elif task_source in ("custom", "recurring", "project"):
+                if not _has_tier("full_collaborate"):
+                    apply_error = "requires_full_collaborate"
+                elif task_source in ("custom", "project") and target_status == "ignored":
+                    apply_error = "custom_todo_does_not_support_ignored"
+                else:
+                    _update_task_record(
+                        username,
+                        prefs,
+                        {"id": task["id"], "status": target_status},
+                        actor=actor,
+                    )
+                    applied = True
+                    qishu_status = target_status
+                    summary["applied_to_qishu"] += 1
+
+        row_out = {
+            "canonical_ref": req_ref,
+            "resolved_ref": task["canonical_ref"],
+            "source": task["source"],
+            "title": task["title"],
+            "client_status": client_status,
+            "qishu_status": qishu_status,
+            "qishu_effective_status": qishu_effective,
+            "remote_status": remote_status,
+            "qishu_updated_at": task.get("updated_at"),
+            "decision": decision,
+            "reason": reason,
+            "target_status": target_status,
+            "applied": applied,
+        }
+        if apply_error:
+            row_out["apply_error"] = apply_error
+        results.append(row_out)
+
+    sync_cursor = agent_ledger.changes(username)["cursor"]
+    return {
+        "ok": True,
+        "generated_at": now.isoformat(),
+        "sync_cursor": sync_cursor,
+        "today_calendar": get_day_calendar_status(now),
+        "degraded_sources": credibility["degraded_sources"],
+        "unconfirmed_sources": credibility["unconfirmed_sources"],
+        "summary": summary,
+        "results": results,
+    }
+
+
+@bp.post("/api/agent/v2/reconcile")
+@require_agent_auth("read", protocol=2)
+def reconcile_state():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return api_error("invalid_request", "请求体须为 JSON 对象", 400)
+    raw_items = body.get("items")
+    apply_updates = bool(body.get("apply_client_updates", False))
+    username = request.agent_username
+    actor = _actor_id()
+    try:
+        if apply_updates:
+            with auth.account_operation(username):
+                token = request.headers["Authorization"][7:].strip()
+                current = agent_auth.resolve_token(token)
+                if not current or current["token_id"] != request.agent_token_id:
+                    raise PermissionError("连接凭据已被撤销")
+                prefs = _prefs(username)
+                result = _reconcile_items(
+                    username, prefs, raw_items, apply_client_updates=True, actor=actor
+                )
+                _mark_verified_if_needed()
+                return jsonify(result)
+        prefs = _prefs(username)
+        result = _reconcile_items(
+            username, prefs, raw_items, apply_client_updates=False, actor=actor
+        )
+        _mark_verified_if_needed()
+        return jsonify(result)
+    except PermissionError as exc:
+        return api_error("tool_error", str(exc), 403)
+    except LookupError as exc:
+        return api_error("tool_error", str(exc), 404)
+    except ActionConflictError as exc:
+        return api_error("conflict", str(exc), 409)
+    except (ActionValidationError, ValueError) as exc:
+        return api_error("tool_error", str(exc), 400)
+    except agent_ledger.LedgerWriteError:
+        return api_error("ledger_write_failed", "变更记录写入失败，请重试", 503)
 
 
 @bp.post("/api/agent/v2/tools/<name>")

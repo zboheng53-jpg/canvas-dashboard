@@ -921,4 +921,190 @@ def test_agent_v2_item_type_propagation_and_list_tasks_filtering(workspace):
     assert upd["item_type"] == "quiz"
     assert upd["remote_status"] == "pending"
     assert upd["unsubmitted_warning"] is True
+    assert upd["sync_cursor"]
+
+
+def test_agent_v2_exposes_holiday_and_makeup_schedule_semantics(workspace, tmp_path, monkeypatch):
+    import schedule_store
+    from services import academic as academic_service
+
+    client, headers = workspace
+    hol_path = tmp_path / "holiday_cache.json"
+    monkeypatch.setattr(academic_service, "_HOLIDAY_CACHE_FILE", hol_path)
+    write_json_file(
+        hol_path,
+        {
+            "holidays": [
+                {"name": "元旦", "begin_day": "2027-01-01", "end_day": "2027-01-03"},
+            ],
+            "makeups": [
+                {"date": "2027-05-08", "follows_weekday": 2, "name": "劳动节调休补课（按周三课表）"},
+            ],
+        },
+    )
+
+    # Friday course (weekday=4, active week 16 = 2027-01-01) and Wednesday course (weekday=2, active week 11 = 2027-05-08)
+    schedule_store.save_courses(
+        "alice",
+        "2026-2027学年",
+        "2026-09-14",
+        [
+            {
+                "name": "力学原理A",
+                "sessions": [{"weekday": 4, "start_time": "10:00", "end_time": "11:35", "weeks": [16]}],
+            },
+            {
+                "name": "自动控制原理",
+                "sessions": [{"weekday": 2, "start_time": "08:00", "end_time": "09:35", "weeks": list(range(1, 50))}],
+            },
+        ],
+        "2027-01-01T00:00:00+08:00",
+    )
+
+    full_tok = issue(client, headers, name="MuseFull", mode="full_collaborate")["token"]
+    # Add a personal one-off appointment on holiday 2027-01-01
+    assert tool(client, full_tok, "upsert_schedule", {
+        "kind": "one_off",
+        "title": "自习复习",
+        "date": "2027-01-01",
+        "start_time": "14:00",
+        "end_time": "16:00",
+    }).status_code == 200
+
+    # 1. Holiday: regular course is marked suspended_by_holiday and omitted from effective_time_blocks,
+    #    while personal one-off remains in effective_time_blocks.
+    tt_hol = tool(client, full_tok, "get_timetable", {"start": "2027-01-01", "end": "2027-01-01"}).get_json()
+    day_hol = tt_hol["days"][0]
+    assert day_hol["is_holiday"] is True
+    assert day_hol["holiday_name"] == "元旦"
+    assert day_hol["classes_suspended"] is True
+    course_blocks = [b for b in day_hol["time_blocks"] if b["kind"] == "course"]
+    assert len(course_blocks) == 1
+    assert course_blocks[0]["suspended_by_holiday"] is True
+    assert [b["title"] for b in day_hol["effective_time_blocks"]] == ["自习复习"]
+
+    # 2. Makeup workday (Saturday 2027-05-08 follows Wednesday): surfaces Wednesday's course!
+    tt_makeup = tool(client, full_tok, "get_timetable", {"start": "2027-05-08", "end": "2027-05-08"}).get_json()
+    day_makeup = tt_makeup["days"][0]
+    assert day_makeup["is_holiday"] is False
+    assert day_makeup["is_makeup_workday"] is True
+    assert day_makeup["follows_weekday"] == 2
+    assert len(day_makeup["makeup_course_blocks"]) == 1
+    assert day_makeup["makeup_course_blocks"][0]["title"] == "自动控制原理"
+    assert day_makeup["makeup_course_blocks"][0]["is_makeup_course"] is True
+    assert any(b["title"] == "自动控制原理" for b in day_makeup["effective_time_blocks"])
+
+    # 3. get_overview & /api/term expose calendar fields
+    ov = tool(client, full_tok, "get_overview").get_json()
+    assert "today_calendar" in ov and "tomorrow_calendar" in ov and "term_week" in ov
+    term_resp = client.get("/api/term", headers=headers).get_json()
+    assert term_resp["ok"] is True
+    assert "is_makeup_workday" in term_resp and "classes_suspended" in term_resp
+
+
+def test_agent_v2_list_tasks_ids_and_anti_zombie_reconcile(workspace):
+    client, headers = workspace
+    user_dir = user_paths.user_dir("alice")
+    due_future = (datetime.now(platform_sync.CST) + timedelta(days=3)).isoformat()
+
+    write_json_file(
+        user_dir / "canvas_cache.json",
+        [
+            {"id": "canvas:assignment:101", "title": "力学作业25", "course": "力学", "due_ts": due_future, "remote_status": "submitted"},
+            {"id": "canvas:assignment:102", "title": "概率论作业", "course": "概率论", "due_ts": due_future, "remote_status": "pending"},
+            {"id": "canvas:assignment:103", "title": "电路作业", "course": "电路", "due_ts": due_future, "remote_status": "pending"},
+        ],
+    )
+    platform_sync.mark_connected("alice", "canvas")
+    platform_sync.record_result("alice", "canvas", ok=True, has_cache=True)
+    # Mark haoke connected + degraded/unconfirmed so missing haoke items must defer rather than archive
+    platform_sync.mark_connected("alice", "haoke")
+    platform_sync.record_result("alice", "haoke", ok=False, error_code="timeout", error_message="timeout", has_cache=False)
+
+    read_tok = issue(client, headers, name="WatchHook", mode="read")["token"]
+    full_tok = issue(client, headers, name="MuseMain", mode="full_collaborate")["token"]
+
+    # Create a personal todo in Qishu
+    created = tool(client, full_tok, "create_task", {"title": "剪头发", "due_at": "2027-01-10"}).get_json()
+    assert created["sync_cursor"]
+    custom_id = created["id"]
+
+    # Mark assignment 103 completed in Qishu
+    upd = tool(client, full_tok, "update_assignment", {"id": "canvas:assignment:103", "status": "completed"}).get_json()
+    assert upd["sync_cursor"]
+
+    # 1. list_tasks(ids=...) returns completed + pending items by default and reports missing_ids
+    batch = tool(client, full_tok, "list_tasks", {
+        "ids": ["canvas:assignment:101", "canvas:assignment:103", custom_id, "canvas:assignment:9999"]
+    }).get_json()
+    assert {t["canonical_ref"] for t in batch["tasks"]} == {"canvas:assignment:101", "canvas:assignment:103", custom_id}
+    assert batch["missing_ids"] == ["canvas:assignment:9999"]
+    assert batch["sync_cursor"]
+
+    # 2. Read-only reconcile dry-run detects all anti-zombie cases accurately
+    future_ts = (datetime.now(platform_sync.CST) + timedelta(hours=1)).isoformat()
+    past_ts = (datetime.now(platform_sync.CST) - timedelta(days=2)).isoformat()
+    rec_payload = {
+        "items": [
+            {"canonical_ref": "canvas:assignment:101", "client_status": "pending", "client_updated_at": future_ts},
+            {"canonical_ref": "canvas:assignment:103", "client_status": "pending", "client_updated_at": past_ts},
+            {"canonical_ref": "canvas:assignment:102", "client_status": "completed", "client_updated_at": future_ts},
+            {"canonical_ref": custom_id, "client_status": "completed", "client_updated_at": future_ts},
+            {"canonical_ref": "canvas:assignment:9999", "client_status": "pending"},
+            {"canonical_ref": "haoke:777", "client_status": "pending"},
+        ]
+    }
+    rec_read = client.post("/api/agent/v2/reconcile", headers=bearer(read_tok), json=rec_payload)
+    assert rec_read.status_code == 200
+    rec_data = rec_read.get_json()
+    by_ref = {r["canonical_ref"]: r for r in rec_data["results"]}
+    assert by_ref["canvas:assignment:101"]["decision"] == "close_on_client"
+    assert by_ref["canvas:assignment:101"]["reason"] == "platform_submitted"
+    assert by_ref["canvas:assignment:103"]["decision"] == "close_on_client"
+    assert by_ref["canvas:assignment:103"]["reason"] == "qishu_closed"
+    assert by_ref["canvas:assignment:102"]["decision"] == "push_to_qishu"
+    # Read token with include_personal=False must NOT report custom todo as missing/archive!
+    assert by_ref[custom_id]["decision"] == "inaccessible"
+    assert by_ref["canvas:assignment:9999"]["decision"] == "archive_missing"
+    assert by_ref["haoke:777"]["decision"] == "defer_degraded"
+
+    # 3. Read token cannot apply_client_updates=True
+    assert client.post(
+        "/api/agent/v2/reconcile",
+        headers=bearer(read_tok),
+        json={**rec_payload, "apply_client_updates": True},
+    ).status_code == 403
+
+    # 4. Full collaborate token with apply_client_updates=True kills zombies on Qishu atomically!
+    rec_apply = client.post(
+        "/api/agent/v2/reconcile",
+        headers=bearer(full_tok),
+        json={**rec_payload, "apply_client_updates": True},
+    )
+    assert rec_apply.status_code == 200
+    apply_data = rec_apply.get_json()
+    apply_by_ref = {r["canonical_ref"]: r for r in apply_data["results"]}
+    assert apply_by_ref["canvas:assignment:102"]["applied"] is True
+    assert apply_by_ref[custom_id]["applied"] is True
+    assert apply_data["summary"]["applied_to_qishu"] == 2
+
+    # Verify Qishu actually persisted both completions!
+    verify_102 = tool(client, full_tok, "get_task", {"id": "canvas:assignment:102"}).get_json()
+    verify_custom = tool(client, full_tok, "get_task", {"id": custom_id}).get_json()
+    assert verify_102["status"] == "completed"
+    assert verify_custom["status"] == "completed"
+
+    # 5. Reopening on Qishu Web strictly newer than client completion -> reopen_on_client
+    tool(client, full_tok, "update_task", {"id": custom_id, "status": "pending"})
+    rec_reopen = client.post(
+        "/api/agent/v2/reconcile",
+        headers=bearer(full_tok),
+        json={"items": [{"canonical_ref": custom_id, "client_status": "completed", "client_updated_at": past_ts}]},
+    ).get_json()
+    assert rec_reopen["results"][0]["decision"] == "reopen_on_client"
+
+    # 6. Empty items & invalid payload edge cases
+    assert client.post("/api/agent/v2/reconcile", headers=bearer(read_tok), json={"items": []}).status_code == 200
+    assert client.post("/api/agent/v2/reconcile", headers=bearer(read_tok), json={"items": [{"canonical_ref": "x", "client_status": "bogus"}]}).status_code == 400
+    assert client.post("/api/agent/v2/reconcile", headers=bearer(read_tok), json={"items": "not-a-list"}).status_code == 400
 

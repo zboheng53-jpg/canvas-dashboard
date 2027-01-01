@@ -81,7 +81,7 @@ from platform_state import VALID_STATE_ACTIONS, build_platform_todos_response
 from routes.agent_v2 import bp as agent_v2_bp
 from routes.bootstrap import bp as bootstrap_bp
 from routes.planning import bp as planning_bp
-from services.academic import _check_today_holiday, get_term_info
+from services.academic import _check_today_holiday, get_day_calendar_status, get_term_info
 from services.workspace import (
     CALENDAR_CATEGORIES,
     CATEGORY_ALIASES,
@@ -2298,15 +2298,21 @@ def api_term():
     now = datetime.now(CST)
     term_label, week_num, semester_start = get_term_info(now)
 
-    # Holiday detection from 1.tongji.edu.cn workbench calendar
-    is_holiday, holiday_name = _check_today_holiday(now)
+    # Holiday & makeup-class detection from local holiday cache
+    day_status = get_day_calendar_status(now)
 
     return jsonify({
         "ok": True,
         "term": term_label,
         "week": week_num,
-        "is_holiday": is_holiday,
-        "holiday_name": holiday_name,
+        "is_holiday": day_status["is_holiday"],
+        "holiday_name": day_status["holiday_name"],
+        "is_makeup_workday": day_status["is_makeup_workday"],
+        "makeup_name": day_status["makeup_name"],
+        "follows_weekday": day_status["follows_weekday"],
+        "follows_date": day_status["follows_date"],
+        "classes_suspended": day_status["classes_suspended"],
+        "calendar_note": day_status["calendar_note"],
         "semester_start": semester_start,
     })
 

@@ -111,21 +111,117 @@ def get_term_info(now=None):
 
 _HOLIDAY_CACHE_FILE = DATA_DIR / "holiday_cache.json"
 
+_WEEKDAY_LABELS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
+
+def _read_holiday_cache():
+    data = read_json_file(_HOLIDAY_CACHE_FILE, {})
+    return data if isinstance(data, dict) else {}
+
 
 def _get_holidays():
     """Only read local holiday data; ordinary pages never create CDP browser tabs."""
-    data = read_json_file(_HOLIDAY_CACHE_FILE, {})
-    return data.get("holidays", []) if isinstance(data, dict) else []
+    holidays = _read_holiday_cache().get("holidays", [])
+    return holidays if isinstance(holidays, list) else []
+
+
+def _get_makeups():
+    """Read optional statutory makeup workday mappings from local holiday cache."""
+    makeups = _read_holiday_cache().get("makeups", [])
+    return makeups if isinstance(makeups, list) else []
+
+
+def _coerce_target_date(target=None):
+    if target is None:
+        return now_shanghai().date()
+    if isinstance(target, datetime):
+        return now_shanghai(target).date()
+    if isinstance(target, date):
+        return target
+    if isinstance(target, str):
+        return date.fromisoformat(target.strip()[:10])
+    raise TypeError(f"Unsupported date value: {target!r}")
+
+
+def get_day_calendar_status(target=None):
+    """Return statutory holiday and makeup-class status for a specific date."""
+    target_date = _coerce_target_date(target)
+    target_iso = target_date.isoformat()
+    result = {
+        "date": target_iso,
+        "weekday": target_date.weekday(),
+        "is_holiday": False,
+        "holiday_name": "",
+        "is_makeup_workday": False,
+        "makeup_name": "",
+        "follows_weekday": None,
+        "follows_date": None,
+        "classes_suspended": False,
+        "calendar_note": "",
+    }
+
+    for entry in _get_holidays():
+        if not isinstance(entry, dict):
+            continue
+        try:
+            begin = date.fromisoformat(str(entry["begin_day"]))
+            end = date.fromisoformat(str(entry["end_day"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if begin <= target_date <= end:
+            name = str(entry.get("name") or "").strip()
+            suspended = bool(entry.get("classes_suspended", True))
+            note = (
+                f"{name}假期（常规课停课）"
+                if name and suspended
+                else (f"{name}假期" if name else ("法定假期（常规课停课）" if suspended else "法定假期"))
+            )
+            result.update({
+                "is_holiday": True,
+                "holiday_name": name,
+                "classes_suspended": suspended,
+                "calendar_note": note,
+            })
+            return result
+
+    for entry in _get_makeups():
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("date") or "").strip() != target_iso:
+            continue
+        name = str(entry.get("name") or "").strip()
+        raw_weekday = entry.get("follows_weekday")
+        follows_weekday = raw_weekday if isinstance(raw_weekday, int) and not isinstance(raw_weekday, bool) and 0 <= raw_weekday <= 6 else None
+        raw_follows_date = entry.get("follows_date")
+        follows_date = None
+        if isinstance(raw_follows_date, str) and raw_follows_date.strip():
+            try:
+                parsed = date.fromisoformat(raw_follows_date.strip())
+                follows_date = parsed.isoformat()
+                if follows_weekday is None:
+                    follows_weekday = parsed.weekday()
+            except ValueError:
+                follows_date = None
+        if name:
+            note = name
+        elif follows_weekday is not None:
+            note = f"调休补课（按{_WEEKDAY_LABELS[follows_weekday]}课表）"
+        else:
+            note = "调休补班/补课日"
+        result.update({
+            "is_makeup_workday": True,
+            "makeup_name": name,
+            "follows_weekday": follows_weekday,
+            "follows_date": follows_date,
+            "calendar_note": note,
+        })
+        return result
+
+    return result
 
 
 def _check_today_holiday(now):
     """Check if today is a holiday. Returns (is_holiday, holiday_name)."""
-    today = now_shanghai(now).date()
-    holidays = _get_holidays()
-    for h in holidays:
-        begin = date.fromisoformat(h["begin_day"])
-        end = date.fromisoformat(h["end_day"])
-        if begin <= today <= end:
-            return True, h["name"]
-    return False, ""
+    status = get_day_calendar_status(now)
+    return status["is_holiday"], status["holiday_name"]
 
