@@ -1368,6 +1368,8 @@ def _build_overview(username, prefs, horizon_days=7):
     cal = _calendar(username, prefs, {"start": today_iso, "end": tomorrow_iso})
     today_blocks = cal["days"][0]["time_blocks"] if cal.get("days") else []
     tomorrow_blocks = cal["days"][1]["time_blocks"] if len(cal.get("days", [])) > 1 else []
+    today_effective_blocks = cal["days"][0]["effective_time_blocks"] if cal.get("days") else []
+    tomorrow_effective_blocks = cal["days"][1]["effective_time_blocks"] if len(cal.get("days", [])) > 1 else []
     today_cal = _day_calendar_summary(cal["days"][0]) if cal.get("days") else get_day_calendar_status(today)
     tomorrow_cal = (
         _day_calendar_summary(cal["days"][1])
@@ -1396,6 +1398,8 @@ def _build_overview(username, prefs, horizon_days=7):
         "days": cal["days"],
         "today_schedule": today_blocks,
         "tomorrow_schedule": tomorrow_blocks,
+        "today_effective_schedule": today_effective_blocks,
+        "tomorrow_effective_schedule": tomorrow_effective_blocks,
         "tasks": visible_tasks[:60],
         "tasks_summary": {
             "overdue": overdue,
@@ -1473,8 +1477,10 @@ def _summarize_tool_output(name, output):
         s = output["tasks_summary"]
         cred = output.get("sync_credibility") or {}
         has_unconfirmed = bool(cred.get("has_unconfirmed") or output.get("degraded_sources"))
+        today_eff = output.get("today_effective_schedule", output["today_schedule"])
+        tomorrow_eff = output.get("tomorrow_effective_schedule", output.get("tomorrow_schedule", []))
         lines = [
-            f"今日课程/日程 {len(output['today_schedule'])} 项 | 明日 {len(output.get('tomorrow_schedule', []))} 项 | 活跃待办 {s['total_pending']} 项（逾期 {len(s['overdue'])} / 今日 {len(s['due_today'])} / 近{s['horizon_days']}天 {len(s['upcoming'])} / 无截止 {len(s['undated'])} / 暂缓搁置 {len(s['deferred'])}） | 长期主线 {len(output.get('tracks_summary', []))} 条",
+            f"今日课程/日程 {len(today_eff)} 项 | 明日 {len(tomorrow_eff)} 项 | 活跃待办 {s['total_pending']} 项（逾期 {len(s['overdue'])} / 今日 {len(s['due_today'])} / 近{s['horizon_days']}天 {len(s['upcoming'])} / 无截止 {len(s['undated'])} / 暂缓搁置 {len(s['deferred'])}） | 长期主线 {len(output.get('tracks_summary', []))} 条",
             f"当前游标: {output['cursor']} | 约定状态: {'已建档' if not output['needs_onboarding'] else '待首次破冰提问'}",
         ]
         cal_notes = []
@@ -2422,10 +2428,15 @@ def _reconcile_items(username, prefs, raw_items, *, apply_client_updates=False, 
         "applied_to_qishu": 0,
     }
     results = []
+    seen_resolved = set()
 
     for item in normalized_items:
         req_ref = item["canonical_ref"]
         resolved_ref = _resolve_requested_id(username, req_ref)
+        if resolved_ref in seen_resolved:
+            summary["total"] -= 1
+            continue
+        seen_resolved.add(resolved_ref)
         source = resolved_ref.split(":", 1)[0]
         client_status = item["client_status"]
         client_dt = _parse_iso_dt_opt(item["client_updated_at"])
@@ -2474,13 +2485,15 @@ def _reconcile_items(username, prefs, raw_items, *, apply_client_updates=False, 
             decision = "in_sync"
             reason = "matched"
             summary["in_sync"] += 1
-        elif remote_status == "submitted" and client_status == "pending":
+        elif remote_status == "submitted":
+            # Confirmed submission on the upstream school platform always wins as completed
+            # (never reopened to pending or hidden as ignored).
             decision = "close_on_client"
             reason = "platform_submitted"
             target_status = "completed"
             summary["close_on_client"] += 1
         elif qishu_effective in ("completed", "ignored") and client_status == "pending":
-            if client_dt and qishu_dt and client_dt > qishu_dt and remote_status != "submitted":
+            if client_dt and qishu_dt and client_dt > qishu_dt:
                 decision = "push_to_qishu"
                 reason = "client_reopened_newer"
                 target_status = "pending"
@@ -2490,7 +2503,7 @@ def _reconcile_items(username, prefs, raw_items, *, apply_client_updates=False, 
                 reason = "qishu_closed"
                 target_status = qishu_effective
                 summary["close_on_client"] += 1
-        else:
+        elif qishu_effective == "pending":
             # client is completed/ignored while Qishu is pending
             if qishu_dt and client_dt and qishu_dt > client_dt:
                 decision = "reopen_on_client"
@@ -2502,6 +2515,19 @@ def _reconcile_items(username, prefs, raw_items, *, apply_client_updates=False, 
                 reason = "client_closed"
                 target_status = client_status
                 summary["push_to_qishu"] += 1
+        else:
+            # Both sides closed with differing closed states (completed <-> ignored) and not submitted:
+            # NEVER reopen to pending! Resolve strictly between the two closed states by timestamp.
+            if client_dt and qishu_dt and client_dt > qishu_dt:
+                decision = "push_to_qishu"
+                reason = "client_closed_state_newer"
+                target_status = client_status
+                summary["push_to_qishu"] += 1
+            else:
+                decision = "close_on_client"
+                reason = "qishu_closed_state_authoritative"
+                target_status = qishu_effective
+                summary["close_on_client"] += 1
 
         if apply_client_updates and decision == "push_to_qishu":
             task_source = task["source"]
@@ -2513,6 +2539,7 @@ def _reconcile_items(username, prefs, raw_items, *, apply_client_updates=False, 
                     store.update(username, action, raw_task["id"], exclusive=True, actor=actor)
                     applied = True
                     qishu_status = target_status
+                    qishu_effective = target_status
                     summary["applied_to_qishu"] += 1
             elif task_source in ("custom", "recurring", "project"):
                 if not _has_tier("full_collaborate"):
@@ -2528,6 +2555,7 @@ def _reconcile_items(username, prefs, raw_items, *, apply_client_updates=False, 
                     )
                     applied = True
                     qishu_status = target_status
+                    qishu_effective = target_status
                     summary["applied_to_qishu"] += 1
 
         row_out = {
