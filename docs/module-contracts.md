@@ -90,6 +90,8 @@ canvas-dashboard/
   - 待办清单依次展示逾期、今天（含手动星标）、近三天、以后、无日期、已完成、已忽略与暂缓与搁置；前端新增内容类型筛选（全部 / 作业测验 / 资料通知签到），缺失 `item_type` 的旧缓存兼容回退为 `assignment`。
 - **首屏聚合、交互泳道隔离与后台并发 (`routes/bootstrap.py`, `remote_operations.py`, `http_sync.py`)**：
   - `GET /api/bootstrap` 保留完整聚合响应。网页今日总览用 `view=overview`，复用同一次读取的个人事项和主线，发送清单所需的行、每条主线的前两步和两日日程。两种响应各自使用弱 `ETag` 和缓存键，接口异常时前端降级回退至独立接口。日历订阅状态在打开订阅页时读取。
+  - 今日总览首屏附带 `academic_changes`。首次访问以当前账本为起点，后续按平台事项引用合并新增、内容更新、改期与重新待交，优先展示截止提前。前端只展示可见来源中仍待处理的事项，详情沿用事项弹窗与同步状态。无变化时不占位。记录超过保留窗口时展示可用部分并提示核对。
+  - 平台刷新后通过 `GET /api/dashboard/academic-changes` 更新摘要。关闭弹窗保留未读，点击「全部已读」用 POST 提交打开弹窗时的 `cursor` 和实际展示的 `refs`。账户内的 `academic_changes_seen.json` 只存网页进度和未展示事件序号，不改写 Agent 游标、平台缓存或完成状态。摘要读取失败不能阻断待办加载。
   - **交互泳道物理隔离**：`remote_operations.py` 的 `@background_operation`（登录、发短信、验证码、MFA/IAM、noVNC 启动等用户显式交互）运行在独立线程池 `interactive_lane`（默认 `CANVAS_DASHBOARD_INTERACTIVE_LANE_WORKERS=16`，任务表上限 `REMOTE_OPERATIONS_MAX_TASKS=192`），与 `http_sync.py` 后台周期/缓存刷新池（默认 6 线程、96 运行及排队任务）物理隔离，避免慢速同步阻塞登录或触发误 429。按账户、平台及任务类型去重；账户锁仅覆盖身份变更和最终关键写入，不覆盖整段读取或网络操作。
   - 独立待办接口的 `cache_only=1` 只读取已有缓存。进入 `needs_reauth` 后，普通网页加载与后台定时任务不再提交刷新；用户显式刷新仍可尝试一次并参与同一队列去重。临时续期服务错误记录为同步失败。任务执行和写回前核验其账户身份与连接版本，旧任务在断开、换号或清除来源数据后失效。
 - **6 平台统一 30 天未完成留存与自动续期 (`platforms/`, `platform_http.py`, `platform_sync.py`)**：

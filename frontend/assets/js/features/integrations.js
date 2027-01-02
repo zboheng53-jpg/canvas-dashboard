@@ -698,6 +698,7 @@
         else if (result.cached && sync.data_state === 'fresh') sync.data_state = 'cached';
       }
       platformSyncs[platform] = sync;
+      if (window.__bootstrapDone && !sync.refreshing) window.academicChanges?.refresh();
       if (sync.connection_state === 'connected' || sync.connection_state === 'disconnected') {
         bootstrapReauthPlatforms = bootstrapReauthPlatforms.filter((p) => p !== platform);
       }

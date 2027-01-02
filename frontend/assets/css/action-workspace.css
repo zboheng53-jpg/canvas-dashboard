@@ -78,6 +78,26 @@ details[open] > summary .project-disclosure-chevron {
 .action-dialog-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 12px; }
 .action-dialog-head h2 { font-family: var(--font-serif); font-size: 24px; line-height: 1.5; margin: 0; overflow-wrap: anywhere; }
 .action-dialog-head button { flex: none; }
+.academic-changes-dialog[open] { display: flex; flex-direction: column; }
+.academic-changes-list {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  max-height: 54dvh;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+}
+.academic-changes-list > * { flex: none; }
+.academic-changes-list > * + * { border-top: 1px solid var(--color-border); }
+.academic-changes-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  border-top: 1px solid var(--color-border);
+  padding-top: var(--space-3);
+}
+.academic-changes-footer button { flex: none; margin-left: auto; }
 .action-detail-meta { color: var(--ds-ink-3); font-size: 12px; line-height: 1.7; margin-bottom: 18px; }
 .action-detail-text, .action-original p { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.8; font-size: 14px; }
 .action-detail-buttons { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 22px 0; }

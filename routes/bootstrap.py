@@ -10,10 +10,11 @@ import os
 import threading
 import time
 
-from flask import Blueprint, Response, jsonify, request, session
+from flask import Blueprint, Response, current_app, jsonify, request, session
 
-import dashboard_preferences
+import agent_ledger
 import agent_refresh
+import dashboard_preferences
 import http_sync
 import platform_http
 import platform_sync
@@ -27,14 +28,14 @@ import zhihuishu_store
 from external_subtasks import _key as _subtask_key
 from platform_state import build_platform_todos_response
 from services.academic import _check_today_holiday, get_term_info
-from services import academic
+from services import academic, academic_changes
 from services.workspace import (
     _enrich_recurring_series,
     _legacy_schedule_today,
     build_custom_todos_view,
     _workspace_agenda,
 )
-from storage import read_json_file
+from storage import JsonFileCorruptionError, read_json_file
 from user_paths import user_dir
 from web_common import CST, api_error
 
@@ -444,6 +445,20 @@ def _overview_tracks(overview: dict) -> dict:
     return {"active_tracks": tracks, "active_track_count": len(tracks)}
 
 
+@bp.route("/api/dashboard/academic-changes", methods=["GET", "POST"])
+def api_academic_changes():
+    username = session["username"]
+    if request.method == "POST":
+        data = request.get_json(silent=True)
+        if not academic_changes.valid_receipt(data):
+            return api_error("invalid_cursor", "无效的查看进度", 400)
+        if not academic_changes.acknowledge(username, data["cursor"], data["refs"]):
+            return api_error("stale_cursor", "变化记录已更新，请刷新后重试", 409)
+    else:
+        academic_changes.ensure_baseline(username)
+    return jsonify(ok=True, academic_changes=academic_changes.summary(username))
+
+
 @bp.route("/api/bootstrap")
 def api_bootstrap():
     import app as dashboard_app
@@ -463,6 +478,14 @@ def api_bootstrap():
 
     import tx_wal
     wal_recovered = tx_wal.ensure_recovered(username, suppress_ledger_error=True)
+
+    include_changes = compact and wal_recovered
+    if include_changes:
+        try:
+            academic_changes.ensure_baseline(username)
+        except (JsonFileCorruptionError, agent_ledger.LedgerWriteError, OSError):
+            include_changes = False
+            current_app.logger.exception("Academic change progress unavailable")
 
     etag = _compute_bootstrap_etag(username, today_iso, campus, dashboard_app, "overview" if compact else "full")
     if _if_none_match_hit(request.headers.get("If-None-Match"), etag):
@@ -552,6 +575,11 @@ def api_bootstrap():
             raw_agenda = _workspace_agenda(username, today, today + timedelta(days=13))
         agenda = {"ok": True, **raw_agenda}
         extra = {}
+        if include_changes:
+            try:
+                extra["academic_changes"] = academic_changes.summary(username)
+            except (JsonFileCorruptionError, agent_ledger.LedgerWriteError, OSError):
+                current_app.logger.exception("Academic change summary unavailable")
         if not compact:
             projects.update(tracks=track_views, last_viewed_project_id=project_state["last_viewed_project_id"])
             agenda["sync_status"] = sync_platforms

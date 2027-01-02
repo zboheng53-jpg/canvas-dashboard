@@ -41,7 +41,7 @@ worktree 不会复制未提交修改；有未合入依赖时明确指定其提�
 .\scripts\dev.ps1 -Preview -Scenario dense
 ```
 
-默认打开 http://127.0.0.1:5000/preview-login 自动进入示例账户。`normal` 包含待办、项目、独立日程和重复日程；`empty` 用于空状态；`dense` 增加 30 条长标题待办（含逾期和未来日期）及 12 条当天项目计划。日期相对启动当天生成。每次启动创建新的系统临时目录，不覆盖上一次预览；输出会给出该目录。需要保留手动操作状态时：
+打开 http://127.0.0.1:5000/preview-login 自动进入示例账户。`normal` 包含待办、项目、独立日程和重复日程，并模拟一次截止提前、新增作业与资料。`empty` 用于空状态。`dense` 增加 30 条长标题待办（含逾期和未来日期）及 12 条当天项目计划。日期相对启动当天生成。每次启动创建新的系统临时目录，不覆盖上一次预览。输出会给出该目录。需要保留手动操作状态时可运行以下命令。
 
 ```powershell
 .\.venv\Scripts\python.exe scripts/preview_action_workspace.py --scenario dense --data-dir <上次输出的目录>

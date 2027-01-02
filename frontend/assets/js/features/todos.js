@@ -2099,6 +2099,7 @@
 
       renderTodoSourceFilters(unified);
       updateStatsBar(unified);
+      window.academicChanges?.render(unified);
 
       // Render compact deadline list on Today overview
 

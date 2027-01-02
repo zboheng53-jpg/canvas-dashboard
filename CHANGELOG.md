@@ -1,5 +1,10 @@
 # 更新记录
 
+## 未发布 · 首页学业变化摘要
+
+- 今日总览的待办清单有新变化时显示一行摘要，优先提示截止提前。点开可对比改期前后的时间、查看新增作业和资料、打开事项详情或核对未确认的来源。
+- 首次使用从当前进度开始。同一事项多次更新合并展示。关闭弹窗可稍后再看，点击「全部已读」后收起，网页查看进度与 AI 助手分开保存。
+
 ## 未发布 · 假日调休语义暴露与双向防僵尸同步对账接口
 
 - 完善 `services/academic.py` 假日与调休补课解析（`holiday_cache.json` 新增可选 `makeups` 调休映射）；`/api/term`、`get_timetable` 与 `get_overview` 统一暴露 `is_holiday`、`holiday_name`、`classes_suspended`、`is_makeup_workday`、`follows_weekday`、`makeup_course_blocks` 与 `effective_time_blocks`（假期自动标记常规课停课、调休日映射对应星期课表）。
