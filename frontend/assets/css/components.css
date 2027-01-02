@@ -177,6 +177,84 @@
   transform: none;
 }
 
+/* A single quiet summary and the related rows in the overview dialog. */
+.ui-button--changes,
+.ui-button--change-row {
+  width: 100%;
+  gap: var(--space-2);
+  justify-content: flex-start;
+  text-align: left;
+  line-height: var(--line-height-control);
+}
+
+.ui-button--changes {
+  background: var(--color-action-soft);
+  color: var(--color-action);
+  border-radius: 0;
+  padding-inline: var(--space-4);
+  white-space: nowrap;
+}
+
+.ui-button--changes:hover:not(:disabled):not([aria-disabled="true"]),
+.ui-button--change-row:hover:not(:disabled):not([aria-disabled="true"]) {
+  background: var(--color-action-soft-hover);
+  color: var(--color-action);
+  transform: none;
+  box-shadow: none;
+}
+
+.ui-button--changes svg { flex: none; }
+.academic-changes-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--color-text-secondary);
+}
+.academic-changes-count,
+.academic-changes-highlight,
+.ui-button--change-row strong { font-weight: 600; }
+.academic-changes-highlight.is-earlier,
+.academic-change-description .is-earlier { color: var(--color-danger); }
+.ui-button--change-row {
+  padding: var(--space-3) var(--space-2);
+  justify-content: space-between;
+  background: transparent;
+  color: var(--color-text-primary);
+  font-size: var(--font-size-control);
+  white-space: normal;
+}
+.academic-change-copy, .academic-change-description {
+  display: grid;
+  gap: var(--space-1);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.academic-change-description {
+  color: var(--color-action);
+  flex: none;
+  text-align: right;
+  font-size: var(--font-size-label);
+}
+.academic-change-meta, .academic-change-date {
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-control-sm);
+  font-weight: 400;
+}
+.academic-change-date { font-variant-numeric: tabular-nums; }
+.academic-changes-issue {
+  color: var(--color-warning);
+  line-height: var(--line-height-help);
+  white-space: normal;
+  text-align: left;
+}
+@media (max-width: 600px) {
+  .ui-button--changes { padding-inline: var(--space-3); }
+  .academic-changes-time { display: none; }
+  .ui-button--change-row { flex-direction: column; align-items: stretch; gap: var(--space-1); }
+  .academic-change-description { display: flex; flex-wrap: wrap; text-align: left; }
+}
+
 .ui-button--heading {
   font-family: var(--font-title);
   font-size: var(--font-size-title-sm);

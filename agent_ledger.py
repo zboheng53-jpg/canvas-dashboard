@@ -1164,7 +1164,8 @@ def clear_platform(username, source):
             _fail_ledger_write(username, f"clear_platform_snapshots:{source}", exc)
 
 
-def changes(username, cursor=None, limit=100, *, visible=None):
+def read_change_window(username):
+    """Read one validated, bounded ledger window with the shared WAL recovery rules."""
     from contextlib import nullcontext
 
     wal_ledger_unrecovered = False
@@ -1200,6 +1201,11 @@ def changes(username, cursor=None, limit=100, *, visible=None):
         elif pending and wal_ledger_unrecovered:
             state = dict(state)
             _apply_pending_resync(state, pending)
+    return state, wal_ledger_unrecovered
+
+
+def changes(username, cursor=None, limit=100, *, visible=None):
+    state, wal_ledger_unrecovered = read_change_window(username)
     epoch = state["epoch"] or "initial"
     latest = state["sequence"]
     prefs_ver = int(state.get("preferences_version", 0))

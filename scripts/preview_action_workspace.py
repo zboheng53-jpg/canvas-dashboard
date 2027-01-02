@@ -40,7 +40,9 @@ import ketangpai_client
 import platform_http
 import platform_sync
 from services import academic as academic_service
+from services import academic_changes
 from services import workspace as workspace_service
+from storage import read_json_file, write_json_file
 import project_store
 import schedule_store
 import tag_store
@@ -50,7 +52,11 @@ from flask import redirect, session, jsonify
 dashboard.app.config["SESSION_COOKIE_SECURE"] = False
 dashboard.app.jinja_env.auto_reload = True
 # Deliberate fixture values: this preview does not fetch live weather or upstream platforms.
-dashboard.app.view_functions["api_weather"] = lambda: jsonify(ok=True, temperature=26.3, humidity=62, weather_desc="晴间多云（示例）", weather_emoji="☀️", weather_code=2)
+preview_weather = dict(ok=True, temperature=26.3, humidity=62, weather_desc="晴间多云（示例）", weather_emoji="☀️", weather_code=2)
+dashboard.app.view_functions["api_weather"] = lambda: jsonify(preview_weather)
+dashboard._fetch_weather_payload = lambda campus: {**preview_weather, "campus": campus}
+dashboard._weather_cache.update({key: {"data": dashboard._fetch_weather_payload(key), "cached_at": time.time()}
+                                 for key in dashboard.WEATHER_CAMPUSES})
 # The acceptance preview never uses the local authenticated CDP holiday browser.
 academic_service._get_holidays = lambda: []
 if args.scenario != "empty":
@@ -162,6 +168,22 @@ if seed_preview and args.scenario != "empty":
             sync_state="complete_success",
             directory_confirmed=True,
         )
+
+    # Simulate a second sync after the first visit, using only disposable preview data.
+    academic_changes.ensure_baseline("preview")
+    canvas = read_json_file(u_dir / "canvas_cache.json", [])
+    canvas[1].update(due_ts=due_iso(1), due_str=day(1))
+    write_json_file(u_dir / "canvas_cache.json", canvas)
+    haoke = read_json_file(u_dir / "haoke_cache.json", [])
+    haoke.extend([
+        {"id": 9200, "title": "第八章 多元函数微分法", "course": "高等数学", "type": "作业",
+         "item_type": "assignment", "due_str": day(5), "due_ts": due_iso(5), "url": ""},
+        {"id": 9201, "title": "运算放大器实验指导书", "course": "模拟电子技术", "type": "资料",
+         "item_type": "material", "due_str": "", "due_ts": None, "url": ""},
+    ])
+    write_json_file(u_dir / "haoke_cache.json", haoke)
+    for source in ("canvas", "haoke"):
+        platform_sync.record_result("preview", source, ok=True, has_cache=True, directory_confirmed=True)
 
     lab_tag = tag_store.create_tag("preview", "实验", "indigo")
     eng_tag = tag_store.create_tag("preview", "英语", "emerald")

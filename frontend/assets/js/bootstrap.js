@@ -128,6 +128,7 @@
         if (typeof markSessionActivityRefreshed === 'function') {
           markSessionActivityRefreshed();
         }
+        window.academicChanges?.apply(data.academic_changes);
         if (typeof renderUnifiedList === 'function') {
           renderUnifiedList({ immediate: true });
         }
@@ -153,6 +154,7 @@
 
       if (!succeeded) {
         initLegacyDashboard();
+        window.academicChanges?.refresh();
         return;
       }
 
